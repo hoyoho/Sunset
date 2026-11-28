@@ -23,7 +23,6 @@
     detail: null,
     doc: null,
     comments: [],
-    memoryEntries: [],
     mode: 'preview',
     sourceDirty: false,
     find: { matcher: null, matches: [], index: -1 },
@@ -105,8 +104,11 @@
     }, 300);
   }
 
-  function setDirectoryStatus(text) {
-    $('directory-status').textContent = text || '未打开目录';
+  function syncDirectoryStatus() {
+    const root = state.rootDir || '';
+    const node = $('directory-status');
+    node.textContent = root || '未打开目录';
+    node.title = root;
   }
 
   // ---------- 弹窗基础 ----------
@@ -434,7 +436,6 @@
     });
     await renderMermaid(article);
     await typesetMath(article);
-    if (state.doc && state.doc.typeId === 'project-memory') await renderMemoryPanel();
     if (!$('search-panel').hidden) runSearch(false);
   }
 
@@ -581,41 +582,36 @@
 
   async function showTreeMenu(node, path, depth, x, y) {
     const folderPath = joinPath(state.rootDir, ...path);
-    let capabilityInfo = null;
-    try {
-      capabilityInfo = await sunset.getCapabilities(folderPath);
-    } catch {
-      capabilityInfo = null;
-    }
-    const caps = (capabilityInfo && capabilityInfo.capabilities) || {};
     const items = [];
 
     if (depth === 0) {
       items.push({ title: stripPrefix(node.name) });
-      items.push({ label: '新建文档', onClick: () => openCreateDocument(node.name, folderPath) });
-      if (caps.createDirectory) {
-        items.push({ label: '新建子目录', onClick: () => openCreateDirectory(node.name, folderPath) });
-      }
-      items.push({ separator: true });
-      items.push({ label: '在资源管理器中打开', onClick: () => sunset.openPath(folderPath) });
-      items.push({ separator: true });
-      items.push({ label: '一级分类不可删除', disabled: true });
-    } else if (depth === 1) {
-      items.push({ title: stripPrefix(path[0]) });
-      items.push({ label: '打开文档', onClick: () => openDocumentAt(folderPath, path[0], path[1], null) });
-      if (caps.createDirectory) {
-        items.push({ label: '新建子目录', onClick: () => openCreateDirectory(path[0], folderPath) });
-      }
-      items.push({ separator: true });
-      items.push({ label: '在资源管理器中打开', onClick: () => sunset.openPath(folderPath) });
-      items.push({ separator: true });
-      items.push({ label: '删除文档', danger: true, onClick: () => deleteDocument(folderPath) });
-    } else {
-      items.push({ title: path.map((item) => stripPrefix(item)).join(' / ') });
-      items.push({ label: '在资源管理器中打开', onClick: () => sunset.openPath(folderPath) });
-      items.push({ label: '刷新目录', onClick: () => refreshTree() });
+      items.push({ label: '新增文件', onClick: () => openCreateDocument(node.name, folderPath) });
+      openContextMenu(items, x, y);
+      return;
     }
+
+    items.push({ title: path.map((item) => stripPrefix(item)).join(' / ') });
+    let action = null;
+    try {
+      const detail = await sunset.scanFolder(folderPath);
+      const actions = detail && detail.info && detail.info.actions;
+      if (Array.isArray(actions) && actions.length && actions[0] && actions[0].form) action = actions[0];
+    } catch {
+      action = null;
+    }
+    if (action) {
+      items.push({ label: action.label || '增加条目', onClick: () => openEntryFormAt(folderPath, path) });
+    }
+    items.push({ separator: true });
+    items.push({ label: '删除文档', danger: true, onClick: () => deleteDocument(folderPath) });
     openContextMenu(items, x, y);
+  }
+
+  async function openEntryFormAt(folderPath, path) {
+    const opened = await openDocumentAt(folderPath, path[0], path[path.length - 1], null);
+    if (!opened) return;
+    openRecordForm();
   }
 
   function closeContextMenu() {
@@ -693,100 +689,42 @@
     });
   }
 
-  // ---------- 分类视图 ----------
-
-  function findTreeChildren(categoryName) {
-    const node = state.tree.find((item) => item.name === categoryName);
-    return node && Array.isArray(node.children) ? node.children : [];
-  }
+  // ---------- 分类选择 ----------
 
   async function openCategory(categoryName, key, folderPath) {
     if (!(await ensureNoUnsaved())) return;
-    try {
-      const detail = await sunset.scanFolder(folderPath);
-      state.selected = {
-        kind: 'category',
-        pathKey: key,
-        folderPath,
-        category: categoryName,
-        document: null
-      };
-      state.detail = detail;
-      state.doc = null;
-      state.comments = [];
-      state.memoryEntries = [];
-      state.mode = 'preview';
-      state.sourceDirty = false;
-      renderCategoryView(detail);
-      applyCategoryToolbar(detail);
-      renderTree();
-      renderOutline();
-      reportContext({
-        kind: 'category',
-        category: categoryName,
-        folderPath,
-        selectedPath: folderPath
-      });
-    } catch (error) {
-      toast(formatError(error), 'error');
-    }
-  }
-
-  function renderCategoryView(detail) {
+    state.selected = {
+      kind: 'category',
+      pathKey: key,
+      folderPath,
+      category: categoryName,
+      document: null
+    };
+    state.detail = null;
+    state.doc = null;
+    state.comments = [];
+    state.mode = 'preview';
+    state.sourceDirty = false;
     const article = $('markdown');
     article.className = 'markdown';
     article.innerHTML = '';
-    const info = detail.info || {};
-    const view = el('div', 'category-view');
-    const card = el('div', 'category-card');
-    card.appendChild(el('h2', '', stripPrefix(info.category || '')));
-    const children = findTreeChildren(info.category);
-    card.appendChild(el('p', '', `${info.label || info.typeId || '目录'} · 共 ${children.length} 个文档`));
-
-    const actions = el('div', 'category-actions');
-    if (info.state && info.state.canCreateDocument) {
-      const button = el('button', 'btn primary', '新建文档');
-      button.addEventListener('click', () => openCreateDocument(info.category, state.selected.folderPath));
-      actions.appendChild(button);
-    }
-    if (info.capabilities && info.capabilities.createDirectory) {
-      const button = el('button', 'btn', '新建子目录');
-      button.addEventListener('click', () => openCreateDirectory(info.category, state.selected.folderPath));
-      actions.appendChild(button);
-    }
-    const open = el('button', 'btn', '在资源管理器中打开');
-    open.addEventListener('click', () => sunset.openPath(state.selected.folderPath).catch((error) => toast(formatError(error), 'error')));
-    actions.appendChild(open);
-    card.appendChild(actions);
-
-    if (children.length) {
-      const list = el('ul', 'category-list');
-      for (const child of children) {
-        const item = el('li', '', stripPrefix(child.name));
-        item.addEventListener('click', () => {
-          const folder = joinPath(state.selected.folderPath, child.name);
-          openDocumentAt(folder, info.category, child.name, null).catch(() => {});
-        });
-        list.appendChild(item);
-      }
-      card.appendChild(list);
-    } else {
-      card.appendChild(el('p', '', '该分类还没有文档，可点击“新建文档”开始。'));
-    }
-
-    if (Array.isArray(info.mcpTools) && info.mcpTools.length) {
-      card.appendChild(el('p', '', `MCP 工具：${info.mcpTools.join('、')}`));
-    }
-    view.appendChild(card);
-    article.appendChild(view);
+    applyCategoryToolbar(categoryName);
+    renderTree();
+    renderOutline();
     updateCommentPane();
+    renderComments();
+    reportContext({
+      kind: 'category',
+      category: categoryName,
+      folderPath,
+      selectedPath: folderPath
+    });
   }
 
-  function applyCategoryToolbar(detail) {
-    const info = detail.info || {};
+  function applyCategoryToolbar(categoryName) {
     const select = $('snapshot-select');
     select.innerHTML = '';
-    const option = el('option', '', stripPrefix(info.category || ''));
+    const option = el('option', '', stripPrefix(categoryName || ''));
     option.value = '';
     select.appendChild(option);
     select.disabled = true;
@@ -817,7 +755,6 @@
       state.detail = detail;
       state.doc = data;
       state.comments = Array.isArray(data.comments) ? data.comments.slice() : [];
-      state.memoryEntries = [];
       state.mode = 'preview';
       state.sourceDirty = false;
       state.selected = {
@@ -860,12 +797,10 @@
     fillSnapshotSelect();
     updateDocumentToolbar();
     await renderPreviewContent();
-    if (doc.typeId === 'project-memory') await loadMemoryEntries({ silent: true });
-    else state.memoryEntries = [];
     updateCommentPane();
     renderComments();
     if (!$('outline').hidden) renderOutline();
-    setDirectoryStatus(`${stripPrefix(doc.category)} / ${stripPrefix(doc.document)} · v${doc.version}`);
+    syncDirectoryStatus();
   }
 
   function fillSnapshotSelect() {
@@ -946,63 +881,6 @@
     const allows = (key) => Array.isArray(rules[key]) && rules[key].includes(doc.status);
     const sourceAllowed = doc.structured && !doc.versioned ? allows('writeEntries') : allows('writeSource');
     return !!(caps.guiSourceEdit && sourceAllowed && isMax);
-  }
-
-  async function renderMemoryPanel() {
-    if (!state.doc || state.doc.typeId !== 'project-memory' || state.mode !== 'preview') return;
-    const article = $('markdown');
-    const panel = el('div', 'memory-panel');
-    const head = el('div', 'memory-head');
-    head.appendChild(el('span', 'memory-title', '项目记忆条目'));
-    const add = el('button', 'btn', '新增记忆');
-    add.addEventListener('click', () => openMemoryForm(null));
-    head.appendChild(add);
-    panel.appendChild(head);
-    const list = el('div', 'memory-list');
-    if (!state.memoryEntries.length) {
-      list.appendChild(el('div', 'entry-empty', '还没有项目记忆条目。'));
-    } else {
-      for (const entry of state.memoryEntries) list.appendChild(renderMemoryCard(entry));
-    }
-    panel.appendChild(list);
-    article.appendChild(panel);
-  }
-
-  function renderMemoryCard(entry) {
-    const card = el('div', 'memory-card');
-    const head = el('div', 'memory-card-head');
-    head.appendChild(el('div', 'memory-card-title', entry.title || entry.id));
-    const actions = el('div', 'memory-card-actions');
-    const edit = el('button', 'mini-button', '编辑');
-    edit.addEventListener('click', () => openMemoryForm(entry));
-    const remove = el('button', 'mini-button', '删除');
-    remove.addEventListener('click', () => deleteMemoryEntry(entry));
-    actions.append(edit, remove);
-    head.appendChild(actions);
-    card.appendChild(head);
-
-    const fields = entry.fields || {};
-    const meta = el('div', 'memory-meta');
-    if (fields.type) meta.appendChild(el('span', 'tag-chip', fields.type));
-    const tags = Array.isArray(entry.tags) ? entry.tags : [];
-    tags.forEach((tag) => meta.appendChild(el('span', 'tag-chip', tag)));
-    meta.appendChild(el('span', 'tag-chip', `L${entry.line}`));
-    card.appendChild(meta);
-
-    if (fields.content) card.appendChild(el('div', 'memory-content', fields.content));
-    return card;
-  }
-
-  async function loadMemoryEntries(options) {
-    if (!state.doc || state.doc.typeId !== 'project-memory' || !state.selected) return;
-    try {
-      const result = await sunset.memoryList(state.selected.folderPath, { includeContent: true });
-      state.memoryEntries = Array.isArray(result.entries) ? result.entries : [];
-    } catch (error) {
-      state.memoryEntries = [];
-      if (!(options && options.silent)) toast(formatError(error), 'error');
-    }
-    await renderMemoryPanel();
   }
 
   async function reloadCurrent(options) {
@@ -1576,48 +1454,6 @@
     });
   }
 
-  function openMemoryForm(entry) {
-    if (!state.doc || !state.selected) return;
-    const info = (state.detail && state.detail.info) || {};
-    const definition = info.forms && info.forms[0];
-    if (!definition) {
-      toast('当前文档没有可用的记忆表单');
-      return;
-    }
-    const values = { title: entry ? entry.title : '' };
-    if (entry && entry.fields) Object.assign(values, entry.fields);
-    state.recordDefinition = definition;
-    openRecordModal(definition, values, async (resultValues) => {
-      if (entry) {
-        await sunset.memoryUpdate(state.selected.folderPath, entry.id, resultValues);
-        toast('记忆已更新', 'success');
-      } else {
-        await sunset.memoryAdd(state.selected.folderPath, resultValues);
-        toast('记忆已新增', 'success');
-      }
-      await reloadCurrent({ silent: true });
-      await loadMemoryEntries({ silent: true });
-    });
-  }
-
-  async function deleteMemoryEntry(entry) {
-    const confirmed = await confirmDialog({
-      title: '删除记忆条目',
-      message: `确定删除「${entry.title || entry.id}」吗？`,
-      detail: '删除后无法恢复。',
-      confirmText: '删除'
-    });
-    if (!confirmed) return;
-    try {
-      await sunset.memoryDelete(state.selected.folderPath, entry.id);
-      toast('记忆条目已删除', 'success');
-      await reloadCurrent({ silent: true });
-      await loadMemoryEntries({ silent: true });
-    } catch (error) {
-      toast(formatError(error), 'error');
-    }
-  }
-
   // ---------- 新建与删除 ----------
 
   function promptNewFile(options) {
@@ -1691,25 +1527,6 @@
     }
   }
 
-  async function openCreateDirectory(categoryName, folderPath) {
-    const name = await promptNewFile({
-      title: '新建子目录',
-      hint: '目录创建后可在系统资源管理器中放入文件。',
-      label: '目录名称'
-    });
-    if (!name) return;
-    try {
-      await sunset.createDirectory(folderPath, name);
-      await refreshTree({ silent: true });
-      toast(`已创建目录 ${name}`, 'success');
-      if (state.selected && state.selected.folderPath === folderPath && state.selected.kind === 'category') {
-        await openCategory(categoryName, state.selected.pathKey, folderPath);
-      }
-    } catch (error) {
-      toast(formatError(error), 'error');
-    }
-  }
-
   async function deleteDocument(folderPath) {
     try {
       const result = await sunset.deleteDirectory(folderPath);
@@ -1720,8 +1537,7 @@
         state.doc = null;
         state.detail = null;
         state.comments = [];
-        state.memoryEntries = [];
-        showEmptyState();
+        resetDocPane();
       }
       toast('文档已移入回收站', 'success');
     } catch (error) {
@@ -1795,21 +1611,10 @@
 
   // ---------- 视图与启动 ----------
 
-  function showEmptyState() {
+  function resetDocPane() {
     const article = $('markdown');
     article.className = 'markdown';
     article.innerHTML = '';
-    const box = el('div', 'empty-state');
-    box.appendChild(el('h2', '', 'Sunset'));
-    box.appendChild(el('p', '', '本地优先的工程文档工作台：分类清晰的目录、版本化的基线、可评审的评论，以及安全可审计的 Agent 协作。'));
-    const actions = el('div', 'empty-actions');
-    const open = el('button', 'btn primary', '打开目录');
-    open.addEventListener('click', () => chooseDirectory(false));
-    const init = el('button', 'btn', '初始化目录');
-    init.addEventListener('click', () => chooseDirectory(true));
-    actions.append(open, init);
-    box.appendChild(actions);
-    article.appendChild(box);
 
     $('snapshot-select').innerHTML = '';
     $('snapshot-select').disabled = true;
@@ -1830,14 +1635,13 @@
     state.detail = null;
     state.doc = null;
     state.comments = [];
-    state.memoryEntries = [];
     state.mode = 'preview';
     state.sourceDirty = false;
     state.expandedReady = false;
     loadExpanded();
-    setDirectoryStatus(state.rootDir ? basename(state.rootDir) : '未打开目录');
+    syncDirectoryStatus();
     if (!state.rootDir) {
-      showEmptyState();
+      resetDocPane();
       return;
     }
     await refreshTree();
@@ -1865,7 +1669,7 @@
         renderTree();
         await openCategory(first.name, first.name, joinPath(state.rootDir, first.name));
       } else {
-        showEmptyState();
+        resetDocPane();
       }
     }
   }
@@ -1894,12 +1698,11 @@
     state.detail = null;
     state.doc = null;
     state.comments = [];
-    state.memoryEntries = [];
     state.mode = 'preview';
     state.sourceDirty = false;
     renderTree();
-    showEmptyState();
-    setDirectoryStatus('未打开目录');
+    resetDocPane();
+    syncDirectoryStatus();
     toast('已关闭目录');
   }
 
@@ -2261,7 +2064,7 @@
       if (!ok) {
         state.selected = null;
         state.doc = null;
-        showEmptyState();
+        resetDocPane();
         toast('当前文档已被外部修改或删除');
       }
       return;
@@ -2321,7 +2124,7 @@
       await applyWorkspace(state.info.rootDir, { context });
       if (state.info.startupError) toast(state.info.startupError, 'error', 6000);
     } else {
-      showEmptyState();
+      resetDocPane();
     }
 
     whenMathJaxReady();

@@ -27,11 +27,11 @@ function copyDirectory(from, to) {
 
 copyFile(
   path.join(root, 'node_modules', 'marked', 'lib', 'marked.umd.js'),
-  path.join(rendererVendor, 'marked', 'marked.umd.js')
+  path.join(rendererVendor, 'marked.umd.js')
 );
 copyFile(
   path.join(root, 'node_modules', 'dompurify', 'dist', 'purify.min.js'),
-  path.join(rendererVendor, 'dompurify', 'purify.min.js')
+  path.join(rendererVendor, 'purify.min.js')
 );
 copyFile(
   path.join(root, 'node_modules', 'mermaid', 'dist', 'mermaid.min.js'),
@@ -41,6 +41,11 @@ copyFile(
   path.join(root, 'node_modules', 'mathjax', 'es5', 'tex-svg.js'),
   path.join(rendererVendor, 'mathjax', 'tex-svg.js')
 );
+
+// 清理旧版分目录布局，避免与 index.html 的同目录引用重复
+for (const legacy of ['marked', 'dompurify']) {
+  fs.rmSync(path.join(rendererVendor, legacy), { recursive: true, force: true });
+}
 
 const fontSource = path.join(root, 'node_modules', 'mathjax', 'es5', 'output', 'chtml', 'fonts', 'woff-v2');
 if (fs.existsSync(fontSource)) {

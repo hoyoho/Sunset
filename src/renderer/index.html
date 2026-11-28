@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -58,7 +58,11 @@
             </button>
             <div class="menu-separator"></div>
             <div class="submenu-parent">
-              <button class="menu-item submenu-trigger" type="button" data-submenu="theme">
+              <button
+                class="menu-item submenu-trigger"
+                type="button"
+                data-submenu="theme"
+              >
                 <span>主题</span>
                 <span class="menu-arrow">›</span>
               </button>
@@ -79,7 +83,11 @@
             </div>
             <div class="menu-separator"></div>
             <div class="submenu-parent">
-              <button class="menu-item submenu-trigger" type="button" data-submenu="render">
+              <button
+                class="menu-item submenu-trigger"
+                type="button"
+                data-submenu="render"
+              >
                 <span>渲染</span>
                 <span class="menu-arrow">›</span>
               </button>
@@ -132,10 +140,22 @@
       <div class="app">
         <aside class="sidebar">
           <div class="sidebar-tabs" role="tablist">
-            <button class="sidebar-tab active" type="button" role="tab" aria-selected="true" data-view="files">
+            <button
+              class="sidebar-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-view="files"
+            >
               文件
             </button>
-            <button class="sidebar-tab" type="button" role="tab" aria-selected="false" data-view="outline">
+            <button
+              class="sidebar-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-view="outline"
+            >
               大纲
             </button>
           </div>
@@ -143,74 +163,140 @@
           <nav class="outline" id="outline" aria-label="大纲" hidden></nav>
         </aside>
 
-        <div class="splitter" id="splitter" role="separator" aria-orientation="vertical"></div>
+      <div class="splitter" id="splitter" role="separator" aria-orientation="vertical"></div>
 
-        <main class="preview" id="preview">
-          <section class="doc-pane">
-            <header class="doc-toolbar">
-              <label class="toolbar-label" id="snapshot-label" for="snapshot-select">快照</label>
-              <select class="snapshot-select" id="snapshot-select"></select>
-              <span class="source-dirty" id="source-dirty" hidden>未保存</span>
-              <div class="toolbar-actions">
-                <select class="status-select" id="doc-status" hidden></select>
-                <button class="toolbar-toggle disabled" id="iterate-button" type="button" data-action="iterate" disabled hidden>
-                  迭代
-                </button>
-                <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
+      <main class="preview" id="preview">
+        <section class="doc-pane">
+          <header class="doc-toolbar">
+            <label class="toolbar-label" id="snapshot-label" for="snapshot-select">快照</label>
+            <select class="snapshot-select" id="snapshot-select"></select>
+            <span class="source-dirty" id="source-dirty" hidden>未保存</span>
+            <div class="toolbar-actions">
+              <select class="status-select" id="doc-status" hidden></select>
+              <button
+                class="toolbar-toggle disabled"
+                id="iterate-button"
+                type="button"
+                data-action="iterate"
+                disabled
+                hidden
+              >
+                迭代
+              </button>
+              <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
+            </div>
+          </header>
+          <div class="search-panel" id="search-panel" hidden>
+            <div class="search-panel-row">
+              <button
+                class="search-type-label search-type-toggle"
+                id="search-type-toggle"
+                type="button"
+                title="展开替换"
+              >
+                查找
+              </button>
+              <div class="search-input-wrap">
+                <input
+                  class="search-input"
+                  id="search-input"
+                  type="text"
+                  placeholder="查找..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <div class="search-options">
+                  <button
+                    class="search-option"
+                    id="search-regex"
+                    type="button"
+                    title="正则表达式"
+                    aria-pressed="false"
+                  >
+                    .*
+                  </button>
+                  <button
+                    class="search-option"
+                    id="search-case"
+                    type="button"
+                    title="区分大小写"
+                    aria-pressed="false"
+                  >
+                    Aa
+                  </button>
+                  <button
+                    class="search-option"
+                    id="search-word"
+                    type="button"
+                    title="全词匹配"
+                    aria-pressed="false"
+                  >
+                    ab
+                  </button>
+                </div>
               </div>
-            </header>
-            <div class="search-panel" id="search-panel" hidden>
-              <div class="search-panel-row">
-                <button class="search-type-label search-type-toggle" id="search-type-toggle" type="button" title="展开替换">
-                  查找
+              <div class="search-row-actions">
+                <button class="search-nav" id="search-prev" type="button" title="上一个（Shift+Enter）">
+                  <svg viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M2.5 7.5L6 4l3.5 3.5" />
+                  </svg>
                 </button>
-                <div class="search-input-wrap">
-                  <input class="search-input" id="search-input" type="text" placeholder="查找..." autocomplete="off" spellcheck="false" />
-                  <div class="search-options">
-                    <button class="search-option" id="search-regex" type="button" title="正则表达式" aria-pressed="false">.*</button>
-                    <button class="search-option" id="search-case" type="button" title="区分大小写" aria-pressed="false">Aa</button>
-                    <button class="search-option" id="search-word" type="button" title="全词匹配" aria-pressed="false">ab</button>
-                  </div>
-                </div>
-                <div class="search-row-actions">
-                  <button class="search-nav" id="search-prev" type="button" title="上一个（Shift+Enter）">
-                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 7.5L6 4l3.5 3.5" /></svg>
-                  </button>
-                  <button class="search-nav" id="search-next" type="button" title="下一个（Enter）">
-                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5" /></svg>
-                  </button>
-                  <span class="search-status" id="search-status"></span>
-                  <button class="search-nav search-close" id="search-close" type="button" title="关闭（Esc）">
-                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
-                  </button>
-                </div>
-              </div>
-              <div class="search-panel-row search-replace-row" id="search-replace-row" hidden>
-                <button class="search-type-label search-replace-label" id="search-replace-label" type="button" title="收起替换">
-                  替换
+                <button class="search-nav" id="search-next" type="button" title="下一个（Enter）">
+                  <svg viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M2.5 4.5L6 8l3.5-3.5" />
+                  </svg>
                 </button>
-                <div class="search-input-wrap">
-                  <input class="search-input" id="search-replace-input" type="text" placeholder="替换为..." autocomplete="off" spellcheck="false" />
-                </div>
-                <div class="search-row-actions search-replace-actions">
-                  <button class="search-action" id="search-replace-all" type="button">全部</button>
-                  <button class="search-action" id="search-replace" type="button">替换</button>
-                </div>
+                <span class="search-status" id="search-status"></span>
+                <button class="search-nav search-close" id="search-close" type="button" title="关闭（Esc）">
+                  <svg viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M3 3l6 6M9 3l-6 6" />
+                  </svg>
+                </button>
               </div>
             </div>
-            <div class="doc-scroll" id="doc-scroll">
-              <article class="markdown" id="markdown"></article>
+            <div class="search-panel-row search-replace-row" id="search-replace-row" hidden>
+              <button
+                class="search-type-label search-replace-label"
+                id="search-replace-label"
+                type="button"
+                title="收起替换"
+              >
+                替换
+              </button>
+              <div class="search-input-wrap">
+                <input
+                  class="search-input"
+                  id="search-replace-input"
+                  type="text"
+                  placeholder="替换为..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="search-row-actions search-replace-actions">
+                <button class="search-action" id="search-replace-all" type="button">全部</button>
+                <button class="search-action" id="search-replace" type="button">替换</button>
+              </div>
             </div>
-          </section>
+          </div>
+          <div class="doc-scroll" id="doc-scroll">
+            <article class="markdown" id="markdown"></article>
+          </div>
+        </section>
 
-          <div class="splitter comment-splitter" id="comment-splitter" role="separator" aria-orientation="vertical"></div>
+        <div
+          class="splitter comment-splitter"
+          id="comment-splitter"
+          role="separator"
+          aria-orientation="vertical"
+        ></div>
 
-          <aside class="comment-pane">
-            <header class="comment-header">
-              <span>评论</span>
-              <span class="comment-count" id="comment-count">0</span>
-            </header>
-            <div class="comment-list" id="comment-list" role="list"></div>
+        <aside class="comment-pane">
+          <header class="comment-header">
+            <span>评论</span>
+            <span class="comment-count" id="comment-count">0</span>
+          </header>
+          <div class="comment-list" id="comment-list" role="list"></div>
           </aside>
         </main>
       </div>
@@ -221,7 +307,13 @@
         <h2 class="modal-title" id="new-file-title">新增文件</h2>
         <p class="modal-hint" id="new-file-hint"></p>
         <label class="modal-label" id="new-file-label" for="new-file-input">文件名称</label>
-        <input class="modal-input" id="new-file-input" type="text" autocomplete="off" spellcheck="false" />
+        <input
+          class="modal-input"
+          id="new-file-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+        />
         <p class="modal-error" id="new-file-error" hidden></p>
         <div class="modal-actions">
           <button class="btn" id="new-file-cancel" type="button">取消</button>
@@ -240,7 +332,14 @@
         </div>
         <div class="modal-field">
           <label class="modal-label" for="mcp-port">端口</label>
-          <input class="modal-input" id="mcp-port" type="number" min="1" max="65535" step="1" />
+          <input
+            class="modal-input"
+            id="mcp-port"
+            type="number"
+            min="1"
+            max="65535"
+            step="1"
+          />
         </div>
         <div class="modal-field">
           <span class="modal-label">服务开关</span>
@@ -293,7 +392,9 @@
               <span class="about-os" id="about-os"></span>
             </div>
             <div class="about-rule"></div>
-            <div class="about-made">MADE WITH <span class="about-heart">♥</span> BY H00523291</div>
+            <div class="about-made">
+              MADE WITH <span class="about-heart">♥</span> BY H00523291
+            </div>
           </div>
         </div>
         <div class="about-version" id="about-version"></div>
@@ -307,7 +408,12 @@
 
     <div class="comment-popover" id="comment-popover" hidden>
       <p class="popover-meta" id="popover-meta"></p>
-      <textarea class="comment-input" id="comment-input" rows="3" placeholder="输入评论…"></textarea>
+      <textarea
+        class="comment-input"
+        id="comment-input"
+        rows="3"
+        placeholder="输入评论…"
+      ></textarea>
       <div class="popover-actions">
         <button type="button" class="btn" id="comment-cancel">取消</button>
         <button type="button" class="btn primary" id="comment-submit">添加</button>
@@ -332,8 +438,8 @@
     <script src="mathjax-config.js"></script>
     <script src="vendor/mathjax/tex-svg.js"></script>
     <script src="vendor/mermaid/mermaid.min.js"></script>
-    <script src="vendor/marked/marked.umd.js"></script>
-    <script src="vendor/dompurify/purify.min.js"></script>
+    <script src="vendor/marked.umd.js"></script>
+    <script src="vendor/purify.min.js"></script>
     <script src="theme.js"></script>
     <script src="records.js"></script>
     <script src="search.js"></script>
