@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; worker-src 'self' blob:"
+    />
+    <title>Sunset</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <nav class="menubar" id="menubar">
+        <div class="menu">
+          <button class="menu-trigger" type="button">文件</button>
+          <div class="menu-dropdown">
+            <button class="menu-item" type="button" data-action="open-directory">
+              <span>打开目录</span>
+              <span class="menu-shortcut">Ctrl+O</span>
+            </button>
+            <button class="menu-item" type="button" data-action="init-directory">
+              <span>初始化</span>
+            </button>
+            <button class="menu-item" type="button" data-action="close-directory">
+              <span>关闭目录</span>
+            </button>
+            <button class="menu-item" type="button" data-action="new-file">
+              <span>新增文件</span>
+            </button>
+            <button class="menu-item" type="button" data-action="iterate">
+              <span>迭代文件</span>
+            </button>
+            <div class="menu-separator"></div>
+            <button class="menu-item" type="button" data-action="quit">
+              <span>退出</span>
+            </button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-trigger" type="button">编辑</button>
+          <div class="menu-dropdown">
+            <button class="menu-item" type="button" data-action="find">
+              <span>查找</span>
+              <span class="menu-shortcut">Ctrl+F</span>
+            </button>
+            <button class="menu-item" type="button" data-action="replace">
+              <span>替换</span>
+              <span class="menu-shortcut">Ctrl+H</span>
+            </button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-trigger" type="button">设置</button>
+          <div class="menu-dropdown">
+            <button class="menu-item" type="button" data-action="mcp-settings">
+              <span>MCP服务</span>
+            </button>
+            <div class="menu-separator"></div>
+            <div class="submenu-parent">
+              <button class="menu-item submenu-trigger" type="button" data-submenu="theme">
+                <span>主题</span>
+                <span class="menu-arrow">›</span>
+              </button>
+              <div class="submenu">
+                <button class="menu-item theme-option" type="button" data-theme="light">
+                  <span>日光白</span>
+                </button>
+                <button class="menu-item theme-option" type="button" data-theme="dark">
+                  <span>极夜黑</span>
+                </button>
+                <button class="menu-item theme-option" type="button" data-theme="eye">
+                  <span>青草绿</span>
+                </button>
+                <button class="menu-item theme-option" type="button" data-theme="warm">
+                  <span>秋叶黄</span>
+                </button>
+              </div>
+            </div>
+            <div class="menu-separator"></div>
+            <div class="submenu-parent">
+              <button class="menu-item submenu-trigger" type="button" data-submenu="render">
+                <span>渲染</span>
+                <span class="menu-arrow">›</span>
+              </button>
+              <div class="submenu">
+                <button class="menu-item render-option" type="button" data-render="breaks">
+                  <span>按源码换行</span>
+                </button>
+                <button class="menu-item render-option" type="button" data-render="wrapCode">
+                  <span>代码块自动换行</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="menu">
+          <button class="menu-trigger" type="button">帮助</button>
+          <div class="menu-dropdown">
+            <button class="menu-item" type="button" data-action="about">
+              <span>关于 Sunset</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="directory-status" id="directory-status">未打开目录</div>
+
+        <div class="window-controls" id="window-controls">
+          <button class="win-btn" type="button" id="win-min" aria-label="最小化">
+            <svg viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M2.5 6h7" />
+            </svg>
+          </button>
+          <button class="win-btn" type="button" id="win-max" aria-label="最大化">
+            <svg class="icon-max" viewBox="0 0 12 12" aria-hidden="true">
+              <rect x="3" y="3" width="6" height="6" rx="0.5" />
+            </svg>
+            <svg class="icon-restore" viewBox="0 0 12 12" aria-hidden="true">
+              <rect x="2.5" y="4" width="5.5" height="5.5" rx="0.5" />
+              <path d="M4.5 4V2.5h5.5V8h-1.5" />
+            </svg>
+          </button>
+          <button class="win-btn close" type="button" id="win-close" aria-label="关闭">
+            <svg viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 3l6 6M9 3l-6 6" />
+            </svg>
+          </button>
+        </div>
+      </nav>
+
+      <div class="app">
+        <aside class="sidebar">
+          <div class="sidebar-tabs" role="tablist">
+            <button class="sidebar-tab active" type="button" role="tab" aria-selected="true" data-view="files">
+              文件
+            </button>
+            <button class="sidebar-tab" type="button" role="tab" aria-selected="false" data-view="outline">
+              大纲
+            </button>
+          </div>
+          <nav class="folder-tree" id="folder-tree" aria-label="文件"></nav>
+          <nav class="outline" id="outline" aria-label="大纲" hidden></nav>
+        </aside>
+
+        <div class="splitter" id="splitter" role="separator" aria-orientation="vertical"></div>
+
+        <main class="preview" id="preview">
+          <section class="doc-pane">
+            <header class="doc-toolbar">
+              <label class="toolbar-label" id="snapshot-label" for="snapshot-select">快照</label>
+              <select class="snapshot-select" id="snapshot-select"></select>
+              <span class="source-dirty" id="source-dirty" hidden>未保存</span>
+              <div class="toolbar-actions">
+                <select class="status-select" id="doc-status" hidden></select>
+                <button class="toolbar-toggle disabled" id="iterate-button" type="button" data-action="iterate" disabled hidden>
+                  迭代
+                </button>
+                <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
+              </div>
+            </header>
+            <div class="search-panel" id="search-panel" hidden>
+              <div class="search-panel-row">
+                <button class="search-type-label search-type-toggle" id="search-type-toggle" type="button" title="展开替换">
+                  查找
+                </button>
+                <div class="search-input-wrap">
+                  <input class="search-input" id="search-input" type="text" placeholder="查找..." autocomplete="off" spellcheck="false" />
+                  <div class="search-options">
+                    <button class="search-option" id="search-regex" type="button" title="正则表达式" aria-pressed="false">.*</button>
+                    <button class="search-option" id="search-case" type="button" title="区分大小写" aria-pressed="false">Aa</button>
+                    <button class="search-option" id="search-word" type="button" title="全词匹配" aria-pressed="false">ab</button>
+                  </div>
+                </div>
+                <div class="search-row-actions">
+                  <button class="search-nav" id="search-prev" type="button" title="上一个（Shift+Enter）">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 7.5L6 4l3.5 3.5" /></svg>
+                  </button>
+                  <button class="search-nav" id="search-next" type="button" title="下一个（Enter）">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5" /></svg>
+                  </button>
+                  <span class="search-status" id="search-status"></span>
+                  <button class="search-nav search-close" id="search-close" type="button" title="关闭（Esc）">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="search-panel-row search-replace-row" id="search-replace-row" hidden>
+                <button class="search-type-label search-replace-label" id="search-replace-label" type="button" title="收起替换">
+                  替换
+                </button>
+                <div class="search-input-wrap">
+                  <input class="search-input" id="search-replace-input" type="text" placeholder="替换为..." autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="search-row-actions search-replace-actions">
+                  <button class="search-action" id="search-replace-all" type="button">全部</button>
+                  <button class="search-action" id="search-replace" type="button">替换</button>
+                </div>
+              </div>
+            </div>
+            <div class="doc-scroll" id="doc-scroll">
+              <article class="markdown" id="markdown"></article>
+            </div>
+          </section>
+
+          <div class="splitter comment-splitter" id="comment-splitter" role="separator" aria-orientation="vertical"></div>
+
+          <aside class="comment-pane">
+            <header class="comment-header">
+              <span>评论</span>
+              <span class="comment-count" id="comment-count">0</span>
+            </header>
+            <div class="comment-list" id="comment-list" role="list"></div>
+          </aside>
+        </main>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="new-file-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-file-title">
+        <h2 class="modal-title" id="new-file-title">新增文件</h2>
+        <p class="modal-hint" id="new-file-hint"></p>
+        <label class="modal-label" id="new-file-label" for="new-file-input">文件名称</label>
+        <input class="modal-input" id="new-file-input" type="text" autocomplete="off" spellcheck="false" />
+        <p class="modal-error" id="new-file-error" hidden></p>
+        <div class="modal-actions">
+          <button class="btn" id="new-file-cancel" type="button">取消</button>
+          <button class="btn primary" id="new-file-submit" type="button">创建</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="mcp-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+        <h2 class="modal-title" id="mcp-title">MCP 服务设置</h2>
+        <p class="modal-hint" id="mcp-status"></p>
+        <div class="modal-field">
+          <label class="modal-label" for="mcp-ip">监听 IP</label>
+          <select class="modal-select" id="mcp-ip"></select>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="mcp-port">端口</label>
+          <input class="modal-input" id="mcp-port" type="number" min="1" max="65535" step="1" />
+        </div>
+        <div class="modal-field">
+          <span class="modal-label">服务开关</span>
+          <label class="switch">
+            <input type="checkbox" id="mcp-enabled" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" id="mcp-enabled-text">已启动</span>
+          </label>
+        </div>
+        <p class="modal-error" id="mcp-error" hidden></p>
+        <div class="modal-actions">
+          <button class="btn" id="mcp-cancel" type="button">取消</button>
+          <button class="btn primary" id="mcp-save" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop confirm-backdrop" id="confirm-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 class="modal-title" id="confirm-title">确认删除</h2>
+        <p class="confirm-message" id="confirm-message"></p>
+        <p class="confirm-detail" id="confirm-detail"></p>
+        <div class="modal-actions">
+          <button class="btn" id="confirm-cancel" type="button">取消</button>
+          <button class="btn danger" id="confirm-ok" type="button">删除</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop confirm-backdrop" id="unsaved-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="unsaved-title">
+        <h2 class="modal-title" id="unsaved-title">未保存的修改</h2>
+        <p class="confirm-message" id="unsaved-message"></p>
+        <p class="confirm-detail" id="unsaved-detail">保存后继续切换，或放弃本次修改。</p>
+        <div class="modal-actions">
+          <button class="btn" id="unsaved-cancel" type="button">取消</button>
+          <button class="btn" id="unsaved-discard" type="button">放弃修改</button>
+          <button class="btn primary" id="unsaved-save" type="button">保存并继续</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="about-modal" hidden>
+      <div class="modal about-modal" role="dialog" aria-modal="true" aria-labelledby="about-name">
+        <div class="about-body">
+          <img class="about-logo" src="../../assets/app-icon.png" alt="Sunset" />
+          <div class="about-info">
+            <div class="about-name" id="about-name">
+              <span>Sunset</span>
+              <span class="about-os" id="about-os"></span>
+            </div>
+            <div class="about-rule"></div>
+            <div class="about-made">MADE WITH <span class="about-heart">♥</span> BY H00523291</div>
+          </div>
+        </div>
+        <div class="about-version" id="about-version"></div>
+        <div class="about-footer">
+          <button class="about-close" id="about-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <div class="comment-popover" id="comment-popover" hidden>
+      <p class="popover-meta" id="popover-meta"></p>
+      <textarea class="comment-input" id="comment-input" rows="3" placeholder="输入评论…"></textarea>
+      <div class="popover-actions">
+        <button type="button" class="btn" id="comment-cancel">取消</button>
+        <button type="button" class="btn primary" id="comment-submit">添加</button>
+      </div>
+    </div>
+
+    <div class="tree-context-menu" id="tree-context-menu" hidden></div>
+
+    <div class="modal-backdrop" id="record-modal" hidden>
+      <div class="modal record-modal" role="dialog" aria-modal="true" aria-labelledby="record-title">
+        <h2 class="modal-title" id="record-title">新增记录</h2>
+        <p class="modal-hint" id="record-hint"></p>
+        <div class="record-form" id="record-form"></div>
+        <p class="modal-error" id="record-error" hidden></p>
+        <div class="modal-actions">
+          <button class="btn" id="record-cancel" type="button">取消</button>
+          <button class="btn primary" id="record-submit" type="button">确认</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="mathjax-config.js"></script>
+    <script src="vendor/mathjax/tex-svg.js"></script>
+    <script src="vendor/mermaid/mermaid.min.js"></script>
+    <script src="vendor/marked/marked.umd.js"></script>
+    <script src="vendor/dompurify/purify.min.js"></script>
+    <script src="theme.js"></script>
+    <script src="records.js"></script>
+    <script src="search.js"></script>
+    <script src="zoom.js"></script>
+    <script src="renderer.js"></script>
+  </body>
+</html>

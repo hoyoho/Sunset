@@ -1,0 +1,58 @@
+{
+  "name": "sunset",
+  "version": "1.0.0",
+  "description": "Sunset 本地优先工程文档工作台",
+  "main": "src/main/index.js",
+  "author": "Sunset",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "vendor": "node scripts/vendor-renderer.js",
+    "test": "node --test",
+    "start": "npm run vendor && electron .",
+    "dev": "npm run vendor && electron .",
+    "pack": "npm run vendor && electron-builder --dir --config.electronDist=node_modules/electron/dist",
+    "build": "npm run vendor && electron-builder --win --config.electronDist=node_modules/electron/dist"
+  },
+  "devDependencies": {
+    "dompurify": "^3.4.17",
+    "electron": "^45.0.0",
+    "electron-builder": "^26.18.0",
+    "marked": "^18.1.3",
+    "mathjax": "^3.2.2",
+    "mermaid": "^12.3.0"
+  },
+  "build": {
+    "appId": "com.sunset.app",
+    "productName": "Sunset",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/app-icon.ico",
+      "artifactName": "Sunset-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Sunset-Setup-${version}.${ext}"
+    }
+  }
+}
