@@ -13,10 +13,22 @@
       ? `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`
       : source;
     try {
-      return new RegExp(wrapped, opts.caseSensitive ? 'gu' : 'giu');
-    } catch (error) {
-      throw new Error(`正则表达式无效：${error.message}`);
+      const matcher = new RegExp(wrapped, opts.caseSensitive ? 'gu' : 'giu');
+      // 非正则模式按字面量替换，$ 不展开
+      matcher.literal = opts.regex !== true;
+      return matcher;
+    } catch {
+      throw new Error('正则无效');
     }
+  }
+
+  function cloneMatcher(matcher) {
+    const clone = new RegExp(
+      matcher.source,
+      matcher.flags.includes('g') ? matcher.flags : `${matcher.flags}g`
+    );
+    clone.literal = matcher.literal === true;
+    return clone;
   }
 
   function lineInfo(content, index) {
@@ -29,7 +41,7 @@
 
   function findMatches(content, matcher) {
     const text = String(content || '');
-    const regex = new RegExp(matcher.source, matcher.flags.includes('g') ? matcher.flags : `${matcher.flags}g`);
+    const regex = cloneMatcher(matcher);
     const matches = [];
     let match;
     while ((match = regex.exec(text)) !== null) {
@@ -49,15 +61,29 @@
     return content.slice(0, match.index) + replacement + content.slice(match.index + match.length);
   }
 
+  function replacementText(matcher, matchedText, replacement) {
+    if (matcher.literal === true) return String(replacement ?? '');
+    const single = new RegExp(
+      matcher.source,
+      String(matcher.flags || '').replace(/g/g, '')
+    );
+    return String(matchedText).replace(single, String(replacement ?? ''));
+  }
+
   function replaceAll(content, matcher, replacement) {
-    const regex = new RegExp(matcher.source, matcher.flags.includes('g') ? matcher.flags : `${matcher.flags}g`);
-    return String(content || '').replace(regex, replacement);
+    const regex = cloneMatcher(matcher);
+    const text = String(content || '');
+    if (matcher.literal === true) {
+      return text.replace(regex, () => String(replacement ?? ''));
+    }
+    return text.replace(regex, String(replacement ?? ''));
   }
 
   function replaceFirst(content, matcher, replacement) {
     const matches = findMatches(content, matcher);
     if (!matches.length) return String(content || '');
-    return replaceAt(content, matches[0], replacement);
+    const first = matches[0];
+    return replaceAt(content, first, replacementText(matcher, first.text, replacement));
   }
 
   function highlightElement(element, matcher, className) {
@@ -69,24 +95,30 @@
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
         if (/^(SCRIPT|STYLE|TEXTAREA)$/.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
-        if (parent.closest('.mermaid, .search-hit')) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('.line-number, .source-editor-gutter, .search-hit, mark')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (parent.closest('svg, .mermaid, .mermaid-block, .mermaid-error, mjx-container')) {
+          return NodeFilter.FILTER_REJECT;
+        }
         return NodeFilter.FILTER_ACCEPT;
       }
     });
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
+    const regex = cloneMatcher(matcher);
     let count = 0;
     for (const node of nodes) {
       const text = node.nodeValue;
-      if (!matcher.test(text)) {
-        matcher.lastIndex = 0;
+      regex.lastIndex = 0;
+      if (!regex.test(text)) {
         continue;
       }
-      matcher.lastIndex = 0;
+      regex.lastIndex = 0;
       const fragment = document.createDocumentFragment();
       let lastIndex = 0;
       let match;
-      while ((match = matcher.exec(text)) !== null) {
+      while ((match = regex.exec(text)) !== null) {
         if (match.index > lastIndex) fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
         const mark = document.createElement('mark');
         mark.className = hitClass;
@@ -94,7 +126,7 @@
         fragment.appendChild(mark);
         lastIndex = match.index + match[0].length;
         count += 1;
-        if (match[0].length === 0) matcher.lastIndex += 1;
+        if (match[0].length === 0) regex.lastIndex += 1;
       }
       if (lastIndex < text.length) fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
       node.parentNode.replaceChild(fragment, node);
@@ -107,6 +139,7 @@
     buildMatcher,
     findMatches,
     replaceAt,
+    replacementText,
     replaceAll,
     replaceFirst,
     highlightElement,

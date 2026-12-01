@@ -433,7 +433,7 @@ function registerIpc() {
 
   ipcMain.on('window:set-zoom', (_event, level) => {
     if (!state.mainWindow) return;
-    const value = Math.max(-3, Math.min(3, Number(level) || 0));
+    const value = Math.max(-4, Math.min(6, Number(level) || 0));
     state.mainWindow.webContents.setZoomLevel(value);
   });
 }
@@ -441,10 +441,10 @@ function registerIpc() {
 function createWindow() {
   const iconPath = appIconPath();
   const options = {
-    width: 1280,
-    height: 840,
-    minWidth: 860,
-    minHeight: 560,
+    width: 1200,
+    height: 800,
+    minWidth: 800,
+    minHeight: 520,
     backgroundColor: '#181818',
     frame: false,
     show: false,

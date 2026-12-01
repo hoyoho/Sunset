@@ -162,7 +162,7 @@ class DocumentService {
   async deleteDirectory(folderPath) {
     const location = this.parseLocation(folderPath);
     if (location.segments.length === 1) {
-      throw createError('E_FORBIDDEN', '不能删除一级分类');
+      return this.workspace.deleteDirectory(location.category, null, { actor: 'ui' });
     }
     if (!location.document) throw createError('E_INVALID_ARGUMENT', 'document 不能为空');
     return this.workspace.deleteDirectory(location.category, location.document, { actor: 'ui' });

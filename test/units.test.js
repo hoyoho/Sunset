@@ -92,6 +92,11 @@ test('主题、缩放与查找纯函数', () => {
   assert.equal(zoom.decreaseZoom(0.75), 0.75);
   assert.equal(zoom.formatZoom(1.1), '110%');
   assert.equal(zoom.levelToZoom(zoom.zoomToLevel(1.25)), 1.25);
+  assert.equal(zoom.clampLevel(10), 6);
+  assert.equal(zoom.clampLevel(-9), -4);
+  assert.equal(zoom.increaseLevel(5.5), 6);
+  assert.equal(zoom.decreaseLevel(-3.5), -4);
+  assert.equal(zoom.increaseLevel(0), 0.5);
 
   const matcher = search.buildMatcher('hello', { caseSensitive: false });
   const matches = search.findMatches('hello\nHello world', matcher);
@@ -100,5 +105,7 @@ test('主题、缩放与查找纯函数', () => {
   assert.equal(matches[1].line, 2);
   assert.equal(search.replaceFirst('a a a', search.buildMatcher('a', {}), 'b'), 'b a a');
   assert.equal(search.replaceAll('a a a', search.buildMatcher('a', {}), 'b'), 'b b b');
+  assert.equal(search.replaceFirst('a', search.buildMatcher('a', {}), '$1'), '$1');
+  assert.equal(search.replaceAll('a a', search.buildMatcher('(a)', { regex: true }), '[$1]'), '[a] [a]');
   assert.throws(() => search.buildMatcher('(', { regex: true }), /正则/);
 });
