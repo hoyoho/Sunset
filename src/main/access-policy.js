@@ -51,8 +51,18 @@ async function requireStateCapability(rootDir, folderPath, key, message) {
   return caps;
 }
 
+async function requireSourceWrite(rootDir, folderPath, { fromGui = false } = {}) {
+  const caps = getCapabilities(rootDir, folderPath);
+  const structured = caps.editMode === 'structured';
+  if (structured && !fromGui) throw new Error('结构化文档请用 patch_entry');
+  requireCapability(rootDir, folderPath, fromGui ? 'guiSourceEdit' : 'writeSource');
+  await requireStateCapability(rootDir, folderPath, structured ? 'canWriteEntries' : 'canWriteSource');
+  return { requireNoComments: structured };
+}
+
 module.exports = {
   requireCapability,
   getFolderStatus,
-  requireStateCapability
+  requireStateCapability,
+  requireSourceWrite
 };

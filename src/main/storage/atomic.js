@@ -9,7 +9,7 @@ function tempName() {
 }
 
 /** 异步原子写入：同目录临时文件独占创建，fsync 后 rename 覆盖目标 */
-async function writeFileAtomic(targetPath, content) {
+async function writeFileAtomic(targetPath, content, { beforeRename } = {}) {
   if (typeof targetPath !== 'string' || typeof content !== 'string') {
     throw new Error('参数无效');
   }
@@ -23,6 +23,7 @@ async function writeFileAtomic(targetPath, content) {
     await handle.sync();
     await handle.close();
     handle = null;
+    if (beforeRename) await beforeRename();
     await fs.rename(tempPath, targetPath);
   } catch (error) {
     if (handle) {

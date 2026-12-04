@@ -426,13 +426,14 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'write_source',
-      description: '整体写入自由文本文档的源码。',
+      description: '用完整 Markdown 覆盖自由文本文档。先用 read_source 读取目标版本，再传入该结果的 sourceHash 检测冲突。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           content: { type: 'string' },
-          version: { type: 'string' }
+          version: { type: 'string' },
+          expectHash: { type: 'string', description: 'read_source 返回的整份文件 sourceHash。' }
         },
         required: ['category', 'document', 'content'],
         additionalProperties: false
@@ -442,19 +443,21 @@ function createToolDefinitions(workspace) {
         args.document,
         args.content,
         args.version,
-        { actor: 'agent' }
+        { actor: 'agent', expectHash: args.expectHash }
       )
     },
     {
       name: 'patch_source',
-      description: '精确替换自由文本文档中的字符串。',
+      description: '精确替换自由文本文档中的字符串。默认要求唯一匹配，传入 read_source 的 sourceHash 可检测读取后发生的变更。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           oldString: { type: 'string' },
           newString: { type: 'string' },
-          replaceAll: { type: 'boolean' }
+          replaceAll: { type: 'boolean' },
+          version: { type: 'string' },
+          expectHash: { type: 'string', description: 'read_source 返回的整份文件 sourceHash。' }
         },
         required: ['category', 'document', 'oldString', 'newString'],
         additionalProperties: false
@@ -462,7 +465,9 @@ function createToolDefinitions(workspace) {
       handler: (args) => requireWorkspace().patchSource(args.category, args.document, {
         oldString: args.oldString,
         newString: args.newString,
-        replaceAll: args.replaceAll
+        replaceAll: args.replaceAll,
+        version: args.version,
+        expectHash: args.expectHash
       }, { actor: 'agent' })
     },
     {
@@ -898,7 +903,8 @@ class McpService {
     return {
       protocolVersion,
       capabilities: { tools: {} },
-      serverInfo: { name: 'sunset-mcp', version: '1.0.0' }
+      serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
+      instructions: '先用 get_file_view 定位文档，再用 get_info 确认能力、版本与字段。自由文本局部修改用 read_source 和 patch_source，写入时传入 sourceHash 作为 expectHash。结构化内容用 get_entries 和 patch_entry。评论行号应来自同一版本的原文。'
     };
   }
 

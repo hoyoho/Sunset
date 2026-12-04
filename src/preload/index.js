@@ -13,15 +13,15 @@ contextBridge.exposeInMainWorld('sunset', {
   listFolders: (rootDir) => ipcRenderer.invoke('fs:list-folders', rootDir),
   scanFolder: (rootDir, folderPath) => ipcRenderer.invoke('fs:scan-folder', rootDir, folderPath),
   readMarkdown: (rootDir, filePath) => ipcRenderer.invoke('fs:read-markdown', rootDir, filePath),
-  writeMarkdown: (rootDir, filePath, content) =>
-    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content),
+  writeMarkdown: (rootDir, filePath, content, expectHash) =>
+    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content, expectHash),
   createMarkdown: (rootDir, parent, name) =>
     ipcRenderer.invoke('fs:create-markdown', rootDir, parent, name),
   createDirectory: (rootDir, parent, name) =>
     ipcRenderer.invoke('fs:create-directory', rootDir, parent, name),
   iterateFolder: (rootDir, folderPath) => ipcRenderer.invoke('fs:iterate-folder', rootDir, folderPath),
-  saveComments: (rootDir, filePath, comments) =>
-    ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments),
+  saveComments: (rootDir, filePath, comments, expectedRevision) =>
+    ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments, expectedRevision),
   deleteDirectory: (rootDir, folderPath) =>
     ipcRenderer.invoke('fs:delete-directory', rootDir, folderPath),
   retryDelete: (rootDir, taskId) => ipcRenderer.invoke('fs:retry-delete', rootDir, taskId),

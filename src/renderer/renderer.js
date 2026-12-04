@@ -1290,8 +1290,11 @@ async function saveSourceEditing() {
   const textarea = getSourceEditor();
   if (!textarea) return false;
   const value = textarea.value;
+  const snapshot = currentSnapshot;
   try {
-    await window.sunset.writeMarkdown(rootDirectory, currentSnapshot.filePath, value);
+    const saved = await window.sunset.writeMarkdown(rootDirectory, snapshot.filePath, value, snapshot.sourceHash);
+    if (currentSnapshot !== snapshot || getSourceEditor() !== textarea) return false;
+    snapshot.sourceHash = saved.sourceHash;
     currentSource = value;
     currentSnapshot.content = value;
     currentSnapshot.totalLines = String(value).split('\n').length;
@@ -1299,8 +1302,9 @@ async function saveSourceEditing() {
     currentOutline = buildOutline(currentSource);
     if (!outlineEl.hidden) renderOutline();
     refreshSearchIfOpen();
-    showToast('已保存');
-    return true;
+    const hasNewEdits = textarea.value !== value;
+    showToast(hasNewEdits ? '已保存提交的内容，后续修改尚未保存' : '已保存');
+    return !hasNewEdits;
   } catch (error) {
     showToast(`保存失败：${errorText(error)}`);
     return false;
@@ -1643,11 +1647,13 @@ async function handleDataChanged(payload) {
     return;
   }
   if (type === 'comments') {
-    if (!currentSnapshot) return;
+    const snapshot = currentSnapshot;
+    if (!snapshot) return;
     try {
-      const data = await window.sunset.readMarkdown(rootDirectory, currentSnapshot.filePath);
-      if (!data || !currentSnapshot) return;
-      commentsStore.set(commentStoreKey(currentSnapshot.filePath), Array.isArray(data.comments) ? data.comments.slice() : []);
+      const data = await window.sunset.readMarkdown(rootDirectory, snapshot.filePath);
+      if (!data || currentSnapshot !== snapshot) return;
+      commentsStore.set(commentStoreKey(snapshot.filePath), Array.isArray(data.comments) ? data.comments.slice() : []);
+      snapshot.commentRevision = data.commentRevision;
       renderComments();
       updateCommentPane();
       applyCommentMarkers();
@@ -1818,9 +1824,8 @@ async function removeComment(comment) {
   const key = currentSnapshot ? commentStoreKey(currentSnapshot.filePath) : '';
   if (!key) return;
   const next = getComments().filter((item) => item !== comment && item.id !== comment.id);
-  commentsStore.set(key, next);
   try {
-    await persistComments();
+    await persistComments(next);
     renderComments();
     updateCommentPane();
     applyCommentMarkers();
@@ -1830,11 +1835,11 @@ async function removeComment(comment) {
   }
 }
 
-async function persistComments() {
+async function persistComments(comments, expectedRevision = currentSnapshot?.commentRevision) {
   if (!currentSnapshot) return false;
   const snapshot = currentSnapshot;
   const key = commentStoreKey(snapshot.filePath);
-  const payload = getComments().map((item) => ({
+  const payload = comments.map((item) => ({
     id: item.id,
     line: item.line,
     quote: item.quote,
@@ -1842,15 +1847,16 @@ async function persistComments() {
     role: item.role
   }));
   const seq = ++commentSaveSeq;
-  const result = await window.sunset.saveComments(rootDirectory, snapshot.filePath, payload);
+  const result = await window.sunset.saveComments(rootDirectory, snapshot.filePath, payload, expectedRevision);
   if (seq !== commentSaveSeq) return false;
-  if (!currentSnapshot || commentStoreKey(currentSnapshot.filePath) !== key) return false;
+  if (currentSnapshot !== snapshot) return false;
   let list = [];
   if (Array.isArray(result)) list = result.slice();
   else if (result && Array.isArray(result.comments)) list = result.comments.slice();
   else list = payload.map((item) => ({ ...item }));
   commentsStore.set(key, list);
-  currentSnapshot.comments = list;
+  snapshot.comments = list;
+  snapshot.commentRevision = result.commentRevision;
   return true;
 }
 
@@ -1881,7 +1887,7 @@ function openPopover(block, x, y) {
   }
   const line = Number(block && block.dataset ? block.dataset.line : 0) || 1;
   const quote = blockQuote(block);
-  popoverState = { comment: null, line, quote };
+  popoverState = { comment: null, line, quote, revision: currentSnapshot?.commentRevision };
   popoverMetaEl.textContent = `第 ${line} 行 · ${quote || '（整行）'}`;
   commentInputEl.value = '';
   commentSubmitEl.textContent = '添加';
@@ -1898,7 +1904,7 @@ function openEditPopover(comment) {
   }
   const line = Number(comment.line) || 1;
   const quote = String(comment.quote || '');
-  popoverState = { comment, line, quote };
+  popoverState = { comment, line, quote, revision: currentSnapshot?.commentRevision };
   popoverMetaEl.textContent = `第 ${line} 行 · ${quote || '（整行）'}`;
   commentInputEl.value = comment.text || '';
   commentSubmitEl.textContent = '保存';
@@ -1914,7 +1920,7 @@ async function submitComment() {
   if (!popoverState || !currentSnapshot) return;
   const text = commentInputEl.value.trim();
   if (!text) return;
-  const { comment, line, quote } = popoverState;
+  const { comment, line, quote, revision } = popoverState;
   if (comment && !canModifyCommentNow()) {
     showToast('当前状态不可修改评论');
     return;
@@ -1925,14 +1931,10 @@ async function submitComment() {
   }
   commentSubmitEl.disabled = true;
   try {
-    if (comment) {
-      comment.line = line;
-      comment.quote = quote;
-      comment.text = text;
-    } else {
-      getComments().push(ensureCommentId({ line, quote, text, role: '用户', createdAt: '' }));
-    }
-    await persistComments();
+    const next = comment
+      ? getComments().map((item) => item.id === comment.id ? { ...item, line, quote, text } : item)
+      : [...getComments(), ensureCommentId({ line, quote, text, role: '用户', createdAt: '' })];
+    await persistComments(next, revision);
     hidePopover();
     renderComments();
     updateCommentPane();

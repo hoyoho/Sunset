@@ -11,7 +11,8 @@ const {
 } = require('./policy');
 const {
   requireCapability,
-  requireStateCapability
+  requireStateCapability,
+  requireSourceWrite
 } = require('./access-policy');
 const {
   enqueueWrite,
@@ -718,9 +719,7 @@ function createWorkspaceService(input, options = {}) {
     void operationOptions;
     return enqueueWrite(getRoot(), async () => {
       const state = await versionState(category, document, args.version);
-      if (state.type.editMode === 'structured') throw new Error('结构化文档请用 patch_entry');
-      await requireCapability(state.root, state.folderPath, 'writeSource');
-      await requireStateCapability(state.root, state.folderPath, 'canWriteSource');
+      await requireSourceWrite(state.root, state.folderPath);
       assertLatest(state);
       const data = await readData(state);
       const replaced = replaceExact(
@@ -729,7 +728,9 @@ function createWorkspaceService(input, options = {}) {
         args.newString,
         args.replaceAll === true
       );
-      await files.writeMarkdownContent(state.root, state.target.filePath, replaced.content);
+      await files.writeMarkdownContent(state.root, state.target.filePath, replaced.content, {
+        expectHash: args.expectHash ?? data.sourceHash
+      });
       return {
         category: state.category,
         document: state.document,
@@ -753,6 +754,7 @@ function createWorkspaceService(input, options = {}) {
       document: state.document,
       version: state.target.version,
       fileName: fileNameOf(data, state.target.fileName),
+      sourceHash: data.sourceHash,
       ...result
     };
   }
@@ -764,19 +766,19 @@ function createWorkspaceService(input, options = {}) {
   }
 
   async function writeSource(category, document, content, version, operationOptions = {}) {
-    void operationOptions;
     return enqueueWrite(getRoot(), async () => {
       const state = await versionState(category, document, version);
-      if (state.type.editMode === 'structured') throw new Error('结构化文档请用 patch_entry');
-      await requireCapability(state.root, state.folderPath, 'writeSource');
-      await requireStateCapability(state.root, state.folderPath, 'canWriteSource');
+      await requireSourceWrite(state.root, state.folderPath);
       assertLatest(state);
       const text = String(content ?? '');
-      await files.writeMarkdownContent(state.root, state.target.filePath, text);
+      const saved = await files.writeMarkdownContent(state.root, state.target.filePath, text, {
+        expectHash: operationOptions.expectHash
+      });
       return {
         category: state.category,
         document: state.document,
         version: state.target.version,
+        sourceHash: saved.sourceHash,
         bytes: Buffer.byteLength(text, 'utf8')
       };
     });

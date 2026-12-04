@@ -288,14 +288,14 @@ function registerIpc() {
     return documentsFor(root).iterateFolder(root, folderPath);
   });
 
-  ipcMain.handle('fs:save-comments', async (_event, rootDir, filePath, comments) => {
+  ipcMain.handle('fs:save-comments', async (_event, rootDir, filePath, comments, expectedRevision) => {
     const root = resolveRoot(rootDir);
-    return documentsFor(root).saveComments(root, filePath, comments);
+    return documentsFor(root).saveComments(root, filePath, comments, expectedRevision);
   });
 
-  ipcMain.handle('fs:write-markdown', async (_event, rootDir, filePath, content) => {
+  ipcMain.handle('fs:write-markdown', async (_event, rootDir, filePath, content, expectHash) => {
     const root = resolveRoot(rootDir);
-    return documentsFor(root).writeMarkdown(root, filePath, content);
+    return documentsFor(root).writeMarkdown(root, filePath, content, expectHash);
   });
 
   ipcMain.handle('fs:delete-directory', async (_event, rootDir, folderPath) => {

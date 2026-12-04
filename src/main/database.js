@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { stamp } = require('./time');
@@ -109,6 +110,10 @@ function mapComment(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+function commentRevision(comments) {
+  return createHash('sha256').update(JSON.stringify(comments)).digest('hex');
 }
 
 function mapDeleteTask(row) {
@@ -292,19 +297,23 @@ async function countCommentsForFiles(rootDir, targetPaths) {
  * 整表替换某个文件的评论：按 comment_id 保留 createdAt；
  * quote/text/role 未变时保留 updatedAt（仅行号平移不算内容变化）。
  */
-async function replaceComments(rootDir, targetPath, comments) {
+async function replaceComments(rootDir, targetPath, comments, expectedRevision) {
   const db = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, targetPath);
   const items = Array.isArray(comments) ? comments : [];
-  const existing = db
-    .prepare('SELECT comment_id, quote, text, role, created_at, updated_at FROM document_comments WHERE file_path = ?')
-    .all(key);
-  const previous = new Map();
-  for (const row of existing) previous.set(row.comment_id, row);
   const ts = stamp();
 
-  db.exec('BEGIN');
+  db.exec('BEGIN IMMEDIATE');
   try {
+    const existing = db
+      .prepare('SELECT * FROM document_comments WHERE file_path = ? ORDER BY line ASC, id ASC')
+      .all(key);
+    if (expectedRevision !== undefined && commentRevision(existing.map(mapComment)) !== expectedRevision) {
+      const error = new Error('E_COMMENT_CONFLICT：评论已被其他操作更新，请刷新后重试。');
+      error.code = 'E_COMMENT_CONFLICT';
+      throw error;
+    }
+    const previous = new Map(existing.map((row) => [row.comment_id, row]));
     db.prepare('DELETE FROM document_comments WHERE file_path = ?').run(key);
     const insert = db.prepare(`
       INSERT INTO document_comments (file_path, comment_id, line, quote, text, role, created_at, updated_at)
@@ -490,6 +499,7 @@ module.exports = {
   setDocumentStatus,
   removeDocumentState,
   getComments,
+  commentRevision,
   countComments,
   countCommentsForFiles,
   replaceComments,

@@ -169,6 +169,63 @@ test('状态只进不退，迭代产生新版本并令旧版本陈旧', async ()
   }
 });
 
+test('GUI 源码保存拒绝过期内容和评审状态写入', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+    const document = '冲突检测';
+    const { filePath } = await service.createMarkdown(ctx.root, path.join(ctx.root, category), document);
+    fs.writeFileSync(filePath, '# 初始\n');
+    const snapshot = await service.readMarkdown(ctx.root, filePath);
+    assert.match(snapshot.sourceHash, /^[a-f0-9]{64}$/);
+    await workspace.writeSource(category, document, '# MCP 修改\n', snapshot.version, {
+      expectHash: snapshot.sourceHash
+    });
+    await assert.rejects(service.writeMarkdown(ctx.root, filePath, '# 草稿\n', snapshot.sourceHash), {
+      code: 'E_SOURCE_CONFLICT'
+    });
+    const latest = await service.readMarkdown(ctx.root, filePath);
+    fs.writeFileSync(filePath, '# 外部修改\n');
+    await assert.rejects(workspace.writeSource(category, document, '# 覆盖\n', latest.version, {
+      expectHash: latest.sourceHash
+    }), { code: 'E_SOURCE_CONFLICT' });
+    assert.equal(fs.readFileSync(filePath, 'utf8'), '# 外部修改\n');
+    await workspace.setStatus(category, document, 'review', { actor: 'ui' });
+    await assert.rejects(service.writeMarkdown(ctx.root, filePath, '# 评审中写入\n'));
+    assert.equal(fs.readFileSync(filePath, 'utf8'), '# 外部修改\n');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('GUI 评论快照过期时保留 MCP 新增的评论', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+    const document = '评论并发';
+    const { filePath } = await service.createMarkdown(ctx.root, path.join(ctx.root, category), document);
+    fs.writeFileSync(filePath, '# 评审内容\n');
+    await workspace.setStatus(category, document, 'review', { actor: 'ui' });
+    const initial = await service.readMarkdown(ctx.root, filePath);
+    await workspace.addComment(category, document, { line: 1, text: 'MCP 评论' });
+    const guiComment = { id: 'gui-comment', line: 1, text: 'GUI 评论' };
+    await assert.rejects(
+      service.saveComments(ctx.root, filePath, [guiComment], initial.commentRevision),
+      { code: 'E_COMMENT_CONFLICT' }
+    );
+    const fresh = await service.readMarkdown(ctx.root, filePath);
+    assert.deepEqual(fresh.comments.map((item) => item.text), ['MCP 评论']);
+    const saved = await service.saveComments(ctx.root, filePath, [...fresh.comments, guiComment], fresh.commentRevision);
+    assert.equal(saved.commentCount, 2);
+    assert.notEqual(saved.commentRevision, fresh.commentRevision);
+    assert.equal(saved.commentRevision, (await service.readMarkdown(ctx.root, filePath)).commentRevision);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('项目记忆增删改查需要删除确认', async () => {
   let confirmCalls = 0;
   const ctx = createContext({

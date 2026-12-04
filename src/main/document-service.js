@@ -12,7 +12,8 @@ const { createWorkspaceService } = require('./workspace');
 const {
   requireCapability,
   getFolderStatus,
-  requireStateCapability
+  requireStateCapability,
+  requireSourceWrite
 } = require('./access-policy');
 const { enqueueWrite, isWriteTimedOut } = require('./storage/write-queue');
 const {
@@ -273,6 +274,8 @@ function createDocumentService(getRootDir, options = {}) {
       version: versionOfFileName(fileName),
       fileName,
       filePath: key.filePath,
+      sourceHash: data.sourceHash,
+      commentRevision: database.commentRevision(comments),
       content,
       totalLines: countLines(content),
       comments,
@@ -338,29 +341,30 @@ function createDocumentService(getRootDir, options = {}) {
 
   // ---------- 源码编辑 ----------
 
-  async function writeMarkdown(rootDir, filePath, content) {
+  async function writeMarkdown(rootDir, filePath, content, expectHash) {
     const key = keyOfFile(filePath, rootDir);
     return withWrite(key.root, 'writeMarkdown', key.relative, async () => {
-      await requireCapability(key.root, key.folderPath, 'guiSourceEdit');
-      const caps = await getPolicyCapabilities(key.root, key.folderPath);
+      const constraints = await requireSourceWrite(key.root, key.folderPath, { fromGui: true });
       const text = String(content ?? '');
       const result = await files.writeMarkdownContent(key.root, key.filePath, text, {
         ignoreStatus: true,
-        requireNoComments: Boolean(caps && caps.editMode === 'structured')
+        ...constraints,
+        expectHash
       });
       return {
         category: key.category,
         document: key.document,
         version: versionOfFileName((result && result.fileName) || key.fileName),
         fileName: (result && result.fileName) || key.fileName,
-        bytes: Buffer.byteLength(text, 'utf8')
+        bytes: Buffer.byteLength(text, 'utf8'),
+        sourceHash: result.sourceHash
       };
     });
   }
 
   // ---------- 评论 ----------
 
-  async function saveComments(rootDir, filePath, comments) {
+  async function saveComments(rootDir, filePath, comments, expectedRevision) {
     const key = keyOfFile(filePath, rootDir);
     const incoming = Array.isArray(comments) ? comments : [];
     return withWrite(key.root, 'saveComments', key.relative, async () => {
@@ -417,9 +421,9 @@ function createDocumentService(getRootDir, options = {}) {
         await requireStateCapability(key.root, key.folderPath, 'canModifyComment');
       }
 
-      const saved = await files.saveComments(key.root, key.filePath, normalized);
+      const saved = await files.saveComments(key.root, key.filePath, normalized, expectedRevision);
       const stored = savedComments(saved) || normalized;
-      return { comments: stored, commentCount: stored.length };
+      return { comments: stored, commentCount: stored.length, commentRevision: database.commentRevision(stored) };
     });
   }
 
