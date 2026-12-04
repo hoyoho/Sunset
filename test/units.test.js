@@ -126,6 +126,8 @@ test('缩放纯函数', () => {
 });
 
 test('查找工具纯正则 API', () => {
+  assert.deepEqual(search.findRanges('😀', /(?:)/gu, 4).map(range => range.start), [0, 2]);
+  assert.deepEqual(search.findRanges('abc', /a/g, 0), []);
   const literal = search.buildRegExp('hello', { caseSensitive: false });
   assert.equal(literal.flags.includes('g'), true);
   assert.deepEqual(

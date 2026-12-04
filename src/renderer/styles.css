@@ -493,7 +493,15 @@ button:disabled {
 }
 
 .tree-caret {
-  flex: 0 0 0;
+  display: grid;
+  place-items: center;
+  flex: 0 0 20px;
+  align-self: stretch;
+  margin: -7px -2px -7px -6px;
+}
+
+.tree-caret::before {
+  content: '';
   width: 0;
   height: 0;
   border-top: 3px solid transparent;
@@ -502,7 +510,7 @@ button:disabled {
   transition: transform 0.12s ease;
 }
 
-.tree-caret.open {
+.tree-caret.open::before {
   transform: rotate(90deg);
 }
 
@@ -858,6 +866,11 @@ button:disabled {
   cursor: default;
 }
 
+.search-panel button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
 .search-option:hover {
   color: var(--text);
   border-color: var(--text-muted);
@@ -1066,6 +1079,14 @@ mark.search-hit-current {
 
 /* 正文排版 */
 
+.markdown:not(.is-editing) > .md-block + .md-block {
+  margin-top: 0.6em;
+}
+
+.markdown:not(.is-editing) > .md-block + .md-block:has(.md-block-body > :is(h1, h2, h3, h4, h5, h6):first-child) {
+  margin-top: 1.5em;
+}
+
 .markdown h1,
 .markdown h2,
 .markdown h3 {
@@ -1141,13 +1162,28 @@ mark.search-hit-current {
   font-size: 12.5px;
 }
 
-.markdown table {
-  display: block;
-  width: 100%;
-  margin: 14px 0;
-  border-collapse: collapse;
+.markdown .table-scroll {
+  max-width: 100%;
   overflow-x: auto;
-  font-size: 13px;
+  margin: 14px 0;
+}
+
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: inherit;
+}
+
+.markdown .field-table {
+  table-layout: fixed;
+}
+
+.markdown .field-table th:first-child {
+  width: 30%;
+}
+
+.markdown .field-table td {
+  overflow-wrap: anywhere;
 }
 
 .markdown th,

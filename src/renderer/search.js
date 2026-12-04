@@ -28,12 +28,16 @@
     const content = String(text == null ? '' : text);
     if (!regex) return [];
     const max = limit === undefined ? Infinity : limit;
+    if (max <= 0) return [];
     const pattern = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`);
     const ranges = [];
     let match;
     while ((match = pattern.exec(content)) !== null) {
       ranges.push({ start: match.index, end: match.index + match[0].length, text: match[0] });
-      if (match[0].length === 0) pattern.lastIndex += 1;
+      if (match[0].length === 0) {
+        const codePoint = content.codePointAt(pattern.lastIndex);
+        pattern.lastIndex += pattern.unicode && codePoint > 0xffff ? 2 : 1;
+      }
       if (ranges.length >= max) break;
     }
     return ranges;

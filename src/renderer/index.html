@@ -199,7 +199,7 @@
               <div class="search-input-wrap">
                 <input
                   class="search-input"
-                  id="search-input"
+                  id="search-input" aria-label="查找内容"
                   type="text"
                   placeholder="查找..."
                   autocomplete="off"
@@ -208,7 +208,7 @@
                 <div class="search-options">
                   <button
                     class="search-option"
-                    id="search-regex"
+                    id="search-regex" aria-label="正则表达式"
                     type="button"
                     title="正则表达式"
                     aria-pressed="false"
@@ -217,7 +217,7 @@
                   </button>
                   <button
                     class="search-option"
-                    id="search-case"
+                    id="search-case" aria-label="区分大小写"
                     type="button"
                     title="区分大小写"
                     aria-pressed="false"
@@ -226,7 +226,7 @@
                   </button>
                   <button
                     class="search-option"
-                    id="search-word"
+                    id="search-word" aria-label="全词匹配"
                     type="button"
                     title="全词匹配"
                     aria-pressed="false"
@@ -246,7 +246,7 @@
                     <path d="M2.5 4.5L6 8l3.5-3.5" />
                   </svg>
                 </button>
-                <span class="search-status" id="search-status"></span>
+                <span class="search-status" id="search-status" role="status"></span>
                 <button class="search-nav search-close" id="search-close" type="button" title="关闭（Esc）">
                   <svg viewBox="0 0 12 12" aria-hidden="true">
                     <path d="M3 3l6 6M9 3l-6 6" />
@@ -266,7 +266,7 @@
               <div class="search-input-wrap">
                 <input
                   class="search-input"
-                  id="search-replace-input"
+                  id="search-replace-input" aria-label="替换为"
                   type="text"
                   placeholder="替换为..."
                   autocomplete="off"
@@ -274,7 +274,7 @@
                 />
               </div>
               <div class="search-row-actions search-replace-actions">
-                <button class="search-action" id="search-replace-all" type="button">全部</button>
+                <button class="search-action" id="search-replace-all" type="button">全部替换</button>
                 <button class="search-action" id="search-replace" type="button">替换</button>
               </div>
             </div>

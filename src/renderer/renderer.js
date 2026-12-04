@@ -108,6 +108,7 @@ let rootDirectory = '';
 let initialFolders = [];
 let folderNodes = [];
 let expandedPaths = new Set();
+let treeInitialized = false;
 let selectedFolder = null;
 
 let currentSnapshot = null;
@@ -625,6 +626,16 @@ function createMarkdownBlock(line, token, endLine) {
   }
   if (html && String(html).trim()) {
     body.innerHTML = DOMPurify.sanitize(html);
+    for (const table of body.querySelectorAll('table')) {
+      const headers = table.tHead?.rows[0]?.cells;
+      if (headers?.length === 2 && headers[0].textContent.trim() === '字段' &&
+          headers[1].textContent.trim() === '内容') {
+        table.classList.add('field-table');
+      }
+      const scroll = el('div', 'table-scroll');
+      table.replaceWith(scroll);
+      scroll.appendChild(table);
+    }
   } else {
     const pre = el('pre');
     pre.textContent = String((token && token.raw) || '');
@@ -1078,7 +1089,8 @@ async function refreshTree(options) {
   try {
     const payload = await window.sunset.listFolders(rootDirectory);
     folderNodes = normalizeFolderNodes(payload);
-    if (!expandedPaths.size) {
+    if (!treeInitialized) {
+      treeInitialized = true;
       folderNodes.filter((node) => node.depth === 0).forEach((node) => expandedPaths.add(node.path));
     }
     if (selectedFolder) {
@@ -2538,6 +2550,7 @@ async function applyRootDirectory(root) {
   rootDirectory = String(root || '');
   folderNodes = [];
   expandedPaths = new Set();
+  treeInitialized = false;
   selectedFolder = null;
   currentSnapshot = null;
   currentSource = '';
