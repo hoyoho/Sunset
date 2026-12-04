@@ -1,56 +1,58 @@
 'use strict';
 
-const { getType } = require('./document-types');
-const { STATUS, STATUS_RANK } = require('./constants');
-const { createError } = require('./errors');
+const path = require('node:path');
+const { scanFolder } = require('./files');
+const { getDocumentStatus } = require('./database');
+const { getTypeForFolderPath } = require('./document-types');
+const { getCapabilities } = require('./policy');
 
-function isRuleAllowed(typeId, ruleKey, status) {
-  const rules = getType(typeId).rules || {};
-  const list = rules[ruleKey] || [];
-  return list.includes(status === undefined ? null : status);
+function assertInsideRoot(rootDir, folderPath) {
+  if (typeof rootDir !== 'string' || typeof folderPath !== 'string') return false;
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(rootAbs, folderPath);
+  const relative = path.relative(rootAbs, targetAbs);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function assertRule(typeId, ruleKey, status, message) {
-  if (!isRuleAllowed(typeId, ruleKey, status)) {
-    throw createError('E_STATUS', message || '当前状态不允许该操作');
+/** 目录状态：目录不存在、分类级节点或无版本时返回 null，不抛错 */
+async function getFolderStatus(rootDir, folderPath) {
+  if (!assertInsideRoot(rootDir, folderPath)) return null;
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(rootAbs, folderPath);
+  const relative = path.relative(rootAbs, targetAbs);
+  const segments = relative.split(path.sep).filter(Boolean);
+  if (segments.length < 2) return null;
+
+  const type = getTypeForFolderPath(rootDir, folderPath);
+  const scanned = await scanFolder(rootDir, folderPath, { versioned: type.versioned });
+  if (!scanned.exists || !scanned.versions.length) return null;
+
+  if (!type.versioned) return type.statuses.initial;
+  const status = await getDocumentStatus(rootDir, scanned.versions[0].filePath);
+  return status || type.statuses.initial;
+}
+
+/** 能力断言：能力来源统一为 policy.getCapabilities */
+function requireCapability(rootDir, folderPath, key, message) {
+  const caps = getCapabilities(rootDir, folderPath);
+  if (!caps.capabilities[key]) {
+    throw new Error(message || '当前目录不支持该操作');
   }
+  return caps;
 }
 
-function assertCapability(typeId, capability, message) {
-  const type = getType(typeId);
-  if (!type.capabilities[capability]) {
-    throw createError('E_CAPABILITY', message || `当前文档类型不支持 ${capability}`);
+/** 状态能力断言：先取目录状态，再按状态校验 state[key] */
+async function requireStateCapability(rootDir, folderPath, key, message) {
+  const status = await getFolderStatus(rootDir, folderPath);
+  const caps = getCapabilities(rootDir, folderPath, status);
+  if (!caps.state[key]) {
+    throw new Error(message || '当前状态不允许该操作');
   }
-}
-
-function canForwardStatus(current, target) {
-  if (!STATUS_RANK[current] || !STATUS_RANK[target]) return false;
-  return STATUS_RANK[target] >= STATUS_RANK[current];
-}
-
-function assertForwardStatus(current, target) {
-  if (!canForwardStatus(current, target)) {
-    throw createError('E_STATUS_FLOW', `状态不能从 ${current} 流转到 ${target}`);
-  }
-}
-
-function assertStatusFrom(typeId, current) {
-  const type = getType(typeId);
-  if (!(type.rules.statusFrom || []).includes(current)) {
-    throw createError('E_STATUS', current === STATUS.STALE ? '非最大版本不可切换状态' : '当前状态不可切换状态');
-  }
-}
-
-function isMcpStatus(status) {
-  return status === STATUS.REVIEW || status === STATUS.BASELINE;
+  return caps;
 }
 
 module.exports = {
-  isRuleAllowed,
-  assertRule,
-  assertCapability,
-  canForwardStatus,
-  assertForwardStatus,
-  assertStatusFrom,
-  isMcpStatus
+  requireCapability,
+  getFolderStatus,
+  requireStateCapability
 };

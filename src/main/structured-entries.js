@@ -1,383 +1,118 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { getEntryConfig } = require('./entry-configs');
-const { escapeCell, splitRow, unescapeCell, isTableRow, isSeparatorRow, normalizeNewlines } = require('./markdown-utils');
-const { createError } = require('./errors');
+const { markdownCell, splitCells, isTableLine } = require('./markdown-utils');
 
-function computeHash(blockText) {
-  return crypto.createHash('sha1').update(String(blockText).replace(/\s+$/, ''), 'utf8').digest('hex').slice(0, 8);
+const HEADING_PATTERN = /^##\s+(.+?)\s*$/;
+const SIMILAR_TITLE_THRESHOLD = 0.6;
+
+/** 表格单元格还原：markdownCell 写入的 <br> 还原为换行 */
+function cellText(value) {
+  return String(value ?? '').replace(/<br\s*\/?>/gi, '\n');
 }
 
-function normalizeForSimilar(text) {
-  return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+/** 条目内容 hash：仅对 trimEnd 后的块文本取 sha1 前 8 位 */
+function hashOf(blockText) {
+  return crypto
+    .createHash('sha1')
+    .update(String(blockText).replace(/\s+$/, ''), 'utf8')
+    .digest('hex')
+    .slice(0, 8);
 }
 
-function bigrams(text) {
-  const set = new Map();
-  for (let i = 0; i < text.length - 1; i += 1) {
-    const gram = text.slice(i, i + 2);
-    set.set(gram, (set.get(gram) || 0) + 1);
-  }
-  return set;
-}
-
-function diceCoefficient(a, b) {
-  const left = bigrams(a);
-  const right = bigrams(b);
-  if (left.size === 0 || right.size === 0) return 0;
-  let intersection = 0;
-  for (const [gram, count] of left) {
-    intersection += Math.min(count, right.get(gram) || 0);
-  }
-  return (2 * intersection) / (a.length - 1 + (b.length - 1));
-}
-
-/** 相似标题：bigram Dice >= 0.6，最多 3 条 */
-function similarTitles(title, titles) {
-  const normalized = normalizeForSimilar(title);
-  if (!normalized) return [];
-  return titles
-    .filter((item) => item && item !== title)
-    .map((item) => ({ title: item, score: Math.round(diceCoefficient(normalized, normalizeForSimilar(item)) * 100) / 100 }))
-    .filter((item) => item.score >= 0.6)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3);
-}
-
-function fieldRowsFromBlock(rawRows, config) {
-  const rows = [];
-  for (const raw of rawRows) {
-    const label = raw[0].trim();
-    if (!label) continue;
-    const value = unescapeCell(raw.slice(1).join('|'));
-    const key = config.labelKeys[label] || null;
-    rows.push({ key, label, value });
-  }
-  return rows;
+function isSeparatorRow(cells) {
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(String(cell).trim()));
 }
 
 /**
- * 解析文档中的结构化条目。
- * 返回 { lines, blocks, entries }，blocks 包含没有 ID 的标题块。
+ * 解析文档中的二级标题与紧随其后的字段表格。
+ * 返回 { lines, entries }，无 ID 的标题块同样保留，由 addressableEntries 过滤。
  */
-function parseDocument(content, typeId) {
-  const config = getEntryConfig(typeId);
-  const text = normalizeNewlines(content);
-  const lines = text.split('\n');
-  const blocks = [];
-  if (!config) return { lines, blocks, entries: [] };
-
+function parseDocument(content) {
+  const lines = String(content ?? '').split('\n');
+  const entries = [];
   let inFence = false;
-  let fenceChar = '';
+
   for (let i = 0; i < lines.length; i += 1) {
     const fence = /^\s*(`{3,}|~{3,})/.exec(lines[i]);
     if (fence) {
-      const char = fence[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = char;
-      } else if (char === fenceChar) {
-        inFence = false;
-        fenceChar = '';
-      }
+      inFence = !inFence;
       continue;
     }
     if (inFence) continue;
-    if (!/^##[ \t]+/.test(lines[i])) continue;
-    const title = lines[i].replace(/^##[ \t]+/, '').trim();
+
+    const heading = HEADING_PATTERN.exec(lines[i]);
+    if (!heading) continue;
+    const title = heading[1].trim();
+
     let start = i + 1;
     while (start < lines.length && lines[start].trim() === '') start += 1;
-    if (start >= lines.length || !isTableRow(lines[start])) continue;
-    const rawRows = [];
+    if (start >= lines.length || !isTableLine(lines[start])) continue;
+
+    const rows = [];
     let end = start;
-    while (end < lines.length && isTableRow(lines[end])) {
-      const cells = splitRow(lines[end]);
-      const isHeader = cells[0] && cells[0].trim() === '字段';
-      if (!isHeader && !isSeparatorRow(cells) && cells[0].trim() !== '') {
-        rawRows.push(cells);
+    while (end < lines.length && isTableLine(lines[end])) {
+      const cells = splitCells(lines[end]);
+      const label = (cells[0] || '').trim();
+      if (label && label !== '字段' && !isSeparatorRow(cells)) {
+        rows.push({ label, value: cellText(cells.slice(1).join('|')) });
       }
       end += 1;
     }
-    const rows = fieldRowsFromBlock(rawRows, config);
+
     const fieldMap = {};
     for (const row of rows) {
-      if (row.key && fieldMap[row.key] === undefined) fieldMap[row.key] = row.value;
+      if (fieldMap[row.label] === undefined) fieldMap[row.label] = row.value;
     }
-    const idRow = rows.find((row) => row.label === config.idLabel);
-    const id = idRow ? idRow.value.trim() : '';
     const blockText = lines.slice(i, end).join('\n');
-    const chars = rows.reduce((sum, row) => sum + row.value.length, 0);
-    blocks.push({
+    entries.push({
       title,
-      id,
       line: i + 1,
       endLine: end,
+      endIndex: end,
       rows,
       fieldMap,
-      chars,
-      hash: computeHash(blockText),
+      chars: rows.reduce((sum, row) => sum + row.value.length, 0),
+      hash: hashOf(blockText),
       blockText
     });
   }
-  return { lines, blocks, entries: blocks.filter((block) => block.id) };
+
+  return { lines, entries };
 }
 
-function renderBlock(title, rows) {
-  const lines = [`## ${String(title).trim()}`, '', '| 字段 | 内容 |', '| --- | --- |'];
-  for (const row of rows) {
-    lines.push(`| ${escapeCell(row.label)} | ${escapeCell(row.value)} |`);
+/** 条目标签 -> 配置字段值；fixedRows 中带 key 的行同样读取 */
+function valuesOf(entry, config) {
+  const values = {};
+  for (const row of config.fixedRows || []) {
+    if (!row.key) continue;
+    values[row.key] = entry.fieldMap[row.label] === undefined ? '' : entry.fieldMap[row.label];
   }
-  return lines.join('\n');
+  for (const field of config.fields || []) {
+    values[field.key] = entry.fieldMap[field.label] === undefined ? '' : entry.fieldMap[field.label];
+  }
+  return values;
 }
 
-function findEntry(parsed, config, entryId) {
-  const entry = parsed.entries.find((item) => item.id === entryId);
-  if (!entry) throw createError('E_ENTRY_NOT_FOUND', `未找到条目：${entryId}`);
-  return entry;
+function entryIdOf(entry, config) {
+  const value = entry.fieldMap[config.idLabel];
+  return value === undefined ? '' : String(value).trim();
 }
 
-function allowedFieldKeys(config) {
-  const keys = new Set(config.fieldKeys);
-  for (const fixed of config.fixedRows) keys.add(fixed.key);
-  return keys;
+function addressableEntries(content, config) {
+  return parseDocument(content).entries
+    .map((entry) => {
+      const id = entryIdOf(entry, config);
+      return id ? { ...entry, id } : null;
+    })
+    .filter(Boolean);
 }
 
-function assertKnownFields(config, fields) {
-  const allowed = allowedFieldKeys(config);
-  for (const key of Object.keys(fields || {})) {
-    if (key === 'title') continue;
-    if (!allowed.has(key)) throw createError('E_UNKNOWN_FIELD', `未知字段：${key}`);
-  }
+function parseEntries(content, config) {
+  return addressableEntries(content, config);
 }
 
-function normalizeFields(fields) {
-  if (fields === undefined || fields === null) return {};
-  if (typeof fields !== 'object' || Array.isArray(fields)) {
-    throw createError('E_INVALID_ARGUMENT', 'fields 必须是对象');
-  }
-  return fields;
-}
-
-function valueOf(fields, key) {
-  if (!Object.prototype.hasOwnProperty.call(fields, key)) return undefined;
-  const value = fields[key];
-  return value === undefined || value === null ? '' : String(value);
-}
-
-function uniqueGeneratedId(config, content, parsed) {
-  const existing = new Set(parsed.entries.map((entry) => entry.id));
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const candidate = config.nextId(content);
-    if (candidate && !existing.has(candidate)) return candidate;
-  }
-  throw createError('E_DUPLICATE_ID', '无法生成唯一 ID');
-}
-
-function insertEntry(content, typeId, args) {
-  const config = getEntryConfig(typeId);
-  if (!config) throw createError('E_NOT_STRUCTURED', '当前文档不是结构化文档');
-  const title = String(args.title ?? '').trim();
-  if (!title) throw createError('E_REQUIRED_FIELD', '标题不能为空');
-  const fields = normalizeFields(args.fields);
-  assertKnownFields(config, fields);
-
-  const parsed = parseDocument(content, typeId);
-  let id = valueOf(fields, config.idKey);
-  if (id === undefined || id.trim() === '') {
-    if (!config.nextId) throw createError('E_REQUIRED_FIELD', `${config.idLabel} 不能为空`);
-    id = uniqueGeneratedId(config, normalizeNewlines(content), parsed);
-  }
-  id = id.trim();
-  if (parsed.entries.some((entry) => entry.id === id)) {
-    throw createError('E_DUPLICATE_ID', `条目 ID 重复：${id}`);
-  }
-
-  const rows = [];
-  for (const fixed of config.fixedRows) {
-    const provided = valueOf(fields, fixed.key);
-    const value = fixed.key === config.idKey ? id : (provided === undefined ? (fixed.value || '') : provided);
-    rows.push({ key: fixed.key, label: fixed.label, value });
-  }
-  for (const definition of config.fields) {
-    const provided = valueOf(fields, definition.key);
-    if (provided === undefined) continue;
-    if (provided.trim() === '') continue;
-    rows.push({ key: definition.key, label: definition.label, value: provided });
-  }
-  for (const key of config.required) {
-    const row = rows.find((item) => item.key === key);
-    if (!row || !String(row.value).trim()) {
-      throw createError('E_REQUIRED_FIELD', `必填字段不能为空：${config.fieldLabels[key] || key}`);
-    }
-  }
-
-  const block = renderBlock(title, rows);
-  const text = normalizeNewlines(content);
-  const trimmed = text.replace(/\s*$/, '');
-  const prefix = trimmed ? `${trimmed}\n\n` : '';
-  const newContent = `${prefix}${block}\n`;
-  const startLine = prefix ? prefix.split('\n').length : 1;
-  const newBlockLines = block.split('\n').length;
-  const entry = {
-    id,
-    title,
-    line: startLine,
-    endLine: startLine + newBlockLines - 1,
-    hash: computeHash(block)
-  };
-  const titles = parsed.entries.map((item) => item.title);
-  const similar = similarTitles(title, titles);
-  return {
-    content: newContent,
-    entry,
-    range: { startLine: entry.line, endLine: entry.endLine },
-    similar: similar.length ? similar : undefined
-  };
-}
-
-function buildUpdatedRows(entry, config, fields, title) {
-  const rows = [];
-  const used = new Set();
-  for (const fixed of config.fixedRows) {
-    const provided = valueOf(fields, fixed.key);
-    let value;
-    if (fixed.key === config.idKey) value = entry.id;
-    else if (provided !== undefined) value = provided;
-    else if (entry.fieldMap[fixed.key] !== undefined) value = entry.fieldMap[fixed.key];
-    else value = fixed.value || '';
-    rows.push({ key: fixed.key, label: fixed.label, value });
-    used.add(fixed.key);
-  }
-  for (const definition of config.fields) {
-    const provided = valueOf(fields, definition.key);
-    const current = entry.fieldMap[definition.key];
-    const value = provided !== undefined ? provided : (current === undefined ? '' : current);
-    if (!String(value).trim()) continue;
-    rows.push({ key: definition.key, label: definition.label, value });
-    used.add(definition.key);
-  }
-  for (const row of entry.rows) {
-    if (row.key && used.has(row.key)) continue;
-    if (row.key) continue;
-    if (!String(row.value).trim()) continue;
-    rows.push({ key: null, label: row.label, value: row.value });
-  }
-  return rows;
-}
-
-function updateEntry(content, typeId, args) {
-  const config = getEntryConfig(typeId);
-  if (!config) throw createError('E_NOT_STRUCTURED', '当前文档不是结构化文档');
-  const entryId = String(args.entryId ?? '').trim();
-  if (!entryId) throw createError('E_INVALID_ARGUMENT', '必须提供 entryId');
-  const fields = normalizeFields(args.fields);
-  assertKnownFields(config, fields);
-  const parsed = parseDocument(content, typeId);
-  const entry = findEntry(parsed, config, entryId);
-
-  if (Object.prototype.hasOwnProperty.call(fields, config.idKey)) {
-    const nextId = valueOf(fields, config.idKey).trim();
-    if (nextId !== entry.id) throw createError('E_IMMUTABLE_FIELD', 'ID 不可修改');
-  }
-  for (const key of config.immutableKeys || []) {
-    if (!Object.prototype.hasOwnProperty.call(fields, key)) continue;
-    const next = valueOf(fields, key).trim();
-    const current = (entry.fieldMap[key] || '').trim();
-    if (next !== current) {
-      throw createError('E_IMMUTABLE_FIELD', `${config.fieldLabels[key] || key} 不可修改`);
-    }
-  }
-
-  const nextTitle = args.title === undefined ? entry.title : String(args.title).trim();
-  if (!nextTitle) throw createError('E_REQUIRED_FIELD', '标题不能为空');
-  if (args.fields === undefined && args.title === undefined) {
-    throw createError('E_INVALID_ARGUMENT', '必须提供 fields 或 title');
-  }
-
-  const changed = [];
-  if (nextTitle !== entry.title) changed.push('title');
-  for (const key of Object.keys(fields)) {
-    if (key === config.idKey) continue;
-    const next = valueOf(fields, key);
-    const current = entry.fieldMap[key] === undefined ? '' : entry.fieldMap[key];
-    if (String(next) !== String(current)) changed.push(key);
-  }
-
-  const rows = buildUpdatedRows(entry, config, fields, nextTitle);
-  const block = renderBlock(nextTitle, rows);
-  const blockLines = block.split('\n');
-  const lines = parsed.lines.slice();
-  lines.splice(entry.line - 1, entry.endLine - entry.line + 1, ...blockLines);
-  const newStart = entry.line;
-  const newEnd = newStart + blockLines.length - 1;
-  return {
-    content: lines.join('\n'),
-    entry: {
-      id: entry.id,
-      title: nextTitle,
-      line: newStart,
-      endLine: newEnd,
-      hash: computeHash(block)
-    },
-    oldRange: { startLine: entry.line, endLine: entry.endLine },
-    range: { startLine: newStart, endLine: newEnd },
-    changed
-  };
-}
-
-function appendEntry(content, typeId, args) {
-  const config = getEntryConfig(typeId);
-  if (!config || !config.contentKey) throw createError('E_CAPABILITY', '当前文档类型不支持追加');
-  const entryId = String(args.entryId ?? '').trim();
-  if (!entryId) throw createError('E_INVALID_ARGUMENT', '必须提供 entryId');
-  if (args.fields !== undefined || args.title !== undefined) {
-    throw createError('E_INVALID_ARGUMENT', '追加时不能同时提供 fields 或 title');
-  }
-  const text = String(args.text ?? '');
-  if (!text.trim()) throw createError('E_REQUIRED_FIELD', '追加内容不能为空');
-  const parsed = parseDocument(content, typeId);
-  const entry = findEntry(parsed, config, entryId);
-  const current = entry.fieldMap[config.contentKey] || '';
-  const nextValue = current ? `${current}\n${text}` : text;
-  const rows = buildUpdatedRows(entry, config, { [config.contentKey]: nextValue }, entry.title);
-  const block = renderBlock(entry.title, rows);
-  const blockLines = block.split('\n');
-  const lines = parsed.lines.slice();
-  lines.splice(entry.line - 1, entry.endLine - entry.line + 1, ...blockLines);
-  const newEnd = entry.line + blockLines.length - 1;
-  return {
-    content: lines.join('\n'),
-    entry: {
-      id: entry.id,
-      title: entry.title,
-      line: entry.line,
-      endLine: newEnd,
-      hash: computeHash(block)
-    },
-    oldRange: { startLine: entry.line, endLine: entry.endLine },
-    range: { startLine: entry.line, endLine: newEnd },
-    appendedChars: text.length
-  };
-}
-
-function deleteEntry(content, typeId, args) {
-  const config = getEntryConfig(typeId);
-  if (!config) throw createError('E_NOT_STRUCTURED', '当前文档不是结构化文档');
-  const entryId = String(args.entryId ?? '').trim();
-  if (!entryId) throw createError('E_INVALID_ARGUMENT', '必须提供 entryId');
-  const parsed = parseDocument(content, typeId);
-  const entry = findEntry(parsed, config, entryId);
-  const lines = parsed.lines.slice();
-  lines.splice(entry.line - 1, entry.endLine - entry.line + 1);
-  return {
-    content: lines.join('\n'),
-    entry: { id: entry.id, title: entry.title },
-    range: { startLine: entry.line, endLine: entry.endLine }
-  };
-}
-
-function splitTags(value) {
+function tagsOf(value) {
   if (!value) return [];
   return String(value)
     .split(/[,，]/)
@@ -385,46 +120,332 @@ function splitTags(value) {
     .filter(Boolean);
 }
 
-function toSkeleton(entry, typeId, options = {}) {
-  const config = getEntryConfig(typeId);
-  const skeleton = {
-    id: entry.id,
+/** 条目摘要：定位信息 + 可选 type/tags */
+function summarizeEntry(entry, config) {
+  const values = valuesOf(entry, config);
+  const summary = {
+    id: entryIdOf(entry, config),
     title: entry.title,
     line: entry.line,
     endLine: entry.endLine,
     chars: entry.chars,
     hash: entry.hash
   };
-  if (config && config.fieldKeys.includes('type') && entry.fieldMap.type !== undefined) {
-    skeleton.type = entry.fieldMap.type;
-  }
-  if (config && config.fieldKeys.includes('tags')) {
-    skeleton.tags = splitTags(entry.fieldMap.tags);
-    if (options.includeTags === false) delete skeleton.tags;
-  }
-  return skeleton;
+  const keys = new Set([
+    ...(config.fixedRows || []).filter((row) => row.key).map((row) => row.key),
+    ...(config.fields || []).map((field) => field.key)
+  ]);
+  if (keys.has('type') && values.type) summary.type = values.type;
+  if (keys.has('tags')) summary.tags = tagsOf(values.tags);
+  return summary;
 }
 
-function toFieldObject(entry, config) {
-  const fields = {};
-  for (const row of entry.rows) {
-    const key = row.key || row.label;
-    if (key === config.idKey) continue;
-    fields[key] = row.value;
+function entrySummaries(content, config, options = {}) {
+  return parseEntries(content, config).map((entry) => {
+    const summary = summarizeEntry(entry, config);
+    if (options.includeTags === false) delete summary.tags;
+    return summary;
+  });
+}
+
+function viewOf(entry, config, options = {}) {
+  const view = summarizeEntry(entry, config);
+  if (options.includeTags === false) delete view.tags;
+  const fields = valuesOf(entry, config);
+  delete fields[config.idKey];
+  view.fields = fields;
+  return view;
+}
+
+/** 条目详情：摘要 + fields（不含 ID 字段） */
+function entriesView(content, config, options = {}) {
+  return parseEntries(content, config).map((entry) => viewOf(entry, config, options));
+}
+
+function countEntries(content, config) {
+  return parseEntries(content, config).length;
+}
+
+function findEntryIn(parsed, entryId, config) {
+  const id = String(entryId ?? '').trim();
+  if (!id) throw new Error('必须提供 entryId');
+  const entry = parsed.entries.find((item) => entryIdOf(item, config) === id);
+  if (!entry) throw new Error(`未找到条目：${id}`);
+  return { ...entry, id };
+}
+
+function findEntry(content, config, entryId) {
+  const id = String(entryId ?? '').trim();
+  if (!id) return null;
+  const entry = parseDocument(content).entries.find((item) => entryIdOf(item, config) === id);
+  return entry ? { ...entry, id } : null;
+}
+
+function findEntryView(content, config, entryId, options = {}) {
+  const entry = findEntry(content, config, entryId);
+  return entry ? viewOf(entry, config, options) : null;
+}
+
+function normalizeForSimilar(text) {
+  return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function bigrams(text) {
+  const map = new Map();
+  for (let i = 0; i < text.length - 1; i += 1) {
+    const gram = text.slice(i, i + 2);
+    map.set(gram, (map.get(gram) || 0) + 1);
+  }
+  return map;
+}
+
+function diceCoefficient(leftText, rightText) {
+  const left = bigrams(leftText);
+  const right = bigrams(rightText);
+  if (left.size === 0 || right.size === 0) return 0;
+  let intersection = 0;
+  for (const [gram, count] of left) {
+    intersection += Math.min(count, right.get(gram) || 0);
+  }
+  return (2 * intersection) / (leftText.length - 1 + (rightText.length - 1));
+}
+
+/**
+ * 相似标题：bigram Dice >= 0.6，按分数降序取前 limit（默认 3）。
+ * entries 可传条目对象、摘要或纯标题字符串。
+ */
+function similarEntries(entries, title, limit = 3) {
+  if (typeof entries === 'string') {
+    const swapped = entries;
+    entries = title;
+    title = swapped;
+  }
+  const list = Array.isArray(entries) ? entries : [];
+  const normalized = normalizeForSimilar(title);
+  if (!normalized) return [];
+  const size = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 3;
+  return list
+    .map((item) => (typeof item === 'string' ? item : item && item.title))
+    .filter((itemTitle) => itemTitle && itemTitle !== title)
+    .map((itemTitle) => ({
+      title: itemTitle,
+      score: Math.round(diceCoefficient(normalized, normalizeForSimilar(itemTitle)) * 100) / 100
+    }))
+    .filter((item) => item.score >= SIMILAR_TITLE_THRESHOLD)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, size);
+}
+
+/** 生成下一个顺序 ID，如 TC-001 */
+function nextId(content, prefix) {
+  const pattern = new RegExp(`${prefix}-(\\d+)`, 'g');
+  let max = 0;
+  let match;
+  while ((match = pattern.exec(String(content ?? ''))) !== null) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return `${prefix}-${String(max + 1).padStart(3, '0')}`;
+}
+
+function normalizeFields(fields) {
+  if (fields === undefined || fields === null) return {};
+  if (typeof fields !== 'object' || Array.isArray(fields)) {
+    throw new Error('fields 必须是对象');
   }
   return fields;
 }
 
+function labelOfKey(config, key) {
+  if (key === 'title') return '标题';
+  const field = (config.fields || []).find((item) => item.key === key);
+  if (field) return field.label;
+  const row = (config.fixedRows || []).find((item) => item.key === key);
+  return row ? row.label : key;
+}
+
+/** 字段校验：未知字段白名单（insert 额外允许 title）与必填项 */
+function validateFields(fields, config, mode = 'update') {
+  const input = normalizeFields(fields);
+  const allowed = new Set(['title']);
+  for (const row of config.fixedRows || []) {
+    if (row.key) allowed.add(row.key);
+  }
+  for (const field of config.fields || []) {
+    allowed.add(field.key);
+  }
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) throw new Error(`未知字段：${key}`);
+  }
+  if (mode === 'insert') {
+    for (const key of config.required || []) {
+      const value = key === 'title' ? input.title : input[key];
+      if (value === undefined || value === null || String(value).trim() === '') {
+        throw new Error(`必填字段不能为空：${labelOfKey(config, key)}`);
+      }
+    }
+  }
+  return input;
+}
+
+/** 合并字段：ID 与 immutableKeys 不可修改，但原值回传放行 */
+function mergeValues(entry, patch, config) {
+  const current = valuesOf(entry, config);
+  const values = { ...current };
+  const immutable = new Set([config.idKey, ...(config.immutableKeys || [])]);
+  for (const [key, raw] of Object.entries(patch || {})) {
+    if (key === 'title') continue;
+    const value = raw === undefined || raw === null ? '' : String(raw);
+    if (immutable.has(key)) {
+      if (value.trim() !== String(current[key] ?? '').trim()) {
+        throw new Error(`${labelOfKey(config, key)} 不可修改`);
+      }
+      continue;
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+/** 渲染条目为行数组，始终渲染全部声明字段 */
+function renderEntry(title, values, config) {
+  const lines = [`## ${String(title).trim()}`, '', '| 字段 | 内容 |', '| --- | --- |'];
+  for (const row of config.fixedRows || []) {
+    const value = row.key ? values[row.key] : row.value;
+    lines.push(`| ${markdownCell(row.label)} | ${markdownCell(value)} |`);
+  }
+  for (const field of config.fields || []) {
+    lines.push(`| ${markdownCell(field.label)} | ${markdownCell(values[field.key])} |`);
+  }
+  return lines;
+}
+
+/** 用新块替换旧条目区间，并在块后补一个空行，避免相邻条目粘连 */
+function spliceEntry(lines, entry, blockLines) {
+  let end = entry.endIndex;
+  while (end < lines.length && lines[end].trim() === '') end += 1;
+  lines.splice(entry.line - 1, end - (entry.line - 1), ...blockLines, '');
+}
+
+function insertEntry(content, fields, config) {
+  const input = normalizeFields(fields);
+  const title = String(input.title ?? '').trim();
+  if (!title) throw new Error('标题不能为空');
+  validateFields(input, config, 'insert');
+
+  let id = String(input[config.idKey] ?? '').trim();
+  if (!id) {
+    if (typeof config.nextId !== 'function') throw new Error(`${config.idLabel} 不能为空`);
+    id = String(config.nextId(content) ?? '').trim();
+    if (!id) throw new Error(`${config.idLabel} 不能为空`);
+  }
+  if (parseEntries(content, config).some((entry) => entry.id === id)) {
+    throw new Error('条目 ID 已存在');
+  }
+
+  const values = { ...input, [config.idKey]: id };
+  for (const row of config.fixedRows || []) {
+    if (row.key && values[row.key] === undefined) values[row.key] = row.value || '';
+  }
+  const blockLines = renderEntry(title, values, config);
+  const blockText = blockLines.join('\n');
+  const base = String(content ?? '').replace(/\s+$/, '');
+  const newContent = base ? `${base}\n\n${blockText}\n` : `${blockText}\n`;
+  return { content: newContent, entry: { id, title, values } };
+}
+
+function updateEntry(content, entryId, patch, config) {
+  const input = patch && typeof patch === 'object' ? patch : {};
+  const hasFields = input.fields !== undefined;
+  const hasTitle = input.title !== undefined;
+  if (!hasFields && !hasTitle) throw new Error('必须提供 fields 或 title');
+
+  const fields = normalizeFields(input.fields);
+  validateFields(fields, config, 'update');
+
+  const parsed = parseDocument(content);
+  const entry = findEntryIn(parsed, entryId, config);
+  const title = hasTitle ? String(input.title ?? '').trim() : entry.title;
+  if (!title) throw new Error('标题不能为空');
+
+  const values = mergeValues(entry, fields, config);
+  const blockLines = renderEntry(title, values, config);
+  const lines = parsed.lines.slice();
+  spliceEntry(lines, entry, blockLines);
+
+  let nextContent = lines.join('\n').replace(/\s+$/, '');
+  if (nextContent) nextContent += '\n';
+
+  const newEntry = parseEntries(nextContent, config).find((item) => item.id === entry.id);
+  const newRange = newEntry
+    ? { startLine: newEntry.line, endLine: newEntry.endLine }
+    : { startLine: entry.line, endLine: entry.line + blockLines.length - 1 };
+
+  return {
+    content: nextContent,
+    entry: {
+      id: entry.id,
+      title,
+      line: newRange.startLine,
+      endLine: newRange.endLine,
+      hash: hashOf(blockLines.join('\n'))
+    }
+  };
+}
+
+function appendEntry(content, entryId, text, config, fieldKey) {
+  const id = String(entryId ?? '').trim();
+  if (!id) throw new Error('必须提供 entryId');
+  const value = String(text ?? '');
+  if (!value.trim()) throw new Error('追加内容不能为空');
+
+  const key = fieldKey || ((config.fields || []).some((field) => field.key === 'content') ? 'content' : '');
+  if (!key || !(config.fields || []).some((field) => field.key === key)) {
+    throw new Error(`未知字段：${key}`);
+  }
+
+  const entry = findEntryIn(parseDocument(content), id, config);
+  const current = valuesOf(entry, config)[key] || '';
+  const next = current ? `${current}\n${value}` : value;
+  const result = updateEntry(content, id, { fields: { [key]: next } }, config);
+  result.appendedChars = value.length;
+  return result;
+}
+
+function deleteEntry(content, entryId, config) {
+  const id = String(entryId ?? '').trim();
+  if (!id) throw new Error('必须提供 entryId');
+  const parsed = parseDocument(content);
+  const entry = findEntryIn(parsed, id, config);
+  const lines = parsed.lines.slice();
+  let end = entry.endIndex;
+  while (end < lines.length && lines[end].trim() === '') end += 1;
+  lines.splice(entry.line - 1, end - (entry.line - 1));
+
+  let nextContent = lines.join('\n').replace(/\s+$/, '');
+  if (nextContent) nextContent += '\n';
+  return {
+    content: nextContent,
+    entry: { id: entry.id, title: entry.title },
+    range: { startLine: entry.line, endLine: entry.endIndex }
+  };
+}
+
 module.exports = {
-  computeHash,
-  similarTitles,
-  parseDocument,
+  parseEntries,
+  valuesOf,
+  entryIdOf,
+  addressableEntries,
+  summarizeEntry,
+  entrySummaries,
+  entriesView,
+  countEntries,
+  findEntry,
+  findEntryView,
+  similarEntries,
+  nextId,
   insertEntry,
   updateEntry,
   appendEntry,
-  deleteEntry,
-  renderBlock,
-  toSkeleton,
-  toFieldObject,
-  splitTags
+  deleteEntry
 };

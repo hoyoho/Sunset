@@ -1,107 +1,94 @@
 'use strict';
 
-const fs = require('node:fs');
+const fs = require('node:fs/promises');
 const path = require('node:path');
-const { VERSIONED_FILE_PATTERN } = require('../constants');
-const { sortVersionsDesc, compareVersions } = require('../version-utils');
-const { compareZh } = require('./names');
-const { normalizeNewlines } = require('../markdown-utils');
-const { formatDate } = require('../time');
+const { compareVersions, nextVersion } = require('../version-utils');
+const { resolveWithinRoot, assertNotMetaPath, assertRealPathWithinRoot } = require('./paths');
 
-function countLines(content) {
-  const text = normalizeNewlines(content);
-  if (text === '') return 0;
-  const lines = text.split('\n');
-  if (text.endsWith('\n')) lines.pop();
-  return lines.length;
-}
+const FILE_PATTERN = /^(.+)_v(\d+(?:\.\d+)*)\.md$/i;
 
-function fileStats(filePath, content) {
-  let stat = null;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    stat = null;
+/** 递归列出目录树，仅保留非隐藏目录，按中文排序 */
+async function listFolders(rootDir) {
+  const rootAbs = path.resolve(rootDir);
+
+  async function walk(dir) {
+    let entries = [];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const folders = entries
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    const nodes = [];
+    for (const entry of folders) {
+      const folderPath = path.join(dir, entry.name);
+      nodes.push({
+        name: entry.name,
+        path: folderPath,
+        children: await walk(folderPath)
+      });
+    }
+    return nodes;
   }
-  return {
-    totalLines: countLines(content),
-    totalBytes: Buffer.byteLength(content || '', 'utf8'),
-    createdAt: stat ? formatDate(stat.birthtime) : '',
-    updatedAt: stat ? formatDate(stat.mtime) : ''
-  };
-}
 
-function listMarkdownFiles(dir) {
-  let names = [];
-  try {
-    names = fs.readdirSync(dir, { withFileTypes: true })
-      .filter((item) => item.isFile() && /\.md$/i.test(item.name) && !item.name.startsWith('.'))
-      .map((item) => item.name);
-  } catch {
-    return [];
-  }
-  return names.sort(compareZh);
+  return walk(rootAbs);
 }
 
 /**
- * 扫描文档目录中的版本文件，返回按版本降序排列的列表。
- * 非版本化文档固定视为 0.1，优先取与目录同名的 .md。
+ * 扫描文档目录，返回 {exists, versions}。
+ * 版本化类型只识别 FILE_PATTERN 文件并按版本号去重降序；
+ * 非版本化类型优先取与目录同名的 .md，否则取字典序第一个，版本固定 0.1。
  */
-function listVersions(docDir, options = {}) {
-  const { versioned = true, documentName = path.basename(docDir) } = options;
-  const files = listMarkdownFiles(docDir);
-  let selected;
-  if (versioned) {
-    selected = files
-      .map((fileName) => {
-        const match = VERSIONED_FILE_PATTERN.exec(fileName);
-        return match ? { version: match[2], fileName, base: match[1] } : null;
-      })
-      .filter(Boolean);
-    selected.sort((a, b) => {
-      const order = compareVersions(b.version, a.version);
-      if (order !== 0) return order;
-      return compareZh(a.fileName, b.fileName);
-    });
-  } else {
-    const preferred = files.find((fileName) => fileName === `${documentName}.md`);
-    const chosen = preferred || files[0];
-    selected = chosen ? [{ version: '0.1', fileName: chosen, base: documentName }] : [];
-  }
-  return selected.map((item, index) => {
-    const absPath = path.join(docDir, item.fileName);
-    let content = '';
-    try {
-      content = normalizeNewlines(fs.readFileSync(absPath, 'utf8'));
-    } catch {
-      content = '';
+async function scanFolder(rootDir, folderPath, options = {}) {
+  const folderAbs = resolveWithinRoot(rootDir, folderPath);
+  assertNotMetaPath(rootDir, folderAbs);
+  await assertRealPathWithinRoot(rootDir, folderAbs);
+
+  let entries;
+  try {
+    entries = await fs.readdir(folderAbs, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+      return { exists: false, versions: [] };
     }
-    return {
-      version: item.version,
-      fileName: item.fileName,
-      base: item.base,
-      isMax: index === 0,
-      absPath,
-      content,
-      ...fileStats(absPath, content)
-    };
-  });
-}
+    throw error;
+  }
 
-function findVersion(versions, version) {
-  if (!version) return versions[0] || null;
-  return versions.find((item) => item.version === version) || null;
-}
+  const files = entries
+    .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name) && !entry.name.startsWith('.'))
+    .map((entry) => entry.name);
 
-function maxVersion(versions) {
-  return versions[0] || null;
+  const versioned = options.versioned !== false;
+  if (versioned) {
+    const byVersion = new Map();
+    for (const fileName of files) {
+      const match = FILE_PATTERN.exec(fileName);
+      if (!match) continue;
+      if (!byVersion.has(match[2])) {
+        byVersion.set(match[2], { version: match[2], base: match[1], fileName });
+      }
+    }
+    const versions = [...byVersion.values()]
+      .map((item) => ({ ...item, filePath: path.join(folderAbs, item.fileName) }))
+      .sort((a, b) => compareVersions(b.version, a.version));
+    return { exists: true, versions };
+  }
+
+  const documentName = options.documentName || path.basename(folderAbs);
+  const sorted = [...files].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const chosen = sorted.find((fileName) => fileName === `${documentName}.md`) || sorted[0];
+  const versions = chosen
+    ? [{ version: '0.1', base: documentName, fileName: chosen, filePath: path.join(folderAbs, chosen) }]
+    : [];
+  return { exists: true, versions };
 }
 
 module.exports = {
-  countLines,
-  fileStats,
-  listMarkdownFiles,
-  listVersions,
-  findVersion,
-  maxVersion
+  FILE_PATTERN,
+  compareVersions,
+  nextVersion,
+  listFolders,
+  scanFolder
 };

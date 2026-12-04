@@ -1,43 +1,51 @@
-'use strict';
-
-const fs = require('node:fs');
 const path = require('node:path');
-const { IGNORED_SEGMENTS } = require('./constants');
-const { DeleteProtection } = require('./storage/delete-protection');
 
-/** 递归清理残留的 .tmp 临时文件 */
-function cleanupTempFiles(root) {
-  let removed = 0;
-  const walk = (dir) => {
-    let entries = [];
+function normalizeRoot(rootDir) {
+  if (typeof rootDir !== 'string') return null;
+  const text = rootDir.trim();
+  if (!text) return null;
+  return path.resolve(text);
+}
+
+/**
+ * 工作区清理调度器。
+ * 通过注入 cleanupTempFiles / cleanupTrash / enqueueWrite 复用清理实现，
+ * 同一根目录连续调度只执行一次，避免重复扫描。
+ */
+function createWorkspaceCleanup({ cleanupTempFiles, cleanupTrash, enqueueWrite }) {
+  let lastRoot = null;
+
+  async function run(root) {
+    // 清理失败不得阻塞工作区使用
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      await cleanupTempFiles(root);
     } catch {
-      return;
+      /* 忽略临时文件清理失败 */
     }
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (IGNORED_SEGMENTS.has(entry.name)) continue;
-        walk(path.join(dir, entry.name));
-      } else if (entry.isFile() && /^\.tmp-.*\.tmp$/i.test(entry.name)) {
-        try {
-          fs.unlinkSync(path.join(dir, entry.name));
-          removed += 1;
-        } catch {
-          /* ignore */
-        }
-      }
+    try {
+      await cleanupTrash(root);
+    } catch {
+      /* 忽略回收站清理失败 */
     }
-  };
-  if (fs.existsSync(root)) walk(root);
-  return removed;
+  }
+
+  function mark(rootDir) {
+    lastRoot = normalizeRoot(rootDir);
+  }
+
+  function schedule(rootDir) {
+    const root = normalizeRoot(rootDir);
+    if (!root) {
+      lastRoot = null;
+      return null;
+    }
+    if (root === lastRoot) return null;
+    lastRoot = root;
+    return Promise.resolve(enqueueWrite(root, () => run(root), { timeoutMs: 0 }))
+      .catch(() => {});
+  }
+
+  return { mark, schedule };
 }
 
-async function cleanupWorkspace(root, db) {
-  const removedTemp = cleanupTempFiles(root);
-  const guard = new DeleteProtection({ db, root });
-  const trash = await guard.cleanupTrash();
-  return { removedTemp, trash };
-}
-
-module.exports = { cleanupTempFiles, cleanupWorkspace, DeleteProtection };
+module.exports = { createWorkspaceCleanup };

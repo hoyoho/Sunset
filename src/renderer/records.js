@@ -1,336 +1,42 @@
-(function (global) {
+(function () {
   'use strict';
 
-  // ---------- 通用表单工具（记录表单） ----------
+  // ---------- 静态 DOM ----------
 
-  function createField(field, values) {
-    const wrapper = document.createElement('div');
-    wrapper.className = `form-field${field.full ? ' full' : ''}`;
-    const label = document.createElement('label');
-    label.className = 'form-label';
-    label.textContent = field.label;
-    if (field.required) {
-      const star = document.createElement('span');
-      star.className = 'required-star';
-      star.textContent = '*';
-      label.appendChild(star);
-    }
-    if (Array.isArray(field.owner) && field.owner.length) {
-      const owners = document.createElement('span');
-      owners.className = 'owner-badges';
-      for (const owner of field.owner) {
-        const badge = document.createElement('span');
-        badge.className = 'owner-badge';
-        badge.textContent = owner;
-        owners.appendChild(badge);
-      }
-      label.appendChild(owners);
-    }
-    wrapper.appendChild(label);
+  const treeContextMenuEl = document.getElementById('tree-context-menu');
+  const recordModalEl = document.getElementById('record-modal');
+  const recordFormEl = document.getElementById('record-form');
+  const recordTitleEl = document.getElementById('record-title');
+  const recordHintEl = document.getElementById('record-hint');
+  const recordErrorEl = document.getElementById('record-error');
+  const recordCancelEl = document.getElementById('record-cancel');
+  const recordSubmitEl = document.getElementById('record-submit');
 
-    const value = values && values[field.key] !== undefined ? values[field.key] : (field.default || '');
-    const input = document.createElement(field.textarea ? 'textarea' : 'input');
-    if (!field.textarea) input.type = 'text';
-    if (field.textarea) input.rows = 4;
-    input.className = 'form-input';
-    input.name = field.key;
-    input.value = value ?? '';
-    if (field.description) input.placeholder = field.description;
-    wrapper.appendChild(input);
-
-    if (field.description) {
-      const hint = document.createElement('div');
-      hint.className = 'form-hint';
-      hint.textContent = field.description;
-      wrapper.appendChild(hint);
-    }
-    return wrapper;
-  }
-
-  function createFormElement(formDefinition, values) {
-    const form = document.createElement('form');
-    form.className = 'record-form';
-    form.dataset.typeId = formDefinition.typeId || '';
-    for (const field of formDefinition.fields || []) {
-      form.appendChild(createField(field, values));
-    }
-    return form;
-  }
-
-  function collectValues(formElement) {
-    const values = {};
-    for (const element of formElement.querySelectorAll('[name]')) {
-      values[element.name] = element.value;
-    }
-    return values;
-  }
-
-  function validate(formDefinition, values) {
-    const missing = [];
-    for (const field of formDefinition.fields || []) {
-      if (!field.required) continue;
-      const value = values[field.key];
-      if (value === undefined || String(value).trim() === '') missing.push(field.label);
-    }
-    return missing;
-  }
-
-  function fillValues(formElement, values) {
-    for (const element of formElement.querySelectorAll('[name]')) {
-      if (values[element.name] !== undefined) element.value = values[element.name];
-    }
-  }
-
-  // ---------- 记忆 GUI ----------
+  // ---------- 依赖 ----------
 
   const deps = {
-    toast: () => {},
-    refresh: async () => {}
+    getRootDirectory: () => '',
+    getSelectedFolder: () => null,
+    getCurrentSnapshot: () => null,
+    loadFolder: async () => {},
+    selectFolderNode: async () => {},
+    showNewFileDialog: async () => {},
+    refreshTree: async () => {},
+    showToast: () => {},
+    errorText: (error) => (error && error.message ? error.message : String(error || '操作失败'))
   };
 
-  const memory = {
-    mode: 'add',
-    folderPath: '',
-    name: '',
-    entry: null,
-    onSaved: null,
-    saving: false
-  };
+  let depsBound = false;
 
-  const ui = {
-    modal: null,
-    title: null,
-    hint: null,
-    error: null,
-    titleInput: null,
-    typeInput: null,
-    tagsInput: null,
-    contentInput: null,
-    submit: null,
-    cancel: null,
-    menu: null
-  };
-
-  function formatError(error) {
-    let message = error && error.message ? error.message : String(error || '操作失败');
-    message = message.replace(/^Error invoking remote method '[^']*':\s*/, '');
-    message = message.replace(/^(Error|TypeError|RangeError):\s*/, '');
-    return message;
-  }
-
-  function makeField(labelText, options) {
-    const opts = options || {};
-    const wrapper = document.createElement('div');
-    wrapper.className = `form-field${opts.full ? ' full' : ''}`;
-    const label = document.createElement('label');
-    label.className = 'form-label';
-    label.textContent = labelText;
-    if (opts.required) {
-      const star = document.createElement('span');
-      star.className = 'required-star';
-      star.textContent = '*';
-      label.appendChild(star);
-    }
-    const input = document.createElement(opts.textarea ? 'textarea' : 'input');
-    if (!opts.textarea) input.type = 'text';
-    if (opts.textarea) input.rows = 4;
-    input.className = 'form-input';
-    input.name = opts.name || '';
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    wrapper.append(label, input);
-    return { wrapper, input };
-  }
-
-  function ensureUi() {
-    if (ui.modal) return;
-
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop';
-    backdrop.id = 'memory-modal';
-    backdrop.hidden = true;
-
-    const modal = document.createElement('div');
-    modal.className = 'modal memory-modal';
-    modal.setAttribute('role', 'dialog');
-    modal.setAttribute('aria-modal', 'true');
-    modal.setAttribute('aria-labelledby', 'memory-title');
-
-    const title = document.createElement('h2');
-    title.className = 'modal-title';
-    title.id = 'memory-title';
-    title.textContent = '增加记忆';
-
-    const hint = document.createElement('p');
-    hint.className = 'modal-hint';
-    hint.id = 'memory-hint';
-
-    const form = document.createElement('div');
-    form.className = 'memory-form';
-    const titleField = makeField('标题', { name: 'title', required: true, full: true });
-    const typeField = makeField('类型', { name: 'type' });
-    const tagsField = makeField('标签', { name: 'tags' });
-    const contentField = makeField('内容', { name: 'content', required: true, full: true, textarea: true });
-    form.append(titleField.wrapper, typeField.wrapper, tagsField.wrapper, contentField.wrapper);
-
-    const error = document.createElement('p');
-    error.className = 'modal-error';
-    error.id = 'memory-error';
-    error.hidden = true;
-
-    const actions = document.createElement('div');
-    actions.className = 'modal-actions';
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'btn';
-    cancel.id = 'memory-cancel';
-    cancel.textContent = '取消';
-    const submit = document.createElement('button');
-    submit.type = 'button';
-    submit.className = 'btn primary';
-    submit.id = 'memory-submit';
-    submit.textContent = '确认';
-    actions.append(cancel, submit);
-
-    modal.append(title, hint, form, error, actions);
-    backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
-
-    ui.modal = backdrop;
-    ui.title = title;
-    ui.hint = hint;
-    ui.error = error;
-    ui.titleInput = titleField.input;
-    ui.typeInput = typeField.input;
-    ui.tagsInput = tagsField.input;
-    ui.contentInput = contentField.input;
-    ui.submit = submit;
-    ui.cancel = cancel;
-
-    cancel.addEventListener('click', closeDialog);
-    submit.addEventListener('click', () => { submitMemory().catch(() => {}); });
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeDialog();
-    });
-    ui.titleInput.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        submitMemory().catch(() => {});
-      }
-    });
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !ui.modal.hidden) {
-        closeDialog();
-        event.stopImmediatePropagation();
-      }
-    });
-  }
-
-  function init(next) {
-    if (next) {
-      if (typeof next.toast === 'function') deps.toast = next.toast;
-      if (typeof next.refresh === 'function') deps.refresh = next.refresh;
-    }
-    ensureUi();
-    document.addEventListener('click', (event) => {
-      if (!ui.menu) return;
-      if (event.target.closest('#memory-context-menu')) return;
-      hideMenu();
-    });
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && ui.menu) {
-        hideMenu();
-        event.stopImmediatePropagation();
-      }
-    });
-  }
-
-  function openMemoryDialog(options) {
-    ensureUi();
-    const opts = options || {};
-    memory.mode = opts.mode === 'edit' ? 'edit' : 'add';
-    memory.folderPath = opts.folderPath || '';
-    memory.name = opts.name || '';
-    memory.entry = opts.entry || null;
-    memory.onSaved = typeof opts.onSaved === 'function' ? opts.onSaved : null;
-    memory.saving = false;
-
-    const entry = memory.entry;
-    const fields = (entry && entry.fields) || {};
-    ui.title.textContent = memory.mode === 'edit' ? '修改记忆' : '增加记忆';
-    ui.hint.textContent = `「${memory.name}」`;
-    ui.error.hidden = true;
-    ui.error.textContent = '';
-    ui.titleInput.value = entry ? (entry.title || '') : '';
-    ui.typeInput.value = fields.type !== undefined ? fields.type : ((entry && entry.type) || '');
-    ui.tagsInput.value = fields.tags !== undefined
-      ? fields.tags
-      : (entry && Array.isArray(entry.tags) ? entry.tags.join(', ') : '');
-    ui.contentInput.value = fields.content !== undefined ? fields.content : '';
-    ui.submit.disabled = false;
-    ui.modal.hidden = false;
-    setTimeout(() => {
-      ui.titleInput.focus();
-      if (memory.mode === 'edit') ui.titleInput.select();
-    }, 0);
-  }
-
-  function closeDialog() {
-    if (!ui.modal) return;
-    ui.modal.hidden = true;
-    memory.saving = false;
-    memory.entry = null;
-    memory.onSaved = null;
-  }
-
-  async function submitMemory() {
-    if (!ui.modal || ui.modal.hidden || memory.saving) return;
-    const title = ui.titleInput.value.trim();
-    const type = ui.typeInput.value.trim();
-    const tags = ui.tagsInput.value.trim();
-    const content = ui.contentInput.value.trim();
-    const missing = [];
-    if (!title) missing.push('标题');
-    if (!content) missing.push('内容');
-    if (missing.length) {
-      ui.error.textContent = `请填写：${missing.join('、')}`;
-      ui.error.hidden = false;
-      return;
-    }
-    memory.saving = true;
-    ui.submit.disabled = true;
-    ui.error.hidden = true;
-    try {
-      const fields = { title, type, tags, content };
-      if (memory.mode === 'edit') {
-        await global.sunset.memoryUpdate(memory.folderPath, memory.entry.id, fields);
-      } else {
-        await global.sunset.memoryAdd(memory.folderPath, fields);
-      }
-      const onSaved = memory.onSaved;
-      const mode = memory.mode;
-      closeDialog();
-      if (onSaved) await onSaved();
-      else await deps.refresh();
-      deps.toast(mode === 'edit' ? '已修改记忆条目' : '已增加记忆条目');
-    } catch (error) {
-      ui.error.textContent = formatError(error);
-      ui.error.hidden = false;
-    } finally {
-      memory.saving = false;
-      if (ui.submit) ui.submit.disabled = false;
-    }
-  }
+  // ---------- 菜单 ----------
 
   function hideMenu() {
-    if (!ui.menu) return;
-    ui.menu.remove();
-    ui.menu = null;
+    if (!treeContextMenuEl) return;
+    treeContextMenuEl.hidden = true;
+    treeContextMenuEl.innerHTML = '';
   }
 
   function positionMenu(menu, x, y) {
-    menu.style.left = '0px';
-    menu.style.top = '0px';
     const rect = menu.getBoundingClientRect();
     const left = Math.max(8, Math.min(Number(x) || 0, window.innerWidth - rect.width - 8));
     const top = Math.max(8, Math.min(Number(y) || 0, window.innerHeight - rect.height - 8));
@@ -338,68 +44,411 @@
     menu.style.top = `${top}px`;
   }
 
-  function showContextMenu(items, x, y) {
+  function menuButton(label, onClick, options) {
+    const opts = options || {};
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `menu-item${opts.danger ? ' danger' : ''}`;
+    button.textContent = label || '';
+    if (opts.disabled) {
+      button.disabled = true;
+      return button;
+    }
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      hideMenu();
+      Promise.resolve()
+        .then(onClick)
+        .catch((error) => deps.showToast(deps.errorText(error)));
+    });
+    return button;
+  }
+
+  function menuSeparator() {
+    const separator = document.createElement('div');
+    separator.className = 'menu-separator';
+    return separator;
+  }
+
+  function renderMenuItems(items) {
     hideMenu();
-    const menu = document.createElement('div');
-    menu.className = 'tree-context-menu';
-    menu.id = 'memory-context-menu';
+    if (!treeContextMenuEl) return;
+    treeContextMenuEl.hidden = false;
     for (const item of items || []) {
       if (!item) continue;
       if (item.separator) {
-        const sep = document.createElement('div');
-        sep.className = 'ctx-sep';
-        menu.appendChild(sep);
+        treeContextMenuEl.appendChild(menuSeparator());
         continue;
       }
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = `ctx-item${item.danger ? ' danger' : ''}`;
-      row.textContent = item.label || '';
-      row.addEventListener('click', () => {
-        hideMenu();
-        Promise.resolve(item.onClick && item.onClick()).catch((error) => {
-          deps.toast(formatError(error));
-        });
-      });
-      menu.appendChild(row);
+      if (item.title) {
+        const title = document.createElement('div');
+        title.className = 'menu-label';
+        title.textContent = item.title;
+        treeContextMenuEl.appendChild(title);
+        continue;
+      }
+      treeContextMenuEl.appendChild(menuButton(item.label, item.onClick, item));
     }
-    document.body.appendChild(menu);
-    ui.menu = menu;
-    positionMenu(menu, x, y);
-    return menu;
+    treeContextMenuEl.style.left = '0px';
+    treeContextMenuEl.style.top = '0px';
   }
 
-  function showActionMenu(options) {
-    const opts = options || {};
-    if (opts.kind === 'memory-add') {
-      openMemoryDialog({ mode: 'add', folderPath: opts.folderPath, name: opts.name, onSaved: opts.onSaved });
+  function showActionMenu(actions, x, y) {
+    const items = Array.isArray(actions) ? actions : [];
+    renderMenuItems(items);
+    if (treeContextMenuEl && !treeContextMenuEl.hidden) positionMenu(treeContextMenuEl, x, y);
+    return treeContextMenuEl;
+  }
+
+  // ---------- 目录动作 ----------
+
+  function nodeName(node) {
+    if (!node) return '';
+    return String(node.name || '');
+  }
+
+  async function copyNodeName(name) {
+    try {
+      await window.sunset.copyText(name);
+      deps.showToast(`已复制：${name}`);
+    } catch (error) {
+      deps.showToast(`复制失败：${deps.errorText(error)}`);
     }
   }
 
-  async function showMemoryBlockMenu(options) {
-    const opts = options || {};
+  async function openDirectoryInExplorer(node) {
+    const root = deps.getRootDirectory();
+    if (!root || !node || !node.path) return;
+    const result = await window.sunset.openPath(root, node.path);
+    if (typeof result === 'string' && result.trim()) {
+      deps.showToast(`打开失败：${result}`);
+    }
+  }
+
+  async function requestDeleteDirectory(node) {
+    const root = deps.getRootDirectory();
+    if (!root || !node || !node.path) return;
+    try {
+      await window.sunset.deleteDirectory(root, node.path);
+      await deps.refreshTree();
+      deps.showToast('已删除目录');
+    } catch (error) {
+      const message = deps.errorText(error);
+      if (/用户取消删除/.test(message)) return;
+      deps.showToast(`删除失败：${message}`);
+    }
+  }
+
+  // ---------- 文档定位 ----------
+
+  async function targetOf(node) {
+    if (!node || !node.path) return null;
+    const root = deps.getRootDirectory();
+    if (!root) return null;
+    let self = null;
+    try {
+      self = await window.sunset.scanFolder(root, node.path);
+    } catch {
+      self = null;
+    }
+    if (self && self.exists && Array.isArray(self.versions) && self.versions.length) {
+      return { root, target: self.versions[0], node };
+    }
+    const children = Array.isArray(node.children) ? node.children : [];
+    for (const child of children) {
+      const found = await targetOf(child);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  async function reloadNode(node) {
+    if (!node || !node.path) return;
+    const selected = deps.getSelectedFolder();
+    if (selected && selected.path === node.path) {
+      await deps.loadFolder(node);
+    } else {
+      await deps.selectFolderNode(node);
+    }
+  }
+
+  // ---------- 记录/记忆表单 ----------
+
+  let pendingMode = null;
+  let pendingRecord = null;
+  let pendingMemory = null;
+  let recordInputs = {};
+  let submitting = false;
+
+  function showError(message) {
+    if (!recordErrorEl) return;
+    recordErrorEl.textContent = message || '';
+    recordErrorEl.hidden = false;
+  }
+
+  function hideError() {
+    if (!recordErrorEl) return;
+    recordErrorEl.textContent = '';
+    recordErrorEl.hidden = true;
+  }
+
+  function openDialog() {
+    if (!recordModalEl) return;
+    recordModalEl.hidden = false;
+  }
+
+  function closeDialog() {
+    if (recordModalEl) recordModalEl.hidden = true;
+    pendingMode = null;
+    pendingRecord = null;
+    pendingMemory = null;
+    submitting = false;
+    if (recordSubmitEl) recordSubmitEl.disabled = false;
+  }
+
+  function renderForm(schema, values) {
+    if (!recordFormEl) return;
+    recordFormEl.innerHTML = '';
+    recordInputs = {};
+    const fields = (schema && Array.isArray(schema.fields)) ? schema.fields : [];
+    const initial = values || {};
+    let firstInput = null;
+    for (const field of fields) {
+      const wrapper = document.createElement('div');
+      wrapper.className = `record-field${field.full ? ' full' : ''}`;
+
+      const label = document.createElement('label');
+      label.className = 'modal-label';
+      label.textContent = field.label || field.key;
+      if (field.required) {
+        const star = document.createElement('span');
+        star.className = 'required-star';
+        star.textContent = ' *';
+        label.appendChild(star);
+      }
+      wrapper.appendChild(label);
+
+      const input = document.createElement(field.textarea ? 'textarea' : 'input');
+      if (!field.textarea) input.type = 'text';
+      if (field.textarea) input.rows = 3;
+      input.className = 'modal-input';
+      input.dataset.key = field.key;
+      input.name = field.key;
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      const value = initial[field.key] !== undefined
+        ? initial[field.key]
+        : (field.default !== undefined ? field.default : '');
+      input.value = value === undefined || value === null ? '' : String(value);
+      wrapper.appendChild(input);
+
+      recordFormEl.appendChild(wrapper);
+      recordInputs[field.key] = input;
+      if (!firstInput) firstInput = input;
+    }
+    if (firstInput) setTimeout(() => firstInput.focus(), 0);
+  }
+
+  function collectValues(schema) {
+    const fields = (schema && Array.isArray(schema.fields)) ? schema.fields : [];
+    const values = {};
+    const missing = [];
+    for (const field of fields) {
+      const input = recordInputs[field.key] || recordFormEl.querySelector(`[data-key="${field.key}"]`);
+      const value = input ? String(input.value || '').trim() : '';
+      values[field.key] = value;
+      if (field.required && !value) missing.push(field.label || field.key);
+    }
+    if (missing.length) {
+      showError(`请填写：${missing.join('、')}`);
+      return null;
+    }
+    return values;
+  }
+
+  async function openRecordDialog(action, node, caps) {
+    const forms = (caps && caps.forms) || {};
+    const schema = forms[action.form];
+    if (!schema) {
+      deps.showToast('当前目录没有可用的记录表单');
+      return;
+    }
+    const target = await targetOf(node);
+    if (!target) {
+      const typeId = action.typeId || (caps && caps.typeId) || '';
+      deps.showToast(typeId === 'project-memory'
+        ? '该目录下没有记忆文档，请先创建文档'
+        : '该目录下没有记录文档，请先创建文档');
+      return;
+    }
+    pendingMode = 'record';
+    pendingMemory = null;
+    pendingRecord = {
+      schema,
+      target,
+      node: target.node,
+      action,
+      typeId: action.typeId || (caps && caps.typeId) || 'commit-record'
+    };
+    recordTitleEl.textContent = schema.title || '新增记录';
+    recordHintEl.textContent = `目标文档：${target.target.fileName}`;
+    hideError();
+    renderForm(schema, {});
+    recordSubmitEl.disabled = false;
+    openDialog();
+  }
+
+  async function openMemoryDialog(mode, entry, node) {
+    const root = deps.getRootDirectory();
+    if (!root || !node) return;
+    let caps = null;
+    try {
+      caps = await window.sunset.getCapabilities(root, node.path);
+    } catch (error) {
+      deps.showToast(deps.errorText(error));
+      return;
+    }
+    const schema = caps && caps.forms && caps.forms['memory-entry'];
+    if (!schema) {
+      deps.showToast('当前目录没有可用的记忆表单');
+      return;
+    }
+    const target = await targetOf(node);
+    if (!target) {
+      deps.showToast('该目录下没有记忆文档，请先创建文档');
+      return;
+    }
+    pendingMode = 'memory';
+    pendingRecord = null;
+    pendingMemory = {
+      schema,
+      target,
+      node: target.node,
+      entry: entry || null,
+      edit: mode === 'edit'
+    };
+    recordTitleEl.textContent = pendingMemory.edit ? '修改记忆' : '增加记忆';
+    recordHintEl.textContent = `目标文档：${target.target.fileName}`;
+    hideError();
+    renderForm(schema, entry && entry.fields ? entry.fields : {});
+    recordSubmitEl.disabled = false;
+    openDialog();
+  }
+
+  // ---------- 提交 ----------
+
+  async function submitRecord() {
+    const pending = pendingRecord;
+    if (!pending || submitting) return;
+    const values = collectValues(pending.schema);
+    if (!values) return;
+    submitting = true;
+    recordSubmitEl.disabled = true;
+    hideError();
+    try {
+      let state = null;
+      try {
+        state = await window.sunset.getDocumentState(pending.target.root, pending.node.path);
+      } catch {
+        state = null;
+      }
+      const status = state && state.status ? state.status : 'baseline';
+      if (status !== 'editable') {
+        throw new Error('当前状态不可编辑，请先切换为编辑状态');
+      }
+      const result = await window.sunset.recordAdd(
+        pending.target.root,
+        pending.target.target.filePath,
+        pending.typeId,
+        values
+      );
+      const entry = result && result.entry;
+      const targetFileName = pending.target.target.fileName;
+      const label = (pending.action && pending.action.label) || '增加条目';
+      closeDialog();
+      if (entry && entry.id) {
+        deps.showToast(`已${label} ${entry.id}`);
+      } else {
+        deps.showToast(`已追加记录到 ${targetFileName}`);
+      }
+      await reloadNode(pending.node);
+    } catch (error) {
+      showError(deps.errorText(error));
+    } finally {
+      submitting = false;
+      if (recordSubmitEl) recordSubmitEl.disabled = false;
+    }
+  }
+
+  async function submitMemory() {
+    const pending = pendingMemory;
+    if (!pending || submitting) return;
+    const values = collectValues(pending.schema);
+    if (!values) return;
+    submitting = true;
+    recordSubmitEl.disabled = true;
+    hideError();
+    try {
+      if (pending.edit && pending.entry) {
+        await window.sunset.memoryUpdate(
+          pending.target.root,
+          pending.target.target.filePath,
+          pending.entry.id,
+          values
+        );
+      } else {
+        await window.sunset.memoryAdd(
+          pending.target.root,
+          pending.target.target.filePath,
+          values
+        );
+      }
+      closeDialog();
+      deps.showToast(pending.edit ? '已修改记忆条目' : '已增加记忆条目');
+      await reloadNode(pending.node);
+    } catch (error) {
+      showError(deps.errorText(error));
+    } finally {
+      submitting = false;
+      if (recordSubmitEl) recordSubmitEl.disabled = false;
+    }
+  }
+
+  async function submitDialog() {
+    if (submitting) return;
+    if (pendingMode === 'memory') {
+      await submitMemory();
+    } else {
+      await submitRecord();
+    }
+  }
+
+  // ---------- 记忆块菜单 ----------
+
+  async function showMemoryBlockMenu(block, event) {
+    if (!block || !event) return false;
+    const root = deps.getRootDirectory();
+    const snapshot = deps.getCurrentSnapshot();
+    const node = deps.getSelectedFolder();
+    if (!root || !snapshot || !snapshot.filePath) return false;
+    const line = Number(block.dataset.line);
+    if (!Number.isFinite(line)) return false;
+
     let entries = [];
     try {
-      const result = await global.sunset.memoryList(opts.folderPath, { includeContent: true });
-      entries = Array.isArray(result && result.entries) ? result.entries : [];
+      const result = await window.sunset.memoryList(root, snapshot.filePath);
+      if (Array.isArray(result)) entries = result;
+      else if (result && Array.isArray(result.entries)) entries = result.entries;
     } catch {
       entries = [];
     }
-    const line = Number(opts.line);
     const entry = entries.find((item) => Number(item.line) <= line && line <= Number(item.endLine));
     if (!entry) return false;
-    showContextMenu([
+
+    showActionMenu([
       {
         label: '修改',
-        onClick: () => {
-          openMemoryDialog({
-            mode: 'edit',
-            folderPath: opts.folderPath,
-            name: opts.name,
-            entry,
-            onSaved: opts.onSaved
-          });
-        }
+        onClick: () => openMemoryDialog('edit', entry, node)
       },
       {
         label: '删除',
@@ -407,33 +456,126 @@
         onClick: async () => {
           if (!window.confirm(`确认删除记忆「${entry.title}」？`)) return;
           try {
-            await global.sunset.memoryDelete(opts.folderPath, entry.id);
-            if (opts.onSaved) await opts.onSaved();
-            else await deps.refresh();
-            deps.toast('已删除记忆条目');
+            await window.sunset.memoryDelete(root, snapshot.filePath, entry.id);
+            deps.showToast('已删除记忆条目');
+            await reloadNode(node);
           } catch (error) {
-            deps.toast(`删除失败：${formatError(error)}`);
+            deps.showToast(`删除失败：${deps.errorText(error)}`);
           }
         }
       }
-    ], opts.x, opts.y);
+    ], event.clientX, event.clientY);
     return true;
   }
 
-  const api = {
+  // ---------- 树菜单 ----------
+
+  function showMenu(node, caps, meta, x, y) {
+    const depth = Number(meta && meta.depth) || 0;
+    const capabilities = (caps && caps.capabilities) || {};
+    const actions = (caps && Array.isArray(caps.actions)) ? caps.actions : [];
+    const items = [];
+
+    for (const action of actions) {
+      if (!action) continue;
+      if (action.separator) {
+        items.push({ separator: true });
+        continue;
+      }
+      const label = action.label || '增加条目';
+      if (action.kind === 'memory-add') {
+        items.push({ label, onClick: () => openMemoryDialog('add', null, node) });
+      } else {
+        items.push({ label, onClick: () => openRecordDialog(action, node, caps) });
+      }
+    }
+    if (items.length) items.push({ separator: true });
+
+    const name = nodeName(node);
+    items.push({ label: '复制名称', onClick: () => copyNodeName(name) });
+    items.push({ label: '本地查看', onClick: () => openDirectoryInExplorer(node) });
+
+    const canCreateFile = capabilities.createFile === true
+      && depth >= 1
+      && (depth === 1 || capabilities.createDirectory === true);
+    const canCreateDirectory = capabilities.createDirectory === true && depth >= 1;
+    if (canCreateFile || canCreateDirectory) {
+      items.push({ separator: true });
+      if (canCreateFile) {
+        items.push({ label: '新增文件', onClick: () => deps.showNewFileDialog(node, 'file') });
+      }
+      if (canCreateDirectory) {
+        items.push({ label: '新增目录', onClick: () => deps.showNewFileDialog(node, 'directory') });
+      }
+    }
+
+    if (capabilities.delete === true && depth >= 2) {
+      items.push({ separator: true });
+      items.push({ label: '删除目录', danger: true, onClick: () => requestDeleteDirectory(node) });
+    }
+
+    showActionMenu(items, x, y);
+  }
+
+  async function showContextMenu(node, event, meta) {
+    hideMenu();
+    if (!node || !node.path) return;
+    const root = deps.getRootDirectory();
+    if (!root) return;
+    const x = event ? event.clientX : 0;
+    const y = event ? event.clientY : 0;
+    const status = meta && meta.status;
+    let caps = null;
+    try {
+      caps = await window.sunset.getCapabilities(root, node.path, status);
+    } catch (error) {
+      deps.showToast(deps.errorText(error));
+      return;
+    }
+    showMenu(node, caps || {}, meta || {}, x, y);
+  }
+
+  // ---------- 初始化 ----------
+
+  function init(options) {
+    const opts = options || {};
+    if (typeof opts.getRootDirectory === 'function') deps.getRootDirectory = opts.getRootDirectory;
+    if (typeof opts.getSelectedFolder === 'function') deps.getSelectedFolder = opts.getSelectedFolder;
+    if (typeof opts.getCurrentSnapshot === 'function') deps.getCurrentSnapshot = opts.getCurrentSnapshot;
+    if (typeof opts.loadFolder === 'function') deps.loadFolder = opts.loadFolder;
+    if (typeof opts.selectFolderNode === 'function') deps.selectFolderNode = opts.selectFolderNode;
+    if (typeof opts.showNewFileDialog === 'function') deps.showNewFileDialog = opts.showNewFileDialog;
+    if (typeof opts.showToast === 'function') deps.showToast = opts.showToast;
+    if (typeof opts.errorText === 'function') deps.errorText = opts.errorText;
+
+    if (depsBound) return;
+    depsBound = true;
+
+    if (recordCancelEl) recordCancelEl.addEventListener('click', closeDialog);
+    if (recordSubmitEl) {
+      recordSubmitEl.addEventListener('click', () => {
+        submitDialog().catch((error) => showError(deps.errorText(error)));
+      });
+    }
+    if (recordModalEl) {
+      recordModalEl.addEventListener('click', (event) => {
+        if (event.target === recordModalEl) closeDialog();
+      });
+    }
+    document.addEventListener('pointerdown', (event) => {
+      if (!treeContextMenuEl || treeContextMenuEl.hidden) return;
+      if (treeContextMenuEl.contains(event.target)) return;
+      hideMenu();
+    });
+    window.addEventListener('resize', hideMenu);
+  }
+
+  window.SunsetRecords = {
     init,
-    createFormElement,
-    collectValues,
-    validate,
-    fillValues,
-    showContextMenu,
     showActionMenu,
+    showContextMenu,
     showMemoryBlockMenu,
-    openMemoryDialog,
-    submitMemory,
     hideMenu,
     closeDialog
   };
-  global.SunsetRecords = api;
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
-})(typeof window !== 'undefined' ? window : globalThis);
+})();

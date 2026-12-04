@@ -8,104 +8,134 @@ const fs = require('node:fs');
 
 const versionUtils = require('../src/main/version-utils');
 const markdown = require('../src/main/markdown-utils');
-const { validateName, stripMarkdownExtension, ensureInside } = require('../src/main/storage/paths');
-const { stripNumericPrefix, categoryDirectoryName, parseVersionedFileName } = require('../src/main/storage/names');
-const theme = require('../src/renderer/theme');
+const markdownEdit = require('../src/main/markdown-edit');
+const { normalizeName, isWindowsReservedName } = require('../src/main/storage/names');
+const {
+  META_DIR_NAME,
+  isMetaPath,
+  isOutsideRoot,
+  resolveWithinRoot,
+  assertRealPathWithinRoot,
+  resolveMarkdownPath
+} = require('../src/main/storage/paths');
+const { stamp } = require('../src/main/time');
+const { parseOutline } = require('../src/main/memory');
+const { normalizeLines, readSourceView, searchSourceView } = require('../src/main/source-view');
 const zoom = require('../src/renderer/zoom');
 const search = require('../src/renderer/search');
 
-test('版本号解析、比较与迭代', () => {
-  assert.equal(versionUtils.isValidVersion('0.1'), true);
-  assert.equal(versionUtils.isValidVersion('v0.1'), false);
+test('版本号比较与迭代', () => {
   assert.equal(versionUtils.compareVersions('0.10', '0.9'), 1);
   assert.equal(versionUtils.compareVersions('1.0', '1.0.0'), 0);
-  assert.deepEqual(versionUtils.sortVersionsDesc(['0.1', '0.10', '0.2']), ['0.10', '0.2', '0.1']);
+  assert.equal(versionUtils.compareVersions('0.1', '0.2'), -1);
   assert.equal(versionUtils.nextVersion('0.1'), '0.2');
   assert.equal(versionUtils.nextVersion('0.9'), '1.0');
   assert.equal(versionUtils.nextVersion('1.2.3'), '1.2.4');
-  assert.equal(versionUtils.nextVersion('bad'), null);
 });
 
-test('Markdown 表格工具处理转义与拆分', () => {
-  assert.deepEqual(markdown.parseTableRow('| a | b \\| c |'), ['a', 'b | c']);
-  assert.equal(markdown.escapeCell('a|b\nc'), 'a\\|b<br>c');
-  assert.equal(markdown.unescapeCell('a\\|b<br>c'), 'a|b\nc');
-  assert.equal(markdown.isTableRow('| a | b |'), true);
-  assert.equal(markdown.isSeparatorRow(['---', ':--:']), true);
-  assert.equal(markdown.isSeparatorRow(['---', 'x']), false);
-  assert.deepEqual(markdown.parseTableRow('| a | b |'), ['a', 'b']);
+test('Markdown 表格工具', () => {
+  assert.equal(markdown.isTableLine('| a | b |'), true);
+  assert.equal(markdown.isTableLine('普通文本'), false);
+  assert.equal(markdown.markdownCell(' a|b\nc '), 'a\\|b<br>c');
+  assert.deepEqual(markdown.splitCells('| a | b \\| c |'), ['a', 'b | c']);
 });
 
-test('名称校验阻止非法路径与 Windows 保留名', () => {
-  assert.equal(validateName('支付模块'), '支付模块');
-  assert.equal(validateName('需求.md', { stripExtension: true }), '需求');
-  assert.throws(() => validateName('a/b'), /非法/);
-  assert.throws(() => validateName('..'), /名称不能/);
-  assert.throws(() => validateName('.sunset'), /非法|保留|不能为/);
-  assert.throws(() => validateName('CON'), /保留/);
-  assert.throws(() => validateName('a.'), /非法|结尾/);
-  assert.equal(stripMarkdownExtension('a.md'), 'a');
+test('Markdown 精确替换与计数', () => {
+  assert.equal(markdownEdit.countOccurrences('a a a', 'a'), 3);
+  assert.deepEqual(markdownEdit.replaceExact('a a a', 'a', 'b', false), { content: 'b a a', replaced: 1 });
+  assert.deepEqual(markdownEdit.replaceExact('a a a', 'a', 'b', true), { content: 'b b b', replaced: 3 });
+  assert.throws(() => markdownEdit.replaceExact('abc', 'x', 'y'), /未找到/);
 });
 
-test('版本文件名解析与分类命名', () => {
-  assert.deepEqual(parseVersionedFileName('支付_v0.1.md'), {
-    version: '0.1',
-    base: '支付',
-    fileName: '支付_v0.1.md'
-  });
-  assert.equal(parseVersionedFileName('支付.md'), null);
-  assert.equal(stripNumericPrefix('01_原始需求'), '原始需求');
-  assert.equal(categoryDirectoryName(0, '原始需求'), '01_原始需求');
-});
+test('名称校验与路径安全', async () => {
+  assert.equal(normalizeName('支付模块'), '支付模块');
+  assert.equal(normalizeName('需求.md', { stripMarkdown: true }), '需求');
+  assert.equal(isWindowsReservedName('CON'), true);
+  assert.equal(isWindowsReservedName('con.txt'), true);
+  assert.equal(isWindowsReservedName('contract'), false);
+  assert.throws(() => normalizeName(''), /缺少/);
+  assert.throws(() => normalizeName('a/b'), /非法字符/);
+  assert.throws(() => normalizeName('CON'), /保留名/);
+  assert.throws(() => normalizeName(META_DIR_NAME), /元数据/);
 
-test('ensureInside 防止越界与符号链接逃逸', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-paths-'));
   try {
     fs.mkdirSync(path.join(root, 'inside'));
     fs.writeFileSync(path.join(root, 'inside', 'a.md'), 'x');
-    assert.ok(ensureInside(root, path.join(root, 'inside', 'a.md')));
-    assert.throws(() => ensureInside(root, path.join(root, '..', 'outside.md')), /越界|outside|工程/);
+    assert.equal(isOutsideRoot(root, path.join(root, 'inside', 'a.md')), false);
+    assert.equal(isOutsideRoot(root, path.join(root, '..', 'x')), true);
+    assert.equal(isMetaPath(root, path.join(root, '.sunset', 'x')), true);
+    assert.equal(isMetaPath(root, path.join(root, 'inside')), false);
+    assert.ok(resolveWithinRoot(root, 'inside/a.md'));
+    assert.throws(() => resolveWithinRoot(root, '../x'), /路径不在当前目录内/);
+    assert.ok(resolveMarkdownPath(root, 'inside/a.md'));
+    assert.throws(() => resolveMarkdownPath(root, 'inside/a.txt'), /Markdown/);
+    await assert.doesNotReject(assertRealPathWithinRoot(root, path.join(root, 'inside', 'a.md')));
+
     let linked = false;
     try {
-      fs.symlinkSync(os.tmpdir(), path.join(root, 'escape'));
+      fs.symlinkSync(os.tmpdir(), path.join(root, 'escape'), 'junction');
       linked = true;
     } catch {
       linked = false;
     }
     if (linked) {
-      assert.throws(() => ensureInside(root, path.join(root, 'escape', 'x.md')), /符号|越界|工程/);
+      await assert.rejects(assertRealPathWithinRoot(root, path.join(root, 'escape', 'x.md')), /路径/);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('主题、缩放与查找纯函数', () => {
-  assert.equal(theme.normalizeTheme('light'), 'light');
-  assert.equal(theme.normalizeTheme('eye'), 'eye');
-  assert.equal(theme.normalizeTheme('warm'), 'warm');
-  assert.equal(theme.normalizeTheme('nope'), 'dark');
+test('时间戳、大纲与源码视图', () => {
+  assert.match(stamp(new Date(2026, 0, 2, 3, 4, 5)), /^2026-01-02 03:04:05$/);
+  assert.deepEqual(parseOutline('# 一\n\n## 二\n```\n# 三\n```\n'), [
+    { level: 1, text: '一', line: 1 },
+    { level: 2, text: '二', line: 3 },
+    { level: 1, text: '三', line: 5 }
+  ]);
+  assert.deepEqual(normalizeLines('a\r\nb\r\n'), ['a', 'b', '']);
 
-  assert.equal(zoom.clampZoom(2), 1.5);
-  assert.equal(zoom.clampZoom(0.6), 0.75);
-  assert.equal(zoom.increaseZoom(1.5), 1.5);
-  assert.equal(zoom.decreaseZoom(0.75), 0.75);
-  assert.equal(zoom.formatZoom(1.1), '110%');
-  assert.equal(zoom.levelToZoom(zoom.zoomToLevel(1.25)), 1.25);
+  const content = '第一行\n第二行\n第三行\n';
+  const first = readSourceView(content, { offset: 1, limit: 2 });
+  assert.equal(first.startLine, 1);
+  assert.equal(first.endLine, 2);
+  assert.deepEqual(first.content.split('\n'), ['第一行', '第二行']);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextOffset, 3);
+
+  const numbered = readSourceView(content, { offset: 2, limit: 1, withNumbers: true });
+  assert.equal(numbered.numbered, '2: 第二行');
+  assert.equal(numbered.nextOffset, 3);
+
+  const found = searchSourceView(content, '第三', { context: 1 });
+  assert.equal(found.total, 1);
+  assert.equal(found.matches[0].line, 3);
+  assert.equal(found.matches[0].before[0].text, '第二行');
+});
+
+test('缩放纯函数', () => {
   assert.equal(zoom.clampLevel(10), 6);
   assert.equal(zoom.clampLevel(-9), -4);
-  assert.equal(zoom.increaseLevel(5.5), 6);
-  assert.equal(zoom.decreaseLevel(-3.5), -4);
-  assert.equal(zoom.increaseLevel(0), 0.5);
+  assert.equal(zoom.clampLevel(2.5), 2.5);
+  assert.equal(zoom.clampLevel('nope'), 0);
+  assert.equal(zoom.currentLevel(), 0);
+  assert.equal(zoom.setLevel(2.5), 2.5);
+  assert.equal(zoom.stepLevel(1), 0.5);
+  assert.equal(zoom.stepLevel(-1), -0.5);
+});
 
-  const matcher = search.buildMatcher('hello', { caseSensitive: false });
-  const matches = search.findMatches('hello\nHello world', matcher);
-  assert.equal(matches.length, 2);
-  assert.equal(matches[0].line, 1);
-  assert.equal(matches[1].line, 2);
-  assert.equal(search.replaceFirst('a a a', search.buildMatcher('a', {}), 'b'), 'b a a');
-  assert.equal(search.replaceAll('a a a', search.buildMatcher('a', {}), 'b'), 'b b b');
-  assert.equal(search.replaceFirst('a', search.buildMatcher('a', {}), '$1'), '$1');
-  assert.equal(search.replaceAll('a a', search.buildMatcher('(a)', { regex: true }), '[$1]'), '[a] [a]');
-  assert.throws(() => search.buildMatcher('(', { regex: true }), /正则/);
+test('查找工具纯正则 API', () => {
+  const literal = search.buildRegExp('hello', { caseSensitive: false });
+  assert.equal(literal.flags.includes('g'), true);
+  assert.deepEqual(
+    search.findRanges('hello\nHello world', literal).map((r) => r.text),
+    ['hello', 'Hello']
+  );
+  const word = search.buildRegExp('hello', { wholeWord: true });
+  assert.equal(search.findRanges('hello shello hello', word).length, 2);
+  assert.equal(search.replaceAll('a a', search.buildRegExp('(a)', { regex: true }), '[$1]'), '[a] [a]');
+  assert.equal(search.replaceAll('a', search.buildRegExp('a'), '$1', { literal: true }), '$1');
+  assert.equal(search.buildRegExp('', {}), null);
+  assert.throws(() => search.buildRegExp('(', { regex: true }), /正则/);
 });

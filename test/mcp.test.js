@@ -7,27 +7,24 @@ const os = require('node:os');
 const fs = require('node:fs');
 const http = require('node:http');
 
-const { initializeWorkspace } = require('../src/main/storage/init-workspace');
-const { SunsetDatabase } = require('../src/main/database');
-const { Workspace } = require('../src/main/workspace');
-const { McpService } = require('../src/main/mcp');
+const files = require('../src/main/files');
+const { closeAllDatabases } = require('../src/main/database');
+const { createWorkspaceService } = require('../src/main/workspace');
+const { createMcpService } = require('../src/main/mcp');
 
-function createContext(offset) {
+async function createContext(offset) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-'));
-  initializeWorkspace(root);
-  const db = new SunsetDatabase(path.join(root, '.sunset', 'sunset.db'));
-  const workspace = new Workspace({ root, db });
-  const service = new McpService({ db });
-  service.setWorkspace(workspace, root);
+  await files.initializeFolders(root);
+  const workspace = createWorkspaceService(root);
+  const service = createMcpService({ rootDir: root, workspace, audit: () => {} });
   const port = 42000 + (offset || 0) * 1000 + (process.pid % 1000);
   return {
     root,
-    db,
     workspace,
     service,
     port,
     cleanup() {
-      db.close();
+      closeAllDatabases();
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   };
@@ -63,13 +60,13 @@ function request(port, options) {
 }
 
 test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
-  const ctx = createContext();
+  const ctx = await createContext();
   t.after(async () => {
     await ctx.service.stop();
     ctx.cleanup();
   });
 
-  const status = await ctx.service.saveSettings({ ip: '127.0.0.1', port: ctx.port, enabled: true });
+  const status = await ctx.service.updateSettings('127.0.0.1', ctx.port, true);
   assert.equal(status.running, true);
   assert.equal(status.endpoint, `http://127.0.0.1:${ctx.port}/mcp`);
 
@@ -100,7 +97,7 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'get_info', arguments: { category: '测试用例' } }
+      params: { name: 'get_info', arguments: { category: '08_测试用例' } }
     })
   });
   assert.equal(info.status, 200);
@@ -122,12 +119,12 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
 });
 
 test('MCP HTTP 错误语义', async (t) => {
-  const ctx = createContext(1);
+  const ctx = await createContext(1);
   t.after(async () => {
     await ctx.service.stop();
     ctx.cleanup();
   });
-  await ctx.service.saveSettings({ ip: '127.0.0.1', port: ctx.port, enabled: true });
+  await ctx.service.updateSettings('127.0.0.1', ctx.port, true);
 
   const forbidden = await request(ctx.port, {
     headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },

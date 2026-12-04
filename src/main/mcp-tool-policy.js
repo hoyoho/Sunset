@@ -1,95 +1,70 @@
 'use strict';
 
-const { resolveTypeId, getType } = require('./document-types');
+// 通用工具：视图、信息、大纲、建删、源码读写、评论、状态、条目
+const BASE_MCP_TOOLS = [
+  'get_file_view',
+  'get_info',
+  'get_outline',
+  'read_source',
+  'search_source',
+  'create_file',
+  'create_directory',
+  'iterate_document',
+  'delete_file',
+  'delete_directory',
+  'get_comments',
+  'add_comment',
+  'update_comment',
+  'delete_comment',
+  'get_status',
+  'set_status'
+];
 
-const READ_BASE = ['get_file_view', 'get_info', 'get_outline'];
-const SOURCE_READ = ['read_source', 'search_source'];
-const COMMENT_TOOLS = ['get_comments', 'add_comment', 'update_comment', 'delete_comment'];
-const STATUS_TOOLS = ['get_status', 'set_status'];
-const DELETE_TOOLS = ['delete_directory', 'delete_file'];
+// 分类节点只读工具
+const DIRECTORY_MCP_TOOLS = [
+  'get_file_view',
+  'get_info',
+  'get_outline'
+];
 
-const TYPE_TOOLS = {
-  default: [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS, ...STATUS_TOOLS,
-    'create_file', 'create_directory', 'iterate_document',
-    ...DELETE_TOOLS, 'write_source', 'patch_source'
-  ],
-  'commit-record': [
-    ...READ_BASE, 'create_file', 'create_directory', ...SOURCE_READ, ...COMMENT_TOOLS,
-    'get_status', 'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  'test-case': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS, ...STATUS_TOOLS,
-    'create_file', 'create_directory', 'iterate_document', ...DELETE_TOOLS,
-    'get_entries', 'patch_entry'
-  ],
-  'allocated-requirement': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS, ...STATUS_TOOLS,
-    'create_file', 'create_directory', 'iterate_document', ...DELETE_TOOLS,
-    'get_entries', 'patch_entry'
-  ],
-  'system-requirement': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS, ...STATUS_TOOLS,
-    'create_file', 'create_directory', 'iterate_document', ...DELETE_TOOLS,
-    'get_entries', 'patch_entry'
-  ],
-  'issue-tracking': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS,
-    'get_status', 'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  'change-request': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS,
-    'get_status', 'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  'bug-record': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS,
-    'get_status', 'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  'issue-record': [
-    ...READ_BASE, ...SOURCE_READ, ...COMMENT_TOOLS,
-    'get_status', 'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  'project-memory': [
-    ...READ_BASE, 'create_file', 'create_directory', ...SOURCE_READ,
-    'get_entries', 'patch_entry', ...DELETE_TOOLS
-  ],
-  specification: [
-    ...READ_BASE, 'create_file', 'create_directory', ...SOURCE_READ,
-    'write_source', 'patch_source', ...DELETE_TOOLS
-  ],
-  general: [
-    ...READ_BASE, 'create_file', 'create_directory', ...SOURCE_READ,
-    'write_source', 'patch_source', ...DELETE_TOOLS, ...COMMENT_TOOLS, 'get_status'
-  ]
-};
+const COMMENT_MCP_TOOLS = ['get_comments', 'add_comment', 'update_comment', 'delete_comment'];
+const STATUS_MCP_TOOLS = ['get_status', 'set_status'];
+const ENTRY_MCP_TOOLS = ['get_entries', 'patch_entry'];
 
-function allowedTools(typeId) {
-  return TYPE_TOOLS[typeId] || TYPE_TOOLS.default;
-}
+const FREE_TEXT_MCP_TOOLS = [...BASE_MCP_TOOLS, 'write_source', 'patch_source'];
 
-function isToolAllowed(typeId, toolName) {
-  return allowedTools(typeId).includes(toolName);
-}
+const STRUCTURED_MCP_TOOLS = [...BASE_MCP_TOOLS, ...ENTRY_MCP_TOOLS];
 
-function toolsForCategory(category, document) {
-  return allowedTools(resolveTypeId(category, document));
-}
+// 非版本化结构化清单：版本化与非版本化共用同一族工具，按需在派生清单中裁剪
+const NON_VERSIONED_STRUCTURED_MCP_TOOLS = [...STRUCTURED_MCP_TOOLS];
 
-function inapplicableHint(typeId, toolName) {
-  const type = getType(typeId);
-  if (type.structured && (toolName === 'write_source' || toolName === 'patch_source')) {
-    return '；结构化文档请用 patch_entry（新建：operation=insert + title + fields，不需要 entryId）';
-  }
-  if (!type.structured && toolName === 'patch_entry') {
-    return '；自由文本请用 patch_source / write_source';
-  }
-  return '';
-}
+const ISSUE_MCP_TOOLS = NON_VERSIONED_STRUCTURED_MCP_TOOLS.filter(
+  (tool) => tool !== 'create_file' && tool !== 'create_directory'
+);
+
+const MEMORY_MCP_TOOLS = BASE_MCP_TOOLS
+  .filter((tool) => !COMMENT_MCP_TOOLS.includes(tool) && !STATUS_MCP_TOOLS.includes(tool))
+  .concat(ENTRY_MCP_TOOLS);
+
+const SPECIFICATION_MCP_TOOLS = FREE_TEXT_MCP_TOOLS.filter(
+  (tool) => !COMMENT_MCP_TOOLS.includes(tool)
+);
+
+// 综合目录合并规范文件的写源码能力与评论/状态工具
+const GENERAL_MCP_TOOLS = [
+  ...SPECIFICATION_MCP_TOOLS,
+  ...COMMENT_MCP_TOOLS,
+  'get_status'
+].filter((tool, index, list) => list.indexOf(tool) === index);
 
 module.exports = {
-  TYPE_TOOLS,
-  allowedTools,
-  isToolAllowed,
-  toolsForCategory,
-  inapplicableHint
+  BASE_MCP_TOOLS,
+  DIRECTORY_MCP_TOOLS,
+  FREE_TEXT_MCP_TOOLS,
+  STRUCTURED_MCP_TOOLS,
+  NON_VERSIONED_STRUCTURED_MCP_TOOLS,
+  ISSUE_MCP_TOOLS,
+  MEMORY_MCP_TOOLS,
+  SPECIFICATION_MCP_TOOLS,
+  GENERAL_MCP_TOOLS
 };

@@ -1,25 +1,37 @@
-(function (global) {
+(function () {
   'use strict';
 
+  const THEME_STORAGE_KEY = 'sunset-theme';
   const THEMES = ['light', 'dark', 'eye', 'warm'];
+  const DEFAULT_THEME = 'dark';
 
-  const THEME_LABELS = {
-    light: '日光白',
-    dark: '极夜黑',
-    eye: '青草绿',
-    warm: '秋叶黄'
-  };
-
-  function normalizeTheme(value) {
-    return THEMES.includes(value) ? value : 'dark';
+  function loadTheme() {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      return THEMES.includes(saved) ? saved : null;
+    } catch {
+      return null;
+    }
   }
 
-  function applyTheme(root, theme) {
-    if (!root || !root.dataset) return;
-    root.dataset.theme = normalizeTheme(theme);
+  function syncMenuChecks(theme) {
+    document.querySelectorAll('#menubar .theme-option').forEach((option) => {
+      option.classList.toggle('checked', option.dataset.theme === theme);
+    });
   }
 
-  const api = { THEMES, THEME_LABELS, normalizeTheme, applyTheme };
-  global.SunsetTheme = api;
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
-})(typeof window !== 'undefined' ? window : globalThis);
+  function applyTheme(name) {
+    const theme = THEMES.includes(name) ? name : DEFAULT_THEME;
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      /* ignore */
+    }
+    document.dispatchEvent(new CustomEvent('sunset-theme-changed', { detail: { theme } }));
+    syncMenuChecks(theme);
+    return theme;
+  }
+
+  window.SunsetTheme = { loadTheme, applyTheme };
+})();

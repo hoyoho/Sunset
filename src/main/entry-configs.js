@@ -1,118 +1,99 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { FIELDS, REQUIRED } = require('./entry-schemas');
+const { nextId } = require('./structured-entries');
+const {
+  CASE_FIELDS,
+  SR_FIELDS,
+  AR_FIELDS,
+  CHANGE_FIELDS,
+  BUG_FIELDS,
+  ISSUE_FIELDS,
+  MEMORY_FIELDS,
+  COMMIT_FIELDS,
+  COMMIT_FORM
+} = require('./entry-schemas');
 
-function nextSequentialId(content, prefix) {
-  const pattern = new RegExp(`${prefix}-(\\d+)`, 'g');
-  let max = 0;
-  let match;
-  while ((match = pattern.exec(content)) !== null) {
-    const value = Number(match[1]);
-    if (Number.isFinite(value) && value > max) max = value;
-  }
-  return `${prefix}-${String(max + 1).padStart(3, '0')}`;
-}
-
-function nextMemoryId() {
+/** 记忆条目使用不可预测的随机 ID，避免用户猜测或批量枚举 */
+function memoryId() {
   return `mem-${crypto.randomBytes(4).toString('hex')}`;
 }
 
-const CONFIGS = {
+const ENTRY_CONFIGS = {
   'test-case': {
-    fixedRows: [{ key: 'id', label: 'ID' }],
+    fixedRows: [{ label: 'ID', key: 'id' }],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['test-case'],
-    nextId: (content) => nextSequentialId(content, 'TC'),
-    immutableKeys: []
+    fields: CASE_FIELDS,
+    required: ['source', 'steps', 'expected'],
+    nextId: (content) => nextId(content, 'TC')
   },
   'system-requirement': {
     fixedRows: [
-      { key: 'id', label: 'ID' },
-      { key: 'level', label: '层级', value: 'SR' }
+      { label: 'ID', key: 'id' },
+      { label: '层级', value: 'SR' }
     ],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['system-requirement'],
-    nextId: (content) => nextSequentialId(content, 'SR'),
-    immutableKeys: []
+    fields: SR_FIELDS,
+    required: ['source', 'description', 'acceptance'],
+    nextId: (content) => nextId(content, 'SR')
   },
   'allocated-requirement': {
     fixedRows: [
-      { key: 'id', label: 'ID' },
-      { key: 'level', label: '层级', value: 'AR' }
+      { label: 'ID', key: 'id' },
+      { label: '层级', value: 'AR' }
     ],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['allocated-requirement'],
-    nextId: (content) => nextSequentialId(content, 'AR'),
-    immutableKeys: []
+    fields: AR_FIELDS,
+    required: ['parentSr', 'allocationTarget', 'description', 'acceptance'],
+    nextId: (content) => nextId(content, 'AR')
   },
   'change-request': {
-    fixedRows: [{ key: 'id', label: 'ID' }],
+    fixedRows: [{ label: 'ID', key: 'id' }],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['change-request'],
-    nextId: (content) => nextSequentialId(content, 'CHANGE'),
-    immutableKeys: []
+    fields: CHANGE_FIELDS,
+    required: ['reason', 'description', 'impact'],
+    nextId: (content) => nextId(content, 'CHANGE')
   },
   'bug-record': {
-    fixedRows: [{ key: 'id', label: 'ID' }],
+    fixedRows: [{ label: 'ID', key: 'id' }],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['bug-record'],
-    nextId: (content) => nextSequentialId(content, 'BUG'),
-    immutableKeys: []
+    fields: BUG_FIELDS,
+    required: ['description', 'steps', 'expected', 'actual'],
+    nextId: (content) => nextId(content, 'BUG')
   },
   'issue-record': {
-    fixedRows: [{ key: 'id', label: 'ID' }],
+    fixedRows: [{ label: 'ID', key: 'id' }],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['issue-record'],
-    nextId: (content) => nextSequentialId(content, 'ISSUE'),
-    immutableKeys: []
+    fields: ISSUE_FIELDS,
+    required: ['category', 'description'],
+    nextId: (content) => nextId(content, 'ISSUE')
   },
   'project-memory': {
-    fixedRows: [{ key: 'id', label: 'ID' }],
+    fixedRows: [{ label: 'ID', key: 'id' }],
     idLabel: 'ID',
     idKey: 'id',
-    required: REQUIRED['project-memory'],
-    nextId: () => nextMemoryId(),
-    immutableKeys: [],
-    contentKey: 'content'
+    fields: MEMORY_FIELDS,
+    required: ['content'],
+    nextId: () => memoryId()
   },
   'commit-record': {
     fixedRows: [],
     idLabel: 'Commit ID',
     idKey: 'commit',
-    required: REQUIRED['commit-record'],
-    nextId: null,
+    fields: COMMIT_FIELDS,
+    required: COMMIT_FORM.fields.filter((field) => field.required).map((field) => field.key),
     immutableKeys: ['commit']
   }
 };
 
 function getEntryConfig(typeId) {
-  const config = CONFIGS[typeId];
-  if (!config) return null;
-  const fields = FIELDS[typeId] || [];
-  return {
-    ...config,
-    fields,
-    fieldKeys: fields.map((item) => item.key),
-    fieldLabels: Object.fromEntries(fields.map((item) => [item.key, item.label])),
-    labelKeys: Object.fromEntries(fields.map((item) => [item.label, item.key]))
-  };
+  return ENTRY_CONFIGS[typeId] || null;
 }
 
-function hasEntryConfig(typeId) {
-  return Boolean(CONFIGS[typeId]);
-}
-
-module.exports = {
-  CONFIGS,
-  getEntryConfig,
-  hasEntryConfig,
-  nextSequentialId,
-  nextMemoryId
-};
+module.exports = { getEntryConfig };

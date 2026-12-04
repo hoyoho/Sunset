@@ -1,36 +1,24 @@
 'use strict';
 
-const { normalizeNewlines } = require('./markdown-utils');
+const OUTLINE_PATTERN = /^(#{1,6})\s+(.+?)\s*$/;
 
-/** 解析 Markdown 标题大纲（跳过代码围栏） */
+/**
+ * 解析 Markdown 标题大纲。
+ * 单一正则按行匹配，代码围栏内的标题也会进入大纲，行尾 # 不做特殊处理。
+ */
 function parseOutline(content) {
-  const lines = normalizeNewlines(content).split('\n');
+  const lines = String(content ?? '').split('\n');
   const items = [];
-  let inFence = false;
-  let fenceChar = '';
-  for (let i = 0; i < lines.length; i += 1) {
-    const fence = /^\s*(`{3,}|~{3,})/.exec(lines[i]);
-    if (fence) {
-      const char = fence[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = char;
-      } else if (char === fenceChar) {
-        inFence = false;
-        fenceChar = '';
-      }
-      continue;
-    }
-    if (inFence) continue;
-    const match = /^(#{1,6})[ \t]+(.+?)\s*$/.exec(lines[i]);
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = OUTLINE_PATTERN.exec(lines[index]);
     if (!match) continue;
     items.push({
       level: match[1].length,
-      text: match[2].replace(/\s*#+\s*$/, '').trim(),
-      line: i + 1
+      text: match[2].trim(),
+      line: index + 1
     });
   }
-  return { items };
+  return items;
 }
 
 module.exports = { parseOutline };

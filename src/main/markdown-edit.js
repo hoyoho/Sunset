@@ -1,40 +1,28 @@
 'use strict';
 
-const { createError } = require('./errors');
+/** 统计子串出现次数（不重叠） */
+function countOccurrences(content, target) {
+  const text = String(content ?? '');
+  const needle = String(target ?? '');
+  if (!needle) return 0;
+  return text.split(needle).length - 1;
+}
 
 /** 精确字符串替换 */
 function replaceExact(content, oldString, newString, replaceAll = false) {
-  const text = String(content ?? '');
-  const target = String(oldString ?? '');
-  if (!target) throw createError('E_INVALID_ARGUMENT', 'oldString 不能为空');
-  const replacement = String(newString ?? '');
+  if (typeof content !== 'string' || typeof oldString !== 'string' || typeof newString !== 'string') {
+    throw new Error('参数必须是字符串');
+  }
+  if (!oldString) throw new Error('oldString 不能为空');
+  if (oldString === newString) throw new Error('oldString 与 newString 不能相同');
 
-  const indexes = [];
-  let index = text.indexOf(target);
-  while (index !== -1) {
-    indexes.push(index);
-    index = text.indexOf(target, index + target.length);
-  }
-  if (indexes.length === 0) {
-    throw createError('E_STRING_NOT_FOUND', '未找到要替换的文本');
-  }
-  if (indexes.length > 1 && !replaceAll) {
-    throw createError('E_STRING_AMBIGUOUS', '目标文本不唯一，请提供更精确的 oldString 或开启 replaceAll');
-  }
+  const total = countOccurrences(content, oldString);
+  if (total === 0) throw new Error('未找到要替换的文本');
 
-  let result = '';
-  let cursor = 0;
-  for (const position of indexes) {
-    result += text.slice(cursor, position) + replacement;
-    cursor = position + target.length;
+  if (replaceAll) {
+    return { content: content.split(oldString).join(newString), replaced: total };
   }
-  result += text.slice(cursor);
-
-  return {
-    content: result,
-    replaced: indexes.length,
-    bytes: Buffer.byteLength(result, 'utf8')
-  };
+  return { content: content.replace(oldString, newString), replaced: 1 };
 }
 
-module.exports = { replaceExact };
+module.exports = { countOccurrences, replaceExact };

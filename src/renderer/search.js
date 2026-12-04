@@ -1,150 +1,57 @@
-(function (global) {
-  'use strict';
+(function (root) {
+  const WORD_BOUNDARY_LEFT = '(?<![\\p{L}\\p{N}])';
+  const WORD_BOUNDARY_RIGHT = '(?![\\p{L}\\p{N}])';
 
   function escapeRegExp(text) {
     return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
-  function buildMatcher(query, options) {
+  function buildRegExp(query, options) {
     const opts = options || {};
-    if (!query) throw new Error('请输入查找内容');
-    const source = opts.regex ? query : escapeRegExp(query);
+    const text = String(query == null ? '' : query);
+    if (!text) return null;
+    const source = opts.regex ? text : escapeRegExp(text);
     const wrapped = opts.wholeWord
-      ? `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`
+      ? `${WORD_BOUNDARY_LEFT}(?:${source})${WORD_BOUNDARY_RIGHT}`
       : source;
+    let flags = 'g';
+    if (opts.caseSensitive !== true) flags += 'i';
+    if (opts.wholeWord) flags += 'u';
     try {
-      const matcher = new RegExp(wrapped, opts.caseSensitive ? 'gu' : 'giu');
-      // 非正则模式按字面量替换，$ 不展开
-      matcher.literal = opts.regex !== true;
-      return matcher;
+      return new RegExp(wrapped, flags);
     } catch {
       throw new Error('正则无效');
     }
   }
 
-  function cloneMatcher(matcher) {
-    const clone = new RegExp(
-      matcher.source,
-      matcher.flags.includes('g') ? matcher.flags : `${matcher.flags}g`
-    );
-    clone.literal = matcher.literal === true;
-    return clone;
-  }
-
-  function lineInfo(content, index) {
-    const before = content.slice(0, index);
-    const line = before.split('\n').length;
-    const column = index - before.lastIndexOf('\n');
-    const lineText = content.split('\n')[line - 1] || '';
-    return { line, column, lineText };
-  }
-
-  function findMatches(content, matcher) {
-    const text = String(content || '');
-    const regex = cloneMatcher(matcher);
-    const matches = [];
+  function findRanges(text, regex, limit) {
+    const content = String(text == null ? '' : text);
+    if (!regex) return [];
+    const max = limit === undefined ? Infinity : limit;
+    const pattern = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`);
+    const ranges = [];
     let match;
-    while ((match = regex.exec(text)) !== null) {
-      matches.push({
-        index: match.index,
-        length: match[0].length,
-        text: match[0],
-        ...lineInfo(text, match.index)
-      });
-      if (match[0].length === 0) regex.lastIndex += 1;
-      if (matches.length >= 5000) break;
+    while ((match = pattern.exec(content)) !== null) {
+      ranges.push({ start: match.index, end: match.index + match[0].length, text: match[0] });
+      if (match[0].length === 0) pattern.lastIndex += 1;
+      if (ranges.length >= max) break;
     }
-    return matches;
+    return ranges;
   }
 
-  function replaceAt(content, match, replacement) {
-    return content.slice(0, match.index) + replacement + content.slice(match.index + match.length);
+  function replaceAll(text, regex, replacement, options) {
+    const opts = options || {};
+    if (!regex) return String(text == null ? '' : text);
+    const pattern = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`);
+    let value = String(replacement == null ? '' : replacement);
+    if (opts.literal) value = value.replace(/\$/g, '$$$$');
+    return String(text == null ? '' : text).replace(pattern, value);
   }
 
-  function replacementText(matcher, matchedText, replacement) {
-    if (matcher.literal === true) return String(replacement ?? '');
-    const single = new RegExp(
-      matcher.source,
-      String(matcher.flags || '').replace(/g/g, '')
-    );
-    return String(matchedText).replace(single, String(replacement ?? ''));
+  const api = { buildRegExp, escapeRegExp, findRanges, replaceAll };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  } else {
+    root.SunsetSearch = api;
   }
-
-  function replaceAll(content, matcher, replacement) {
-    const regex = cloneMatcher(matcher);
-    const text = String(content || '');
-    if (matcher.literal === true) {
-      return text.replace(regex, () => String(replacement ?? ''));
-    }
-    return text.replace(regex, String(replacement ?? ''));
-  }
-
-  function replaceFirst(content, matcher, replacement) {
-    const matches = findMatches(content, matcher);
-    if (!matches.length) return String(content || '');
-    const first = matches[0];
-    return replaceAt(content, first, replacementText(matcher, first.text, replacement));
-  }
-
-  function highlightElement(element, matcher, className) {
-    if (!element || !matcher) return 0;
-    const hitClass = className || 'search-hit';
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
-        const parent = node.parentElement;
-        if (!parent) return NodeFilter.FILTER_REJECT;
-        if (/^(SCRIPT|STYLE|TEXTAREA)$/.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
-        if (parent.closest('.line-number, .source-editor-gutter, .search-hit, mark')) {
-          return NodeFilter.FILTER_REJECT;
-        }
-        if (parent.closest('svg, .mermaid, .mermaid-block, .mermaid-error, mjx-container')) {
-          return NodeFilter.FILTER_REJECT;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    const nodes = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode);
-    const regex = cloneMatcher(matcher);
-    let count = 0;
-    for (const node of nodes) {
-      const text = node.nodeValue;
-      regex.lastIndex = 0;
-      if (!regex.test(text)) {
-        continue;
-      }
-      regex.lastIndex = 0;
-      const fragment = document.createDocumentFragment();
-      let lastIndex = 0;
-      let match;
-      while ((match = regex.exec(text)) !== null) {
-        if (match.index > lastIndex) fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
-        const mark = document.createElement('mark');
-        mark.className = hitClass;
-        mark.textContent = match[0];
-        fragment.appendChild(mark);
-        lastIndex = match.index + match[0].length;
-        count += 1;
-        if (match[0].length === 0) regex.lastIndex += 1;
-      }
-      if (lastIndex < text.length) fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
-      node.parentNode.replaceChild(fragment, node);
-    }
-    return count;
-  }
-
-  const api = {
-    escapeRegExp,
-    buildMatcher,
-    findMatches,
-    replaceAt,
-    replacementText,
-    replaceAll,
-    replaceFirst,
-    highlightElement,
-    lineInfo
-  };
-  global.SunsetSearch = api;
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
