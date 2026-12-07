@@ -1,38 +1,45 @@
-'use strict';
-
 const { parseOutline } = require('./memory');
 
 function normalizeLines(content) {
   const text = String(content ?? '').replace(/\r\n?/g, '\n');
-  if (text === '') return [];
-  return text.split('\n');
+  return text === '' ? [] : text.split('\n');
 }
 
-function toInteger(value, fallback, minimum, field) {
+function toInteger(value, name, fallback, minimum) {
   if (value === undefined || value === null || value === '') return fallback;
   const number = Number(value);
   if (!Number.isInteger(number) || number < minimum) {
-    throw new Error(`${field} 必须是不小于 ${minimum} 的整数`);
+    throw new Error(`${name} 需为不小于 ${minimum} 的整数`);
   }
   return number;
 }
 
-/** 按标题栈路径定位章节范围，endLine 为 null 表示直到文末 */
-function findHeadingRange(lines, headingPath) {
-  const wanted = (Array.isArray(headingPath) ? headingPath : [])
-    .map((part) => String(part).trim())
-    .filter(Boolean);
-  if (!wanted.length) throw new Error('标题路径不能为空');
+function findHeadingRange(content, headingPath) {
+  const target = Array.isArray(headingPath)
+    ? headingPath.map((item) => String(item).trim()).filter(Boolean)
+    : [];
 
-  const items = parseOutline(lines.join('\n'));
+  if (target.length === 0) {
+    throw new Error('headingPath 不能为空');
+  }
+
+  const items = parseOutline(content);
   const stack = [];
+
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
-    while (stack.length && stack[stack.length - 1].level >= item.level) stack.pop();
+    while (stack.length > 0 && stack[stack.length - 1].level >= item.level) {
+      stack.pop();
+    }
     stack.push(item);
-    if (stack.length < wanted.length) continue;
-    const tail = stack.slice(-wanted.length).map((entry) => entry.text);
-    if (!tail.every((text, i) => text === wanted[i])) continue;
+
+    const path = stack.map((node) => node.text);
+    const tail = path.slice(-target.length);
+    const matched =
+      tail.length === target.length &&
+      tail.every((text, position) => text === target[position]);
+
+    if (!matched) continue;
 
     let endLine = null;
     for (let next = index + 1; next < items.length; next += 1) {
@@ -41,140 +48,157 @@ function findHeadingRange(lines, headingPath) {
         break;
       }
     }
+
     return { startLine: item.line, endLine };
   }
-  throw new Error(`未找到标题：${wanted.join(' > ')}`);
+
+  throw new Error(`未找到标题路径：${target.join(' / ')}`);
 }
 
-/** 按行或章节读取源码视图 */
 function readSourceView(content, options = {}) {
-  const text = String(content ?? '').replace(/\r\n?/g, '\n');
-  const lines = normalizeLines(text);
+  const lines = normalizeLines(content);
   const totalLines = lines.length;
-  const totalBytes = Buffer.byteLength(text, 'utf8');
-  const withNumbers = Boolean(options.withNumbers);
+  const totalBytes = Buffer.byteLength(String(content ?? ''), 'utf8');
+  const withNumbers = options.numbered === true;
 
   if (totalLines === 0) {
-    const empty = {
+    return {
+      ...(withNumbers ? { numbered: '' } : { content: '' }),
       totalLines: 0,
       totalBytes,
       startLine: 0,
       endLine: 0,
       hasMore: false,
       truncated: false,
-      nextOffset: null
+      nextOffset: null,
     };
-    if (withNumbers) empty.numbered = '';
-    else empty.content = '';
-    return empty;
   }
 
   let rangeStart = 1;
   let rangeEnd = totalLines;
+
   if (options.headingPath !== undefined) {
-    const range = findHeadingRange(lines, options.headingPath);
+    const range = findHeadingRange(content, options.headingPath);
     rangeStart = range.startLine;
-    rangeEnd = range.endLine === null ? totalLines : range.endLine;
+    rangeEnd = range.endLine ?? totalLines;
   }
 
-  const available = Math.max(0, rangeEnd - rangeStart + 1);
-  const offset = toInteger(options.offset, 1, 1, 'offset');
-  const limit = toInteger(options.limit, null, 1, 'limit');
+  const offset = toInteger(options.offset, 'offset', 1, 1);
+  const limit =
+    options.limit === undefined || options.limit === null
+      ? null
+      : toInteger(options.limit, 'limit', null, 1);
 
-  if (offset > available) {
-    const empty = {
+  const startLine = rangeStart + offset - 1;
+  if (startLine > rangeEnd) {
+    return {
+      ...(withNumbers ? { numbered: '' } : { content: '' }),
       totalLines,
       totalBytes,
       startLine: rangeEnd + 1,
       endLine: rangeEnd,
       hasMore: false,
       truncated: false,
-      nextOffset: null
+      nextOffset: null,
     };
-    if (withNumbers) empty.numbered = '';
-    else empty.content = '';
-    return empty;
   }
 
-  const sliceStart = rangeStart + offset - 1;
-  const count = limit === null ? available - offset + 1 : Math.min(limit, available - offset + 1);
-  const endLine = sliceStart + count - 1;
+  const available = rangeEnd - startLine + 1;
+  const count = limit === null ? available : Math.min(limit, available);
+  const endLine = startLine + count - 1;
   const selected = [];
-  for (let line = sliceStart; line <= endLine; line += 1) {
+
+  for (let line = startLine; line <= endLine; line += 1) {
     selected.push({ line, text: lines[line - 1] });
   }
+
   const hasMore = endLine < rangeEnd;
 
-  const result = {
+  return {
+    ...(withNumbers
+      ? {
+          numbered: selected
+            .map((item) => `${item.line}: ${item.text}`)
+            .join('\n'),
+        }
+      : { content: selected.map((item) => item.text).join('\n') }),
     totalLines,
     totalBytes,
-    startLine: sliceStart,
+    startLine,
     endLine,
     hasMore,
     truncated: false,
-    nextOffset: hasMore ? endLine + 1 : null
+    nextOffset: hasMore ? endLine + 1 : null,
   };
-  if (withNumbers) {
-    result.numbered = selected.map((item) => `${item.line}: ${item.text}`).join('\n');
-  } else {
-    result.content = selected.map((item) => item.text).join('\n');
-  }
-  return result;
 }
 
-/** 以命中位置居中裁剪单行，越界贴边并加省略号 */
-function clipLine(line, maxLineChars, matchIndex, needleLength) {
-  if (!maxLineChars || maxLineChars <= 0 || line.length <= maxLineChars) {
-    return { text: line, truncated: false };
-  }
-  const padding = Math.max(0, Math.floor((maxLineChars - needleLength) / 2));
-  let start = Math.max(0, matchIndex - padding);
-  let end = Math.min(line.length, start + maxLineChars);
-  if (end - start < maxLineChars) start = Math.max(0, end - maxLineChars);
-  const text = `${start > 0 ? '…' : ''}${line.slice(start, end)}${end < line.length ? '…' : ''}`;
-  return { text, truncated: true };
+function clipLine(text, needle, limit) {
+  if (limit <= 0 || text.length <= limit) return text;
+
+  const index = text.toLowerCase().indexOf(needle.toLowerCase());
+  const half = Math.floor(limit / 2);
+  let start = index > half ? index - half : 0;
+  if (start + limit > text.length) start = Math.max(0, text.length - limit);
+  const end = start + limit;
+
+  return `${start > 0 ? '…' : ''}${text.slice(start, end)}${
+    end < text.length ? '…' : ''
+  }`;
 }
 
-/** 大小写不敏感的字面子串检索，每行只返回首个命中 */
 function searchSourceView(content, query, options = {}) {
-  const needleText = String(query ?? '').trim();
-  if (!needleText) throw new Error('query 不能为空');
+  const needle = String(query ?? '').trim();
+  if (!needle) throw new Error('query 不能为空');
 
-  const context = toInteger(options.context, 1, 0, 'context');
-  const maxLineChars = toInteger(options.maxLineChars, 500, 0, 'maxLineChars');
+  const contextSize = toInteger(options.context, 'context', 1, 0);
+  // 结构化文档的内容单元格可能很长，默认截断，避免一次检索灌入整行。
+  const maxLineChars = toInteger(options.maxLineChars, 'maxLineChars', 500, 0);
   const lines = normalizeLines(content);
-  const needle = needleText.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
   const matches = [];
 
   for (let index = 0; index < lines.length; index += 1) {
-    const haystack = lines[index].toLowerCase();
-    const matchIndex = haystack.indexOf(needle);
-    if (matchIndex === -1) continue;
+    if (!lines[index].toLowerCase().includes(lowerNeedle)) continue;
 
-    const clipped = clipLine(lines[index], maxLineChars, matchIndex, needleText.length);
-    let truncated = clipped.truncated;
+    let truncated = false;
+    const clip = (text) => {
+      const value = clipLine(text, needle, maxLineChars);
+      if (value !== text) truncated = true;
+      return value;
+    };
+
     const before = [];
     const after = [];
+    const beforeStart = Math.max(0, index - contextSize);
+    const afterEnd = Math.min(lines.length, index + contextSize + 1);
 
-    for (let offset = context; offset >= 1; offset -= 1) {
-      const lineNo = index + 1 - offset;
-      if (lineNo < 1) continue;
-      const ctx = clipLine(lines[lineNo - 1], maxLineChars, 0, 0);
-      truncated = truncated || ctx.truncated;
-      before.unshift({ line: lineNo, text: ctx.text });
+    for (let line = beforeStart; line < index; line += 1) {
+      before.push({ line: line + 1, text: clip(lines[line]) });
     }
-    for (let offset = 1; offset <= context; offset += 1) {
-      const lineNo = index + 1 + offset;
-      if (lineNo > lines.length) continue;
-      const ctx = clipLine(lines[lineNo - 1], maxLineChars, 0, 0);
-      truncated = truncated || ctx.truncated;
-      after.push({ line: lineNo, text: ctx.text });
+    for (let line = index + 1; line < afterEnd; line += 1) {
+      after.push({ line: line + 1, text: clip(lines[line]) });
     }
 
-    matches.push({ line: index + 1, text: clipped.text, truncated, before, after });
+    matches.push({
+      line: index + 1,
+      text: clip(lines[index]),
+      truncated,
+      before,
+      after,
+    });
   }
 
-  return { query: needleText, context, maxLineChars, total: matches.length, matches };
+  return {
+    query: needle,
+    context: contextSize,
+    maxLineChars,
+    total: matches.length,
+    matches,
+  };
 }
 
-module.exports = { normalizeLines, readSourceView, searchSourceView };
+module.exports = {
+  normalizeLines,
+  readSourceView,
+  searchSourceView,
+};

@@ -1,18 +1,35 @@
-const fs = require('node:fs/promises');
-const { createHash } = require('node:crypto');
 const path = require('node:path');
+const fs = require('node:fs/promises');
 const { DatabaseSync } = require('node:sqlite');
+const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
 const { stamp } = require('./time');
-const { assertRealPathWithinRoot } = require('./storage/paths');
 
-const META_DIR = '.sunset';
+const META_FOLDER = '.sunset';
 const DATABASE_FILE = 'sunset.db';
+const DELETE_TASK_PHASES = new Set([
+  'created',
+  'moving',
+  'moved',
+  'deleting',
+  'cleaning_meta',
+  'done',
+  'failed',
+]);
 
-const DOCUMENT_STATUSES = ['baseline', 'editable', 'review'];
+const databases = new Map();
+const databasePromises = new Map();
 
-const DELETE_TASK_PHASES = ['created', 'moving', 'moved', 'deleting', 'cleaning_meta', 'done', 'failed'];
+function normalizeKey(rootDir, folderPath) {
+  const root = path.resolve(rootDir);
+  const target = path.resolve(folderPath);
+  const relative = path.relative(root, target);
 
-const AUDIT_ACTORS = ['ui', 'agent', 'system'];
+  if (isOutsideRoot(relative)) {
+    throw new Error('路径不在当前目录内');
+  }
+
+  return relative.split(path.sep).join('/') || '.';
+}
 
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS document_state (
@@ -20,6 +37,7 @@ const SCHEMA_SQL = `
     status TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
   CREATE TABLE IF NOT EXISTS document_comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_path TEXT NOT NULL,
@@ -31,28 +49,42 @@ const SCHEMA_SQL = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_document_comments_file ON document_comments(file_path);
+
+  CREATE INDEX IF NOT EXISTS idx_document_comments_file
+    ON document_comments (file_path);
+
   CREATE TABLE IF NOT EXISTS delete_tasks (
     task_id TEXT PRIMARY KEY,
     target_path TEXT NOT NULL,
     trash_path TEXT NOT NULL,
-    phase TEXT NOT NULL CHECK (phase IN ('created','moving','moved','deleting','cleaning_meta','done','failed')),
+    phase TEXT NOT NULL CHECK (
+      phase IN (
+        'created', 'moving', 'moved', 'deleting',
+        'cleaning_meta', 'done', 'failed'
+      )
+    ),
     error_code TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_delete_tasks_phase ON delete_tasks(phase, updated_at);
+
+  CREATE INDEX IF NOT EXISTS idx_delete_tasks_phase
+    ON delete_tasks (phase, updated_at);
+
   CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
-    actor TEXT NOT NULL CHECK (actor IN ('ui','agent','system')),
+    actor TEXT NOT NULL CHECK (actor IN ('ui', 'agent', 'system')),
     action TEXT NOT NULL,
     target TEXT NOT NULL,
-    result TEXT NOT NULL CHECK (result IN ('success','failure')),
+    result TEXT NOT NULL CHECK (result IN ('success', 'failure')),
     error_code TEXT,
     detail TEXT
   );
-  CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts);
+
+  CREATE INDEX IF NOT EXISTS idx_audit_log_ts
+    ON audit_log (ts);
+
   CREATE TABLE IF NOT EXISTS mcp_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ip TEXT NOT NULL,
@@ -61,430 +93,467 @@ const SCHEMA_SQL = `
   );
 `;
 
-// rootDir -> DatabaseSync，rootDir -> 打开中的 Promise
-const databases = new Map();
-const databasePromises = new Map();
+async function openDatabase(root) {
+  const metaDir = path.join(root, META_FOLDER);
+  await fs.mkdir(metaDir, { recursive: true });
+  await assertRealPathWithinRoot(root, metaDir);
 
-function rootOf(rootDir) {
-  return path.resolve(String(rootDir ?? ''));
-}
+  const databasePath = path.join(metaDir, DATABASE_FILE);
+  const database = new DatabaseSync(databasePath);
 
-function databasePath(rootDir) {
-  return path.join(rootOf(rootDir), META_DIR, DATABASE_FILE);
-}
-
-async function fileExists(target) {
   try {
-    await fs.access(target);
+    database.exec('BEGIN');
+    database.exec(SCHEMA_SQL);
+    database.exec('COMMIT');
+  } catch (error) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    database.close();
+    throw error;
+  }
+
+  databases.set(root, database);
+  return database;
+}
+
+async function ensureDatabase(rootDir) {
+  const root = path.resolve(rootDir);
+  if (databases.has(root)) return databases.get(root);
+  if (databasePromises.has(root)) return databasePromises.get(root);
+
+  const promise = openDatabase(root).finally(() => {
+    databasePromises.delete(root);
+  });
+  databasePromises.set(root, promise);
+  return promise;
+}
+
+async function databaseFileExists(rootDir) {
+  try {
+    await fs.access(
+      path.join(path.resolve(rootDir), META_FOLDER, DATABASE_FILE)
+    );
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * 把绝对路径折算为相对 rootDir 的 POSIX key。
- * 越界路径直接拒绝，避免数据库中出现工程目录之外的文件记录。
- */
-function normalizeKey(rootDir, targetPath) {
-  const root = rootOf(rootDir);
-  const target = path.resolve(root, String(targetPath ?? ''));
-  const relative = path.relative(root, target);
-  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error('路径不在当前目录内');
+function normalizeStatus(status) {
+  if (status === 'editable' || status === 'baseline' || status === 'review') {
+    return status;
   }
-  return relative.split(path.sep).join('/');
+  return 'baseline';
 }
 
-function escapeLike(value) {
-  return String(value).replace(/[\\%_]/g, (match) => `\\${match}`);
-}
+async function getDocumentStatus(rootDir, folderPath) {
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, folderPath);
 
-function mapComment(row) {
-  return {
-    id: row.comment_id,
-    line: Number(row.line),
-    quote: row.quote,
-    text: row.text,
-    role: row.role,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
-  };
-}
-
-function commentRevision(comments) {
-  return createHash('sha256').update(JSON.stringify(comments)).digest('hex');
-}
-
-function mapDeleteTask(row) {
-  return {
-    taskId: row.task_id,
-    targetPath: row.target_path,
-    trashPath: row.trash_path,
-    phase: row.phase,
-    errorCode: row.error_code,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
-  };
-}
-
-function mapAuditLog(row) {
-  return {
-    id: row.id,
-    ts: row.ts,
-    actor: row.actor,
-    action: row.action,
-    target: row.target,
-    result: row.result,
-    errorCode: row.error_code,
-    detail: row.detail
-  };
-}
-
-async function openDatabase(rootDir) {
-  const root = rootOf(rootDir);
-  const target = databasePath(root);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await assertRealPathWithinRoot(root, target);
-
-  const db = new DatabaseSync(target);
-  try {
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec('BEGIN');
-    try {
-      db.exec(SCHEMA_SQL);
-      db.exec('COMMIT');
-    } catch (error) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        /* 回滚失败时保留原始错误 */
-      }
-      throw error;
-    }
-  } catch (error) {
-    try {
-      db.close();
-    } catch {
-      /* 关闭失败不覆盖原始错误 */
-    }
-    throw error;
-  }
-  return db;
-}
-
-/** 取（或惰性打开）某个工作区的数据库连接，并发调用共享同一个 Promise */
-function ensureDatabase(rootDir) {
-  const root = rootOf(rootDir);
-  const cached = databases.get(root);
-  if (cached) return Promise.resolve(cached);
-  const pending = databasePromises.get(root);
-  if (pending) return pending;
-
-  const promise = openDatabase(root).then(
-    (db) => {
-      databases.set(root, db);
-      databasePromises.delete(root);
-      return db;
-    },
-    (error) => {
-      databasePromises.delete(root);
-      throw error;
-    }
-  );
-  databasePromises.set(root, promise);
-  return promise;
-}
-
-// ---------- 文档状态 ----------
-
-async function getDocumentStatus(rootDir, targetPath) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  const row = db
+  const row = database
     .prepare('SELECT status FROM document_state WHERE document_path = ?')
     .get(key);
-  return row ? row.status : null;
+
+  if (!row) return null;
+  return normalizeStatus(row.status);
 }
 
-async function setDocumentStatus(rootDir, targetPath, status) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  const value = String(status ?? '');
-  if (!DOCUMENT_STATUSES.includes(value)) {
-    throw new Error(`无效的文档状态：${value}`);
+async function setDocumentStatus(rootDir, folderPath, status) {
+  if (
+    status !== 'baseline' &&
+    status !== 'editable' &&
+    status !== 'review'
+  ) {
+    throw new Error('状态只能是 baseline、editable 或 review');
   }
-  const ts = stamp();
-  db.prepare(`
-    INSERT INTO document_state (document_path, status, updated_at) VALUES (?, ?, ?)
-    ON CONFLICT(document_path) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
-  `).run(key, value, ts);
-  return { status: value };
+
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, folderPath);
+  const updatedAt = stamp();
+
+  database
+    .prepare(
+      `INSERT INTO document_state (document_path, status, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(document_path) DO UPDATE SET
+         status = excluded.status,
+         updated_at = excluded.updated_at`
+    )
+    .run(key, status, updatedAt);
+
+  return { status, updatedAt };
 }
 
-/** 删除目标自身的状态，并批量清理其子路径状态 */
-async function removeDocumentState(rootDir, targetPath) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  if (!key) {
-    db.prepare('DELETE FROM document_state WHERE document_path = ?').run(key);
-    return;
-  }
-  const pattern = `${escapeLike(`${key}/`)}%`;
-  db.prepare("DELETE FROM document_state WHERE document_path = ? OR document_path LIKE ? ESCAPE '\\'")
-    .run(key, pattern);
+async function removeDocumentState(rootDir, folderPath) {
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, folderPath);
+  const escaped = key.replace(/[\\%_]/g, (match) => `\\${match}`);
+
+  database
+    .prepare(
+      `DELETE FROM document_state
+       WHERE document_path = ?
+          OR document_path LIKE ? ESCAPE '\\'`
+    )
+    .run(key, `${escaped}/%`);
 }
 
-// ---------- 评论 ----------
+async function getMcpSettings(rootDir) {
+  if (!(await databaseFileExists(rootDir))) return null;
 
-async function getComments(rootDir, targetPath) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  return db
-    .prepare('SELECT * FROM document_comments WHERE file_path = ? ORDER BY line ASC, id ASC')
-    .all(key)
-    .map(mapComment);
+  const database = await ensureDatabase(rootDir);
+  const row = database
+    .prepare('SELECT ip, port, enabled FROM mcp_settings WHERE id = 1')
+    .get();
+
+  if (!row) return null;
+
+  return {
+    ip: String(row.ip ?? ''),
+    port: Number(row.port) || 0,
+    enabled: Number(row.enabled) !== 0,
+  };
 }
 
-async function countComments(rootDir, targetPath) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  const row = db
-    .prepare('SELECT COUNT(*) AS count FROM document_comments WHERE file_path = ?')
+async function setMcpSettings(rootDir, settings = {}) {
+  const database = await ensureDatabase(rootDir);
+  const ip = String(settings.ip ?? '').trim();
+  const port = Number(settings.port) || 0;
+  const enabled = settings.enabled === false ? 0 : 1;
+
+  database
+    .prepare(
+      `INSERT INTO mcp_settings (id, ip, port, enabled)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         ip = excluded.ip,
+         port = excluded.port,
+         enabled = excluded.enabled`
+    )
+    .run(ip, port, enabled);
+
+  return { ip, port, enabled: enabled === 1 };
+}
+
+function mapCommentRow(row) {
+  return {
+    id: String(row.comment_id ?? ''),
+    line: Number(row.line) || 1,
+    quote: String(row.quote ?? ''),
+    text: String(row.text ?? ''),
+    role: String(row.role ?? ''),
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
+
+async function getComments(rootDir, filePath) {
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, filePath);
+
+  const rows = database
+    .prepare(
+      `SELECT comment_id, line, quote, text, role, created_at, updated_at
+       FROM document_comments
+       WHERE file_path = ?
+       ORDER BY line ASC, id ASC`
+    )
+    .all(key);
+
+  return rows.map(mapCommentRow);
+}
+
+async function countComments(rootDir, filePath) {
+  if (!(await databaseFileExists(rootDir))) return 0;
+
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, filePath);
+  const row = database
+    .prepare(
+      'SELECT COUNT(*) AS total FROM document_comments WHERE file_path = ?'
+    )
     .get(key);
-  return row ? Number(row.count) : 0;
+  return Number(row?.total) || 0;
 }
 
-/**
- * 一次 GROUP BY 查询多个文件的评论数。
- * 返回值以调用方传入的原始路径为键，数据库不存在时全部为 0。
- */
-async function countCommentsForFiles(rootDir, targetPaths) {
-  const inputs = Array.isArray(targetPaths) ? targetPaths : [];
-  const pairs = inputs.map((item) => ({
-    original: item,
-    key: normalizeKey(rootDir, item)
-  }));
+async function countCommentsForFiles(rootDir, filePaths) {
   const result = new Map();
-  if (!pairs.length) return result;
-
-  const root = rootOf(rootDir);
-  const exists = databases.has(root) || await fileExists(databasePath(root));
-  if (!exists) {
-    for (const pair of pairs) result.set(pair.original, 0);
+  const list = Array.isArray(filePaths) ? filePaths : [];
+  if (list.length === 0) return result;
+  if (!(await databaseFileExists(rootDir))) {
+    for (const item of list) result.set(item, 0);
     return result;
   }
 
-  const db = await ensureDatabase(rootDir);
-  const keys = [...new Set(pairs.map((pair) => pair.key))];
-  const counts = new Map();
-  const chunkSize = 400;
-  for (let index = 0; index < keys.length; index += chunkSize) {
-    const chunk = keys.slice(index, index + chunkSize);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const rows = db
-      .prepare(`SELECT file_path, COUNT(*) AS count FROM document_comments WHERE file_path IN (${placeholders}) GROUP BY file_path`)
-      .all(...chunk);
-    for (const row of rows) counts.set(row.file_path, Number(row.count));
-  }
+  const database = await ensureDatabase(rootDir);
+  const keys = list.map((item) => normalizeKey(rootDir, item));
+  const placeholders = keys.map(() => '?').join(', ');
+  const rows = database
+    .prepare(
+      `SELECT file_path, COUNT(*) AS total
+       FROM document_comments
+       WHERE file_path IN (${placeholders})
+       GROUP BY file_path`
+    )
+    .all(...keys);
 
-  for (const pair of pairs) result.set(pair.original, counts.get(pair.key) || 0);
+  const totals = new Map(
+    rows.map((row) => [String(row.file_path ?? ''), Number(row.total) || 0])
+  );
+  list.forEach((item, index) => {
+    result.set(item, totals.get(keys[index]) || 0);
+  });
+
   return result;
 }
 
-/**
- * 整表替换某个文件的评论：按 comment_id 保留 createdAt；
- * quote/text/role 未变时保留 updatedAt（仅行号平移不算内容变化）。
- */
-async function replaceComments(rootDir, targetPath, comments, expectedRevision) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  const items = Array.isArray(comments) ? comments : [];
-  const ts = stamp();
+async function replaceComments(rootDir, filePath, comments) {
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, filePath);
+  const now = stamp();
+  const list = Array.isArray(comments) ? comments : [];
 
-  db.exec('BEGIN IMMEDIATE');
+  const insert = database.prepare(
+    `INSERT INTO document_comments
+       (file_path, comment_id, line, quote, text, role, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  let stored = [];
+
+  database.exec('BEGIN');
   try {
-    const existing = db
-      .prepare('SELECT * FROM document_comments WHERE file_path = ? ORDER BY line ASC, id ASC')
-      .all(key);
-    if (expectedRevision !== undefined && commentRevision(existing.map(mapComment)) !== expectedRevision) {
-      const error = new Error('E_COMMENT_CONFLICT：评论已被其他操作更新，请刷新后重试。');
-      error.code = 'E_COMMENT_CONFLICT';
-      throw error;
+    // 按 comment_id 保留原创建时间；内容未变则保留原更新时间
+    const previous = new Map();
+    for (const row of database
+      .prepare(
+        `SELECT comment_id, line, quote, text, role, created_at, updated_at
+         FROM document_comments
+         WHERE file_path = ?`
+      )
+      .all(key)) {
+      previous.set(String(row.comment_id ?? ''), row);
     }
-    const previous = new Map(existing.map((row) => [row.comment_id, row]));
-    db.prepare('DELETE FROM document_comments WHERE file_path = ?').run(key);
-    const insert = db.prepare(`
-      INSERT INTO document_comments (file_path, comment_id, line, quote, text, role, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const item of items) {
-      if (!item || typeof item !== 'object') continue;
-      const id = String(item.id ?? item.commentId ?? '');
-      const lineNumber = Number(item.line);
-      const line = Number.isInteger(lineNumber) && lineNumber >= 1 ? lineNumber : 1;
-      const quote = item.quote === undefined || item.quote === null ? '' : String(item.quote);
-      const text = item.text === undefined || item.text === null ? '' : String(item.text);
-      const role = item.role === undefined || item.role === null ? '' : String(item.role);
-      const old = previous.get(id);
-      const createdAt = old ? old.created_at : (item.createdAt ? String(item.createdAt) : ts);
-      let updatedAt;
-      if (old && old.quote === quote && old.text === text && old.role === role) {
-        updatedAt = old.updated_at;
-      } else {
-        updatedAt = item.updatedAt ? String(item.updatedAt) : ts;
-      }
-      insert.run(key, id, line, quote, text, role, createdAt, updatedAt);
+
+    stored = list.map((item) => {
+      const id = String(item?.id ?? '');
+      const line = Number(item?.line);
+      const value = {
+        id,
+        line: Number.isFinite(line) && line > 0 ? Math.trunc(line) : 1,
+        quote: String(item?.quote ?? ''),
+        text: String(item?.text ?? ''),
+        role: String(item?.role ?? ''),
+      };
+      const before = previous.get(id);
+      // 行号会随正文增删整体平移，不视为评论内容变更
+      const unchanged =
+        before &&
+        before.quote === value.quote &&
+        before.text === value.text &&
+        before.role === value.role;
+
+      return {
+        ...value,
+        createdAt: before ? String(before.created_at) : now,
+        updatedAt: unchanged ? String(before.updated_at) : now,
+      };
+    });
+
+    database
+      .prepare('DELETE FROM document_comments WHERE file_path = ?')
+      .run(key);
+
+    for (const item of stored) {
+      insert.run(
+        key,
+        item.id,
+        item.line,
+        item.quote,
+        item.text,
+        item.role,
+        item.createdAt,
+        item.updatedAt
+      );
     }
-    db.exec('COMMIT');
+
+    database.exec('COMMIT');
   } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* 回滚失败时保留原始错误 */
-    }
+    database.exec('ROLLBACK');
     throw error;
   }
-  return getComments(rootDir, targetPath);
+
+  return stored;
 }
 
-/** 删除目标文件的评论，并清理其子路径下的评论 */
-async function removeComments(rootDir, targetPath) {
-  const db = await ensureDatabase(rootDir);
-  const key = normalizeKey(rootDir, targetPath);
-  if (!key) {
-    db.prepare('DELETE FROM document_comments WHERE file_path = ?').run(key);
-    return;
-  }
-  const pattern = `${escapeLike(`${key}/`)}%`;
-  db.prepare("DELETE FROM document_comments WHERE file_path = ? OR file_path LIKE ? ESCAPE '\\'")
-    .run(key, pattern);
+async function removeComments(rootDir, folderPath) {
+  const database = await ensureDatabase(rootDir);
+  const key = normalizeKey(rootDir, folderPath);
+  const escaped = key.replace(/[\\%_]/g, (match) => `\\${match}`);
+
+  database
+    .prepare(
+      `DELETE FROM document_comments
+       WHERE file_path = ?
+          OR file_path LIKE ? ESCAPE '\\'`
+    )
+    .run(key, `${escaped}/%`);
 }
 
-// ---------- 删除任务 ----------
+function mapDeleteTaskRow(row) {
+  return {
+    taskId: String(row.task_id ?? ''),
+    targetPath: String(row.target_path ?? ''),
+    trashPath: String(row.trash_path ?? ''),
+    phase: String(row.phase ?? ''),
+    errorCode: row.error_code ? String(row.error_code) : null,
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
 
-function normalizeDeletePhase(phase) {
-  const value = String(phase ?? '');
-  if (!DELETE_TASK_PHASES.includes(value)) {
-    throw new Error(`无效的删除任务阶段：${value}`);
+function normalizeDeletePhase(phase, fallback = 'created') {
+  const value = phase ? String(phase) : fallback;
+  if (!DELETE_TASK_PHASES.has(value)) {
+    throw new Error(`非法删除任务阶段：${value}`);
   }
   return value;
 }
 
-async function createDeleteTask(rootDir, task = {}) {
-  const db = await ensureDatabase(rootDir);
-  const taskId = String(task.taskId ?? '');
-  if (!taskId) throw new Error('缺少删除任务 ID');
-  const targetPath = normalizeKey(rootDir, task.targetPath);
-  const trashPath = normalizeKey(rootDir, task.trashPath);
-  const ts = stamp();
-  db.prepare(`
-    INSERT INTO delete_tasks (task_id, target_path, trash_path, phase, error_code, created_at, updated_at)
-    VALUES (?, ?, ?, 'created', NULL, ?, ?)
-  `).run(taskId, targetPath, trashPath, ts, ts);
-  return { taskId, phase: 'created' };
+async function createDeleteTask(rootDir, task) {
+  const database = await ensureDatabase(rootDir);
+  const now = stamp();
+  const phase = normalizeDeletePhase(task.phase, 'created');
+
+  database
+    .prepare(
+      `INSERT INTO delete_tasks
+         (task_id, target_path, trash_path, phase, error_code, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      String(task.taskId),
+      String(task.targetPath),
+      String(task.trashPath),
+      phase,
+      task.errorCode ? String(task.errorCode) : null,
+      now,
+      now
+    );
+
+  return { taskId: String(task.taskId), phase };
 }
 
 async function updateDeleteTask(rootDir, taskId, phase, errorCode = null) {
-  const db = await ensureDatabase(rootDir);
-  const id = String(taskId ?? '');
-  const value = normalizeDeletePhase(phase);
-  const code = errorCode === undefined || errorCode === null ? null : String(errorCode);
-  db.prepare('UPDATE delete_tasks SET phase = ?, error_code = ?, updated_at = ? WHERE task_id = ?')
-    .run(value, code, stamp(), id);
-  return { taskId: id, phase: value };
+  const database = await ensureDatabase(rootDir);
+  const updatedAt = stamp();
+  const nextPhase = normalizeDeletePhase(phase);
+
+  database
+    .prepare(
+      `UPDATE delete_tasks
+       SET phase = ?, error_code = ?, updated_at = ?
+       WHERE task_id = ?`
+    )
+    .run(
+      nextPhase,
+      errorCode ? String(errorCode) : null,
+      updatedAt,
+      String(taskId)
+    );
+
+  return { taskId: String(taskId), phase: nextPhase, updatedAt };
 }
 
 async function getDeleteTask(rootDir, taskId) {
-  const db = await ensureDatabase(rootDir);
-  const row = db
+  const database = await ensureDatabase(rootDir);
+  const row = database
     .prepare('SELECT * FROM delete_tasks WHERE task_id = ?')
-    .get(String(taskId ?? ''));
-  return row ? mapDeleteTask(row) : null;
+    .get(String(taskId));
+
+  return row ? mapDeleteTaskRow(row) : null;
 }
 
 async function listDeleteTasks(rootDir) {
-  const db = await ensureDatabase(rootDir);
-  return db
+  const database = await ensureDatabase(rootDir);
+  const rows = database
     .prepare('SELECT * FROM delete_tasks ORDER BY rowid ASC')
-    .all()
-    .map(mapDeleteTask);
+    .all();
+
+  return rows.map(mapDeleteTaskRow);
 }
 
 async function removeDeleteTask(rootDir, taskId) {
-  const db = await ensureDatabase(rootDir);
-  db.prepare('DELETE FROM delete_tasks WHERE task_id = ?').run(String(taskId ?? ''));
+  const database = await ensureDatabase(rootDir);
+  database
+    .prepare('DELETE FROM delete_tasks WHERE task_id = ?')
+    .run(String(taskId));
 }
 
-// ---------- 审计 ----------
+function normalizeActor(actor) {
+  return actor === 'ui' || actor === 'agent' || actor === 'system'
+    ? actor
+    : 'system';
+}
 
 async function appendAuditLog(rootDir, event = {}) {
-  try {
-    const db = await ensureDatabase(rootDir);
-    const actor = AUDIT_ACTORS.includes(event.actor) ? event.actor : 'system';
-    const result = event.result === 'failure' ? 'failure' : 'success';
-    let detail = null;
-    if (event.detail !== undefined && event.detail !== null) {
-      detail = String(event.detail);
-    } else if (event.durationMs !== undefined && event.durationMs !== null) {
-      detail = `durationMs=${event.durationMs}`;
-    }
-    db.prepare(`
-      INSERT INTO audit_log (ts, actor, action, target, result, error_code, detail)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      event.ts ? String(event.ts) : stamp(),
+  const database = await ensureDatabase(rootDir);
+  const actor = normalizeActor(event.actor);
+  const result = event.result === 'failure' ? 'failure' : 'success';
+  const ts = event.ts ? String(event.ts) : stamp();
+
+  database
+    .prepare(
+      `INSERT INTO audit_log
+         (ts, actor, action, target, result, error_code, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      ts,
       actor,
       String(event.action ?? ''),
       String(event.target ?? ''),
       result,
-      event.errorCode === undefined || event.errorCode === null ? null : String(event.errorCode),
-      detail
+      event.errorCode ? String(event.errorCode) : null,
+      event.detail ? String(event.detail) : null
     );
-  } catch {
-    /* 审计失败不得影响主流程 */
-  }
+
+  return { ts, actor, result };
 }
 
 async function listAuditLog(rootDir, limit = 100) {
-  const db = await ensureDatabase(rootDir);
-  const size = Number.isFinite(Number(limit)) ? Number(limit) : 100;
-  return db
-    .prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ?')
-    .all(size)
-    .map(mapAuditLog);
-}
+  const database = await ensureDatabase(rootDir);
+  const size = Number.isInteger(limit) && limit > 0 ? limit : 100;
+  const rows = database
+    .prepare(
+      `SELECT id, ts, actor, action, target, result, error_code, detail
+       FROM audit_log
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(size);
 
-// ---------- MCP 设置 ----------
-
-async function getMcpSettings(rootDir) {
-  const root = rootOf(rootDir);
-  if (!databases.has(root) && !(await fileExists(databasePath(root)))) return null;
-  const db = await ensureDatabase(rootDir);
-  const row = db.prepare('SELECT ip, port, enabled FROM mcp_settings WHERE id = 1').get();
-  if (!row) return null;
-  return { ip: row.ip, port: Number(row.port), enabled: Number(row.enabled) === 1 };
-}
-
-async function setMcpSettings(rootDir, settings = {}) {
-  const db = await ensureDatabase(rootDir);
-  const ip = String(settings.ip ?? '').trim();
-  const port = Number(settings.port);
-  const enabled = Boolean(settings.enabled);
-  db.prepare(`
-    INSERT INTO mcp_settings (id, ip, port, enabled) VALUES (1, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET ip = excluded.ip, port = excluded.port, enabled = excluded.enabled
-  `).run(ip, port, enabled ? 1 : 0);
-  return { ip, port, enabled };
+  return rows.map((row) => ({
+    id: Number(row.id),
+    ts: String(row.ts ?? ''),
+    actor: String(row.actor ?? ''),
+    action: String(row.action ?? ''),
+    target: String(row.target ?? ''),
+    result: String(row.result ?? ''),
+    errorCode: row.error_code ? String(row.error_code) : null,
+    detail: row.detail ? String(row.detail) : null,
+  }));
 }
 
 function closeAllDatabases() {
-  for (const db of databases.values()) {
+  for (const database of databases.values()) {
     try {
-      db.close();
+      database.close();
     } catch {
-      /* ignore */
+      // ignore close errors
     }
   }
   databases.clear();
@@ -492,14 +561,15 @@ function closeAllDatabases() {
 }
 
 module.exports = {
-  DELETE_TASK_PHASES,
+  META_FOLDER,
+  DATABASE_FILE,
   ensureDatabase,
-  normalizeKey,
   getDocumentStatus,
   setDocumentStatus,
   removeDocumentState,
+  getMcpSettings,
+  setMcpSettings,
   getComments,
-  commentRevision,
   countComments,
   countCommentsForFiles,
   replaceComments,
@@ -511,7 +581,5 @@ module.exports = {
   removeDeleteTask,
   appendAuditLog,
   listAuditLog,
-  getMcpSettings,
-  setMcpSettings,
-  closeAllDatabases
+  closeAllDatabases,
 };

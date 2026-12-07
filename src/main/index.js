@@ -1,456 +1,158 @@
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, shell } = require('electron');
-const fs = require('node:fs');
-const fsPromises = require('node:fs/promises');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  clipboard,
+  dialog,
+  ipcMain,
+  shell,
+} = require('electron');
 const path = require('node:path');
-
-const { createDocumentService } = require('./document-service');
-const { createWorkspaceService } = require('./workspace');
-const { createWorkspaceCleanup } = require('./workspace-cleanup');
+const fs = require('node:fs/promises');
+const fsNative = require('node:fs');
 const { createMcpService } = require('./mcp');
-const { appendAuditLog, closeAllDatabases } = require('./database');
+const { createDocumentService } = require('./document-service');
+const { closeAllDatabases } = require('./database');
+const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
+const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
 const { cleanupTempFiles } = require('./storage/atomic');
 const { cleanupTrash } = require('./storage/delete-protection');
 const { enqueueWrite } = require('./storage/write-queue');
-const { isOutsideRoot, assertRealPathWithinRoot } = require('./storage/paths');
-const { getInitialFolders } = require('./policy');
-const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
+const { createWorkspaceCleanup } = require('./workspace-cleanup');
 
-const APP_ICON = path.join(__dirname, '..', '..', 'assets', 'app-icon.png');
-const VIEW_CONTEXT_FILE = 'view-context.json';
-const IGNORED_SEGMENTS = new Set(['.sunset', '.git', 'node_modules']);
+let viewContext = null;
+let viewContextPath = null;
+let viewContextWrite = Promise.resolve();
+let workspaceWatcher = null;
+let workspaceWatchRoot = null;
+let workspaceWatchTimer = null;
+let mcpService = null;
+let quitting = false;
 
-const services = new Map();
-const confirmedCloses = new WeakSet();
-const pendingDeleteConfirms = new Map();
 const workspaceCleanup = createWorkspaceCleanup({
   cleanupTempFiles,
   cleanupTrash,
-  enqueueWrite
+  enqueueWrite,
 });
 
-let mainWindow = null;
-let viewContext = null;
-let viewContextWrite = Promise.resolve();
-let watcher = null;
-let watcherRoot = '';
-let watchTimer = null;
-let mcpService = null;
-let confirmSequence = 0;
-let quitting = false;
+function stopWorkspaceWatcher() {
+  if (workspaceWatchTimer) {
+    clearTimeout(workspaceWatchTimer);
+    workspaceWatchTimer = null;
+  }
+  if (workspaceWatcher) {
+    try {
+      workspaceWatcher.close();
+    } catch {
+      // ignore watcher close errors
+    }
+    workspaceWatcher = null;
+  }
+  workspaceWatchRoot = null;
+}
+
+function notifyWorkspaceFsChange(rootDir) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('app:workspace-changed', {
+        kind: 'fs',
+        rootDir,
+      });
+    }
+  }
+}
+
+function scheduleWorkspaceFsChange(rootDir) {
+  if (workspaceWatchTimer) clearTimeout(workspaceWatchTimer);
+  workspaceWatchTimer = setTimeout(() => {
+    workspaceWatchTimer = null;
+    notifyWorkspaceFsChange(rootDir);
+  }, 180);
+}
+
+function startWorkspaceWatcher(rootDir) {
+  const next =
+    typeof rootDir === 'string' && rootDir ? path.resolve(rootDir) : null;
+
+  if (workspaceWatcher && workspaceWatchRoot === next) return;
+  stopWorkspaceWatcher();
+  if (!next) return;
+
+  try {
+    workspaceWatcher = fsNative.watch(
+      next,
+      { recursive: true },
+      (_event, filename) => {
+        const name = Buffer.isBuffer(filename)
+          ? filename.toString('utf8')
+          : String(filename || '');
+        if (!name) return;
+
+        const segments = name.split(/[\\/]+/);
+        if (
+          segments.some(
+            (segment) =>
+              segment === '.sunset' ||
+              segment === '.git' ||
+              segment === 'node_modules' ||
+              segment.startsWith('.tmp-')
+          )
+        ) {
+          return;
+        }
+        if (
+          /\.(tmp|swp|swx)$/i.test(name) ||
+          /(^|[\\/])~\$/.test(name) ||
+          /(^|[\\/])\.DS_Store$/.test(name) ||
+          /(^|[\\/])Thumbs\.db$/i.test(name)
+        ) {
+          return;
+        }
+
+        scheduleWorkspaceFsChange(next);
+      }
+    );
+    workspaceWatcher.on('error', () => stopWorkspaceWatcher());
+    workspaceWatchRoot = next;
+  } catch {
+    workspaceWatcher = null;
+    workspaceWatchRoot = null;
+  }
+}
 
 function getLaunchDirectory() {
   const prefix = '--directory=';
-  const argument = process.argv.find((arg) => arg.startsWith(prefix));
-  if (!argument) return null;
-  const value = argument.slice(prefix.length).trim();
-  return value ? path.resolve(value) : null;
+  const arg = process.argv.find((item) => item.startsWith(prefix));
+  return arg ? path.resolve(arg.slice(prefix.length)) : null;
 }
 
-function viewContextPath() {
-  return path.join(app.getPath('userData'), VIEW_CONTEXT_FILE);
+function normalizeViewContext(data) {
+  if (!data || typeof data.rootDir !== 'string' || !data.rootDir) return null;
+
+  const pick = (value) =>
+    typeof value === 'string' && value.length > 0 ? value : null;
+
+  return {
+    rootDir: data.rootDir,
+    folderPath: pick(data.folderPath),
+    filePath: pick(data.filePath),
+    fileName: pick(data.fileName),
+    version: pick(data.version),
+  };
 }
 
-function normalizeViewContext(context) {
-  if (!context || typeof context !== 'object') return null;
-  const rootDir = typeof context.rootDir === 'string' ? context.rootDir.trim() : '';
-  if (!rootDir) return null;
-  const normalized = { rootDir: path.resolve(rootDir) };
-  for (const key of ['folderPath', 'filePath', 'fileName', 'version']) {
-    const value = context[key];
-    if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
-  }
-  return normalized;
-}
-
-async function loadViewContext() {
+async function loadViewContext(filePath) {
   try {
-    const raw = await fsPromises.readFile(viewContextPath(), 'utf8');
+    const raw = await fs.readFile(filePath, 'utf8');
     return normalizeViewContext(JSON.parse(raw));
   } catch {
     return null;
   }
 }
 
-function writeViewContext(context) {
-  const normalized = normalizeViewContext(context);
-  if (!normalized) return;
-  viewContext = normalized;
-  const payload = JSON.stringify(normalized, null, 2);
-  viewContextWrite = viewContextWrite
-    .catch(() => {})
-    .then(async () => {
-      const target = viewContextPath();
-      await fsPromises.mkdir(path.dirname(target), { recursive: true });
-      await fsPromises.writeFile(target, payload, 'utf8');
-    })
-    .catch(() => {
-      /* 视图上下文写入失败不影响正常使用 */
-    });
-}
+const APP_ICON = path.join(__dirname, '..', '..', 'assets', 'app-icon.png');
 
-function sendToWindow(win, channel, payload) {
-  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-    win.webContents.send(channel, payload);
-  }
-}
-
-function broadcast(channel, payload) {
-  for (const win of BrowserWindow.getAllWindows()) sendToWindow(win, channel, payload);
-}
-
-function resolveRoot(rootDir) {
-  const value = typeof rootDir === 'string' ? rootDir.trim() : '';
-  if (value) return path.resolve(value);
-  if (viewContext && viewContext.rootDir) return viewContext.rootDir;
-  throw new Error('工作区未打开');
-}
-
-function ensureServices(rootDir) {
-  const root = path.resolve(String(rootDir));
-  const existing = services.get(root);
-  if (existing) return existing;
-  const entry = {
-    root,
-    workspace: createWorkspaceService(() => root, { confirmHandler: requestDeleteConfirm }),
-    documents: createDocumentService(() => root, { confirmHandler: requestDeleteConfirm })
-  };
-  services.set(root, entry);
-  return entry;
-}
-
-function documentsFor(rootDir) {
-  return ensureServices(resolveRoot(rootDir)).documents;
-}
-
-function finishDeleteConfirm(id, confirmed) {
-  const pending = pendingDeleteConfirms.get(id);
-  if (!pending) return;
-  pendingDeleteConfirms.delete(id);
-  if (pending.timer) clearTimeout(pending.timer);
-  pending.resolve(confirmed === true);
-}
-
-function requestDeleteConfirm(payload) {
-  return new Promise((resolve) => {
-    confirmSequence += 1;
-    const id = confirmSequence;
-    const timer = setTimeout(() => finishDeleteConfirm(id, false), DELETE_CONFIRM_TIMEOUT_MS);
-    pendingDeleteConfirms.set(id, { resolve, timer });
-    const win = mainWindow;
-    if (!win || win.isDestroyed()) {
-      finishDeleteConfirm(id, false);
-      return;
-    }
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
-    sendToWindow(win, 'app:confirm-delete', { id, ...payload });
-  });
-}
-
-function shouldIgnoreWatch(relativePath) {
-  const segments = String(relativePath || '').split(/[\\/]+/).filter(Boolean);
-  if (!segments.length) return true;
-  if (segments.some((segment) => IGNORED_SEGMENTS.has(segment.toLowerCase()) || /^\.tmp-/i.test(segment))) {
-    return true;
-  }
-  const base = segments[segments.length - 1] || '';
-  return /\.tmp$/i.test(base)
-    || /\.swp$/i.test(base)
-    || /\.swx$/i.test(base)
-    || /^~\$/.test(base)
-    || /^\.DS_Store$/i.test(base)
-    || /^Thumbs\.db$/i.test(base);
-}
-
-function scheduleWorkspaceFsChange(root) {
-  if (watchTimer) clearTimeout(watchTimer);
-  watchTimer = setTimeout(() => {
-    watchTimer = null;
-    broadcast('app:workspace-changed', { kind: 'fs', rootDir: root });
-  }, 180);
-}
-
-function startWorkspaceWatcher(root) {
-  const target = path.resolve(String(root));
-  if (watcher && watcherRoot === target) return;
-  stopWorkspaceWatcher();
-  try {
-    watcher = fs.watch(target, { recursive: true }, (_eventType, filename) => {
-      if (!filename || shouldIgnoreWatch(filename)) return;
-      scheduleWorkspaceFsChange(target);
-    });
-    watcher.on('error', () => stopWorkspaceWatcher());
-    watcherRoot = target;
-  } catch {
-    watcher = null;
-    watcherRoot = '';
-  }
-}
-
-function stopWorkspaceWatcher() {
-  if (watchTimer) {
-    clearTimeout(watchTimer);
-    watchTimer = null;
-  }
-  if (watcher) {
-    try {
-      watcher.close();
-    } catch {
-      /* ignore */
-    }
-  }
-  watcher = null;
-  watcherRoot = '';
-}
-
-async function applyViewContext(context) {
-  const normalized = normalizeViewContext(context);
-  if (!normalized) return;
-  const previousRoot = viewContext ? viewContext.rootDir : '';
-  viewContext = normalized;
-  const entry = ensureServices(normalized.rootDir);
-  if (previousRoot !== normalized.rootDir || watcherRoot !== normalized.rootDir) {
-    startWorkspaceWatcher(normalized.rootDir);
-    Promise.resolve(workspaceCleanup.schedule(normalized.rootDir)).catch(() => {});
-  }
-  if (mcpService) {
-    await mcpService.switchWorkspace(normalized.rootDir, entry.workspace);
-  }
-}
-
-function showOpenDirectoryDialog(title) {
-  const options = {
-    title,
-    properties: ['openDirectory', 'createDirectory']
-  };
-  return mainWindow
-    ? dialog.showOpenDialog(mainWindow, options)
-    : dialog.showOpenDialog(options);
-}
-
-function registerIpc() {
-  ipcMain.handle('dialog:open-directory', async () => {
-    const result = await showOpenDirectoryDialog('打开工程目录');
-    if (result.canceled || !result.filePaths[0]) return null;
-    return path.resolve(result.filePaths[0]);
-  });
-
-  ipcMain.handle('dialog:init-directory', async (_event, folderNames) => {
-    const result = await showOpenDirectoryDialog('初始化工程目录');
-    if (result.canceled || !result.filePaths[0]) return null;
-    const dir = path.resolve(result.filePaths[0]);
-    try {
-      const initialized = await documentsFor(dir).initializeFolders(dir, folderNames);
-      return {
-        dir,
-        created: initialized && initialized.created ? initialized.created : [],
-        existed: initialized && initialized.existed ? initialized.existed : [],
-        error: ''
-      };
-    } catch (error) {
-      return { dir, created: [], existed: [], error: error.message || '初始化目录失败' };
-    }
-  });
-
-  ipcMain.handle('fs:initialize-folders', async (_event, rootDir, folderNames) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).initializeFolders(root, folderNames);
-  });
-
-  ipcMain.handle('fs:list-folders', async (_event, rootDir) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).listFolders(root);
-  });
-
-  ipcMain.handle('fs:scan-folder', async (_event, rootDir, folderPath) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).scanFolder(root, folderPath);
-  });
-
-  ipcMain.handle('fs:read-markdown', async (_event, rootDir, filePath) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).readMarkdown(root, filePath);
-  });
-
-  ipcMain.handle('fs:create-markdown', async (_event, rootDir, parent, name) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).createMarkdown(root, parent, name);
-  });
-
-  ipcMain.handle('fs:create-directory', async (_event, rootDir, parent, name) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).createDirectory(root, parent, name);
-  });
-
-  ipcMain.handle('fs:iterate-folder', async (_event, rootDir, folderPath) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).iterateFolder(root, folderPath);
-  });
-
-  ipcMain.handle('fs:save-comments', async (_event, rootDir, filePath, comments, expectedRevision) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).saveComments(root, filePath, comments, expectedRevision);
-  });
-
-  ipcMain.handle('fs:write-markdown', async (_event, rootDir, filePath, content, expectHash) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).writeMarkdown(root, filePath, content, expectHash);
-  });
-
-  ipcMain.handle('fs:delete-directory', async (_event, rootDir, folderPath) => {
-    const root = resolveRoot(rootDir);
-    const target = path.resolve(root, String(folderPath || ''));
-    const relative = path.relative(root, target);
-    const segments = relative.split(/[\\/]+/).filter(Boolean);
-    const confirmed = await requestDeleteConfirm({
-      kind: 'delete-directory',
-      rootDir: root,
-      folderPath: target,
-      category: segments[0] || '',
-      document: segments[1] || '',
-      depth: segments.length
-    });
-    if (!confirmed) return { cancelled: true };
-    return documentsFor(root).deleteDirectory(root, target);
-  });
-
-  ipcMain.handle('fs:retry-delete', async (_event, rootDir, taskId) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).retryDelete(root, taskId);
-  });
-
-  ipcMain.handle('fs:cleanup-trash', async (_event, rootDir) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).cleanupTrash(root);
-  });
-
-  ipcMain.handle('fs:get-document-state', async (_event, rootDir, filePath) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).getDocumentState(root, filePath);
-  });
-
-  ipcMain.handle('fs:set-document-state', async (_event, rootDir, filePath, status) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).setDocumentState(root, filePath, status);
-  });
-
-  ipcMain.handle('record:add', async (_event, rootDir, filePath, typeId, fields) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).recordAdd(root, filePath, typeId, fields || {});
-  });
-
-  ipcMain.handle('memory:list', async (_event, rootDir, filePath, options) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).memoryList(root, filePath, options || {});
-  });
-
-  ipcMain.handle('memory:add', async (_event, rootDir, filePath, fields) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).memoryAdd(root, filePath, fields || {});
-  });
-
-  ipcMain.handle('memory:update', async (_event, rootDir, filePath, entryId, fields) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).memoryUpdate(root, filePath, entryId, fields || {});
-  });
-
-  ipcMain.handle('memory:delete', async (_event, rootDir, filePath, entryId) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).memoryDelete(root, filePath, entryId);
-  });
-
-  ipcMain.handle('shell:open-path', async (_event, rootDir, targetPath) => {
-    const root = resolveRoot(rootDir);
-    const target = path.resolve(root, String(targetPath || ''));
-    if (isOutsideRoot(root, target)) return '路径不在当前目录内';
-    if (!fs.existsSync(target)) return '路径不存在';
-    try {
-      await assertRealPathWithinRoot(root, target);
-    } catch (error) {
-      return error.message || '路径校验失败';
-    }
-    return shell.openPath(target);
-  });
-
-  ipcMain.handle('mcp:get-settings', async () => {
-    if (mcpService) return mcpService.getStatus();
-    return {
-      ip: '127.0.0.1',
-      port: 3927,
-      enabled: false,
-      running: false,
-      endpoint: null,
-      error: '未打开工程目录',
-      rootDir: '',
-      ipOptions: ['127.0.0.1', '0.0.0.0']
-    };
-  });
-
-  ipcMain.handle('mcp:save-settings', async (_event, ip, port, enabled) => {
-    if (!mcpService) throw new Error('未打开工程目录');
-    return mcpService.updateSettings(ip, port, enabled);
-  });
-
-  ipcMain.handle('app:launch-directory', async () => getLaunchDirectory());
-
-  ipcMain.handle('app:initial-folders', async () => getInitialFolders());
-
-  ipcMain.handle('app:info', async () => ({
-    version: app.getVersion(),
-    platform: process.platform,
-    arch: process.arch
-  }));
-
-  ipcMain.handle('app:capabilities', async (_event, rootDir, folderPath, status) => {
-    const root = resolveRoot(rootDir);
-    return documentsFor(root).getCapabilities(root, folderPath, status);
-  });
-
-  ipcMain.handle('app:last-view-context', async () => loadViewContext());
-
-  ipcMain.on('app:update-view-context', (_event, context) => {
-    const normalized = normalizeViewContext(context);
-    if (!normalized) return;
-    writeViewContext(normalized);
-    applyViewContext(normalized).catch(() => {
-      /* 服务装配失败由后续显式操作报错 */
-    });
-  });
-
-  ipcMain.handle('app:copy-text', async (_event, text) => {
-    await clipboard.writeText(String(text ?? ''));
-  });
-
-  ipcMain.on('app:confirm-delete-response', (_event, payload) => {
-    if (!payload) return;
-    finishDeleteConfirm(Number(payload.id), payload.confirmed === true);
-  });
-
-  ipcMain.on('window:minimize', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
-  });
-
-  ipcMain.handle('window:toggle-maximize', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    else mainWindow.maximize();
-    return mainWindow.isMaximized();
-  });
-
-  ipcMain.on('window:close', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    confirmedCloses.add(mainWindow);
-    mainWindow.close();
-  });
-
-  ipcMain.on('window:set-zoom', (_event, level) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const value = Number(level);
-    if (!Number.isFinite(value)) return;
-    mainWindow.webContents.setZoomLevel(Math.max(-4, Math.min(6, value)));
-  });
-}
+const confirmedCloses = new WeakSet();
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -460,56 +162,321 @@ function createWindow() {
     minHeight: 520,
     backgroundColor: '#181818',
     frame: false,
-    show: false,
-    title: 'Sunset',
     icon: APP_ICON,
+    show: false,
     webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'index.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      preload: path.join(__dirname, '..', 'preload', 'index.js')
-    }
+    },
   });
-
-  mainWindow = win;
-  Menu.setApplicationMenu(null);
-  win.setMenu(null);
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   win.once('ready-to-show', () => win.show());
-  win.on('maximize', () => sendToWindow(win, 'window:maximized', true));
-  win.on('unmaximize', () => sendToWindow(win, 'window:maximized', false));
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
+  win.on('maximize', () => {
+    win.webContents.send('window:maximized', true);
+  });
+  win.on('unmaximize', () => {
+    win.webContents.send('window:maximized', false);
+  });
+
+  // 关窗的最终决定权在渲染进程：只有它知道源码编辑区有没有未保存的改动。
+  // 这里拦住 OS 发起的关闭（Alt+F4、任务栏），交给渲染进程走确认流程；
+  // 渲染进程确认后会再发一次 window:close，此时该窗口已在 confirmedCloses 里。
   win.on('close', (event) => {
-    if (quitting || confirmedCloses.has(win)) return;
+    if (confirmedCloses.has(win) || win.webContents.isDestroyed()) return;
     event.preventDefault();
-    sendToWindow(win, 'window:close-requested', undefined);
+    win.webContents.send('window:close-requested');
   });
 
-  win.on('closed', () => {
-    for (const id of [...pendingDeleteConfirms.keys()]) finishDeleteConfirm(id, false);
-    if (mainWindow === win) mainWindow = null;
-  });
-
+  // 渲染进程崩了就别再等它确认，否则窗口永远关不掉
   win.webContents.on('render-process-gone', () => {
     confirmedCloses.add(win);
-    if (!win.isDestroyed()) win.close();
   });
 
   return win;
 }
 
 app.whenReady().then(async () => {
-  if (process.platform === 'win32') app.setAppUserModelId('com.sunset.app');
-  if (process.platform === 'darwin') app.dock.setIcon(APP_ICON);
+  Menu.setApplicationMenu(null);
 
-  mcpService = createMcpService({
-    rootDir: null,
-    workspace: null,
-    audit: (event) => appendAuditLog(event.rootDir, event)
+  if (process.platform === 'darwin' && app.dock) {
+    app.dock.setIcon(APP_ICON);
+  }
+
+  const userDataDir = app.getPath('userData');
+  viewContextPath = path.join(userDataDir, 'view-context.json');
+  viewContext = await loadViewContext(viewContextPath);
+  try {
+    await cleanupTempFiles(viewContext?.rootDir);
+    await cleanupTrash(viewContext?.rootDir);
+  } catch {
+    // cleanup failures must not block startup
+  }
+  workspaceCleanup.mark(viewContext?.rootDir);
+  startWorkspaceWatcher(viewContext?.rootDir);
+
+  const pendingDeleteConfirms = new Map();
+  let deleteConfirmSeq = 0;
+
+  function requestDeleteConfirmation(request = {}) {
+    return new Promise((resolve) => {
+      const win =
+        BrowserWindow.getFocusedWindow() ||
+        BrowserWindow.getAllWindows()[0];
+      if (!win || win.isDestroyed()) {
+        resolve(false);
+        return;
+      }
+
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+
+      const id = ++deleteConfirmSeq;
+      const timer = setTimeout(() => {
+        pendingDeleteConfirms.delete(id);
+        resolve(false);
+      }, DELETE_CONFIRM_TIMEOUT_MS);
+
+      pendingDeleteConfirms.set(id, { resolve, timer });
+      win.webContents.send('app:confirm-delete', {
+        ...request,
+        id,
+      });
+    });
+  }
+
+  ipcMain.on('app:confirm-delete-response', (_event, message) => {
+    if (!message || typeof message.id !== 'number') return;
+    const pending = pendingDeleteConfirms.get(message.id);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    pendingDeleteConfirms.delete(message.id);
+    pending.resolve(Boolean(message.confirmed));
   });
 
-  registerIpc();
+  const documents = createDocumentService(
+    () => viewContext?.rootDir,
+    {
+      onChange: (payload) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          win.webContents.send('app:workspace-changed', payload);
+        }
+      },
+      confirmDelete: requestDeleteConfirmation,
+    }
+  );
+
+  mcpService = createMcpService({
+    workspace: documents.workspace,
+    audit: (event) => documents.audit(event),
+    rootDir: viewContext?.rootDir,
+  });
+  await mcpService.startFromSettings().catch(() => {});
+
+  ipcMain.handle('app:last-view-context', () => viewContext);
+
+  ipcMain.on('app:update-view-context', (_event, context) => {
+    viewContext = normalizeViewContext(context);
+    mcpService
+      .switchWorkspace(viewContext?.rootDir)
+      .catch(() => {});
+    startWorkspaceWatcher(viewContext?.rootDir);
+    workspaceCleanup.schedule(viewContext?.rootDir);
+    const data = JSON.stringify(viewContext, null, 2);
+    viewContextWrite = viewContextWrite
+      .catch(() => {})
+      .then(() => fs.writeFile(viewContextPath, data, 'utf8'))
+      .catch(() => {});
+  });
+
+  ipcMain.handle('mcp:get-settings', () => mcpService.getStatus());
+  ipcMain.handle('mcp:save-settings', (_event, ip, port, enabled) =>
+    mcpService.updateSettings(ip, port, enabled)
+  );
+
+  ipcMain.handle('dialog:open-directory', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const result = await dialog.showOpenDialog(win, {
+      title: '打开目录',
+      properties: ['openDirectory'],
+    });
+    return result.canceled ? null : result.filePaths[0];
+  });
+
+  ipcMain.handle('dialog:init-directory', async (event, folderNames) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const result = await dialog.showOpenDialog(win, {
+      title: '初始化目录',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+
+    try {
+      return await documents.initializeFolders(
+        result.filePaths[0],
+        folderNames
+      );
+    } catch (error) {
+      return {
+        dir: result.filePaths[0],
+        created: [],
+        existed: [],
+        error: error.message,
+      };
+    }
+  });
+
+  ipcMain.handle('fs:initialize-folders', (_event, rootDir, folders) =>
+    documents.initializeFolders(rootDir, folders)
+  );
+
+  ipcMain.handle('fs:list-folders', (_event, rootDir) =>
+    documents.listFolders(rootDir)
+  );
+
+  ipcMain.handle('fs:scan-folder', (_event, rootDir, folderPath) =>
+    documents.scanFolder(rootDir, folderPath)
+  );
+
+  ipcMain.handle('fs:read-markdown', (_event, rootDir, filePath) =>
+    documents.readMarkdown(rootDir, filePath)
+  );
+
+  ipcMain.handle('fs:create-markdown', (_event, rootDir, folderPath, baseName) =>
+    documents.createMarkdown(rootDir, folderPath, baseName)
+  );
+
+  ipcMain.handle('fs:create-directory', (_event, rootDir, folderPath, name) =>
+    documents.createDirectory(rootDir, folderPath, name)
+  );
+
+  ipcMain.handle('shell:open-path', async (_event, rootDir, target) => {
+    if (typeof rootDir !== 'string' || !rootDir.trim()) {
+      throw new Error('工程目录无效');
+    }
+    if (typeof target !== 'string' || !target.trim()) {
+      throw new Error('路径无效');
+    }
+
+    const root = path.resolve(rootDir);
+    const resolved = path.resolve(target);
+    if (isOutsideRoot(path.relative(root, resolved))) {
+      throw new Error('只能打开工程目录内的路径');
+    }
+    if (!fsNative.existsSync(resolved)) {
+      throw new Error('路径不存在');
+    }
+
+    const real = await assertRealPathWithinRoot(root, resolved);
+    return shell.openPath(real);
+  });
+
+  ipcMain.handle('fs:iterate-folder', (_event, rootDir, folderPath) =>
+    documents.iterateFolder(rootDir, folderPath)
+  );
+
+  ipcMain.handle('fs:save-comments', (_event, rootDir, filePath, comments) =>
+    documents.saveComments(rootDir, filePath, comments)
+  );
+
+  ipcMain.handle('fs:write-markdown', (_event, rootDir, filePath, content) =>
+    documents.writeMarkdown(rootDir, filePath, content)
+  );
+
+  ipcMain.handle('fs:delete-directory', (_event, rootDir, folderPath) =>
+    documents.deleteDirectory(rootDir, folderPath)
+  );
+
+  ipcMain.handle('fs:retry-delete', (_event, rootDir, taskId) =>
+    documents.retryDelete(rootDir, taskId)
+  );
+
+  ipcMain.handle('fs:cleanup-trash', (_event, rootDir) =>
+    documents.cleanupTrash(rootDir)
+  );
+
+  ipcMain.handle('fs:get-document-state', (_event, rootDir, folderPath) =>
+    documents.getDocumentState(rootDir, folderPath)
+  );
+
+  ipcMain.handle('fs:set-document-state', (_event, rootDir, folderPath, status) =>
+    documents.setDocumentState(rootDir, folderPath, status)
+  );
+
+  ipcMain.handle('memory:list', (_event, rootDir, filePath) =>
+    documents.listMemoryEntriesByFile(rootDir, filePath)
+  );
+
+  ipcMain.handle('memory:add', (_event, rootDir, filePath, fields) =>
+    documents.addMemoryEntryByFile(rootDir, filePath, fields)
+  );
+
+  ipcMain.handle(
+    'memory:update',
+    (_event, rootDir, filePath, entryId, fields) =>
+      documents.updateMemoryEntryByFile(rootDir, filePath, entryId, fields)
+  );
+
+  ipcMain.handle('memory:delete', (_event, rootDir, filePath, entryId) =>
+    documents.deleteMemoryEntryByFile(rootDir, filePath, entryId)
+  );
+
+  ipcMain.handle(
+    'record:add',
+    (_event, rootDir, filePath, typeId, fields) =>
+      documents.addStructuredEntryByFile(rootDir, filePath, typeId, fields)
+  );
+
+  ipcMain.handle('app:launch-directory', () => getLaunchDirectory());
+
+  ipcMain.handle('app:copy-text', async (_event, text) => {
+    await clipboard.writeText(String(text ?? ''));
+  });
+
+  ipcMain.handle('app:initial-folders', () => documents.getInitialFolders());
+
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+  }));
+
+  ipcMain.handle('app:capabilities', (_event, rootDir, folderPath, status) =>
+    documents.getCapabilities(rootDir, folderPath, status)
+  );
+
+  ipcMain.on('window:minimize', (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize();
+  });
+
+  ipcMain.handle('window:toggle-maximize', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return false;
+    if (win.isMaximized()) {
+      win.unmaximize();
+    } else {
+      win.maximize();
+    }
+    return win.isMaximized();
+  });
+
+  ipcMain.on('window:close', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return;
+    confirmedCloses.add(win);
+    win.close();
+  });
+
+  ipcMain.on('window:set-zoom', (event, level) => {
+    if (!Number.isFinite(level)) return;
+    BrowserWindow.fromWebContents(event.sender)?.webContents.setZoomLevel(level);
+  });
+
   createWindow();
 
   app.on('activate', () => {
@@ -517,22 +484,19 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', async (event) => {
-  if (!mcpService || quitting) return;
+app.on('before-quit', (event) => {
+  if (quitting || !mcpService) return;
   event.preventDefault();
   quitting = true;
-  try {
-    await mcpService.stop();
-  } catch {
-    /* 退出阶段忽略停止失败 */
-  } finally {
-    app.quit();
-  }
+  mcpService
+    .stop()
+    .catch(() => {})
+    .finally(() => app.quit());
 });
 
 app.on('will-quit', () => {
   stopWorkspaceWatcher();
-  Promise.resolve(closeAllDatabases()).catch(() => {});
+  closeAllDatabases();
 });
 
 app.on('window-all-closed', () => {

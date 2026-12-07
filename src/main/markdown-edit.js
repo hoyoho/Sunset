@@ -1,28 +1,51 @@
-'use strict';
+function countOccurrences(content, needle) {
+  let count = 0;
+  let index = content.indexOf(needle);
 
-/** 统计子串出现次数（不重叠） */
-function countOccurrences(content, target) {
-  const text = String(content ?? '');
-  const needle = String(target ?? '');
-  if (!needle) return 0;
-  return text.split(needle).length - 1;
+  while (index !== -1) {
+    count += 1;
+    index = content.indexOf(needle, index + needle.length);
+  }
+
+  return count;
 }
 
-/** 精确字符串替换 */
 function replaceExact(content, oldString, newString, replaceAll = false) {
-  if (typeof content !== 'string' || typeof oldString !== 'string' || typeof newString !== 'string') {
-    throw new Error('参数必须是字符串');
+  if (typeof oldString !== 'string' || oldString === '') {
+    throw new Error('oldString 需为非空字符串');
   }
-  if (!oldString) throw new Error('oldString 不能为空');
-  if (oldString === newString) throw new Error('oldString 与 newString 不能相同');
-
-  const total = countOccurrences(content, oldString);
-  if (total === 0) throw new Error('未找到要替换的文本');
-
-  if (replaceAll) {
-    return { content: content.split(oldString).join(newString), replaced: total };
+  if (typeof newString !== 'string') {
+    throw new Error('newString 需为字符串');
   }
-  return { content: content.replace(oldString, newString), replaced: 1 };
+  if (oldString === newString) {
+    throw new Error('oldString 与 newString 相同');
+  }
+
+  const source = String(content ?? '');
+  const count = countOccurrences(source, oldString);
+
+  if (count === 0) throw new Error('oldString 未找到');
+  if (count > 1 && replaceAll !== true) {
+    throw new Error(
+      `oldString 匹配 ${count} 处，请提供更多上下文或设置 replaceAll`
+    );
+  }
+
+  if (replaceAll === true) {
+    return {
+      content: source.split(oldString).join(newString),
+      replaced: count,
+    };
+  }
+
+  const index = source.indexOf(oldString);
+  return {
+    content:
+      source.slice(0, index) +
+      newString +
+      source.slice(index + oldString.length),
+    replaced: 1,
+  };
 }
 
-module.exports = { countOccurrences, replaceExact };
+module.exports = { replaceExact, countOccurrences };

@@ -1,50 +1,55 @@
 (function (root) {
   'use strict';
 
-  // Electron zoom level 模型：0 = 100%，每 0.5 级约 10%
-  // 范围 -4..6（约 48%–299%）
-  const MIN_LEVEL = -4;
-  const MAX_LEVEL = 6;
+  // Electron 的 zoomLevel 以 1.2 为底：level 0 = 100%，每 0.5 级约 10%
   const STEP = 0.5;
+  const MIN_LEVEL = -4; // ≈ 48%
+  const MAX_LEVEL = 6; // ≈ 299%
   const STORAGE_KEY = 'sunset-zoom-level';
 
   function clampLevel(value) {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return 0;
-    return Math.min(MAX_LEVEL, Math.max(MIN_LEVEL, numeric));
+    const level = Number(value);
+    if (!Number.isFinite(level)) return 0;
+    return Math.min(MAX_LEVEL, Math.max(MIN_LEVEL, level));
   }
 
   function readStoredLevel() {
+    if (typeof localStorage === 'undefined') return null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw === null) return null;
-      const numeric = Number(raw);
-      return Number.isFinite(numeric) ? numeric : null;
+      return localStorage.getItem(STORAGE_KEY);
     } catch {
       return null;
     }
   }
 
   function currentLevel() {
-    const stored = readStoredLevel();
-    return clampLevel(stored === null ? 0 : stored);
+    return clampLevel(readStoredLevel());
   }
 
   function setLevel(value) {
     const level = clampLevel(value);
-    try {
-      localStorage.setItem(STORAGE_KEY, String(level));
-    } catch {
-      /* ignore */
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(STORAGE_KEY, String(level));
+      } catch {
+        // ignore storage errors
+      }
     }
     return level;
   }
 
+  // delta 为正放大、为负缩小；返回夹紧后的新 level
   function stepLevel(delta) {
-    return setLevel(currentLevel() + Number(delta || 0) * STEP);
+    return setLevel(currentLevel() + (Number(delta) || 0) * STEP);
   }
 
-  const api = { clampLevel, currentLevel, setLevel, stepLevel };
+  const api = {
+    clampLevel,
+    currentLevel,
+    setLevel,
+    stepLevel,
+  };
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   } else {

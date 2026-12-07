@@ -1,620 +1,354 @@
 const path = require('node:path');
-
 const files = require('./files');
 const database = require('./database');
 const {
-  getCapabilities: getPolicyCapabilities,
-  getTypeInfo: getPolicyTypeInfo,
+  getCapabilities,
   getInitialFolders,
-  canTransitionStatus
+  canTransitionStatus,
 } = require('./policy');
 const { createWorkspaceService } = require('./workspace');
 const {
   requireCapability,
   getFolderStatus,
   requireStateCapability,
-  requireSourceWrite
 } = require('./access-policy');
 const { enqueueWrite, isWriteTimedOut } = require('./storage/write-queue');
-const {
-  retryDelete: retryDeleteTask,
-  cleanupTrash: cleanupTrashFiles
-} = require('./storage/delete-protection');
+const { isOutsideRoot } = require('./storage/paths');
+const deleteProtection = require('./storage/delete-protection');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
 
-const STATUS = {
-  STALE: 'stale',
-  EDITABLE: 'editable',
-  BASELINE: 'baseline',
-  REVIEW: 'review'
-};
-
-function normalizeRootGetter(input) {
-  if (typeof input === 'function') return input;
-  if (typeof input === 'string') return () => input;
-  if (input && typeof input === 'object' && typeof input.getRootDir === 'function') {
-    return input.getRootDir;
-  }
-  if (input && typeof input === 'object') {
-    return () => input.rootDir || input.root;
-  }
-  return () => null;
-}
-
-function normalizeLines(content) {
-  const text = String(content ?? '').replace(/\r\n?/g, '\n');
-  if (text === '') return [];
-  return text.split('\n');
-}
-
-function countLines(content) {
-  const lines = normalizeLines(content);
-  if (lines.length && lines[lines.length - 1] === '') lines.pop();
-  return lines.length;
-}
-
-function versionOfFileName(fileName) {
-  const match = /^.+_v(\d+(?:\.\d+)*)\.md$/i.exec(String(fileName || ''));
-  return match ? match[1] : '0.1';
-}
-
-function commentsOf(data) {
-  if (!data || typeof data !== 'object') return [];
-  return Array.isArray(data.comments) ? data.comments : [];
-}
-
-function commentIdOf(comment) {
-  if (!comment || typeof comment !== 'object') return '';
-  return String(comment.id || comment.commentId || '');
-}
-
-function statusOf(value) {
-  if (!value) return null;
-  if (typeof value === 'string') return value;
-  return value.status || null;
-}
-
-function initialStatusOf(caps, versioned) {
-  if (caps && caps.statuses && caps.statuses.initial) return caps.statuses.initial;
-  return versioned ? STATUS.BASELINE : STATUS.EDITABLE;
-}
-
-function labelOf(caps, status) {
-  const labels = caps && caps.statuses && caps.statuses.labels;
-  return (labels && labels[status]) || status;
-}
-
-function sameFile(a, b) {
-  if (!a || !b) return false;
-  return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
-}
-
-function savedComments(value) {
-  if (Array.isArray(value)) return value;
-  if (value && Array.isArray(value.comments)) return value.comments;
-  return null;
-}
-
-/**
- * GUI 门面：把渲染进程的文件视图路径折算为 category/document，
- * 统一做能力/状态校验、写队列与审计。
- */
 function createDocumentService(getRootDir, options = {}) {
-  const rootGetter = normalizeRootGetter(getRootDir);
-  const workspace = createWorkspaceService(rootGetter, options);
+  const workspace = createWorkspaceService(getRootDir, options);
 
   function rootOf(rootDir) {
-    const value = rootDir || rootGetter();
-    if (!value) throw new Error('工作区未打开');
-    return path.resolve(String(value));
+    const root =
+      typeof rootDir === 'string' && rootDir ? rootDir : getRootDir();
+    if (typeof root !== 'string' || !root) {
+      throw new Error('工作区未打开');
+    }
+    return root;
   }
 
-  function relativeSegments(root, targetPath) {
-    const abs = path.resolve(String(targetPath || ''));
-    const relative = path.relative(root, abs);
-    if (!relative) return [];
-    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+  function folderOfFile(root, filePath) {
+    const target = path.isAbsolute(filePath)
+      ? filePath
+      : path.resolve(root, filePath);
+    return path.dirname(target);
+  }
+
+  // GUI 拿到的是文件路径，核心 workspace 用 category + document 定位。
+  // 文件位于 <root>/<category>/<document>/<file>。
+  function keyOfFile(root, filePath) {
+    const folder = folderOfFile(root, filePath);
+    const relative = path.relative(root, folder);
+
+    if (!relative || isOutsideRoot(relative)) {
       throw new Error('路径不在当前目录内');
     }
-    return relative.split(path.sep).filter(Boolean);
-  }
 
-  function folderOfFile(filePath) {
-    return path.dirname(path.resolve(String(filePath || '')));
-  }
-
-  function keyOfFolder(folderPath, rootDir) {
-    const root = rootOf(rootDir);
-    const segments = relativeSegments(root, folderPath);
-    if (segments.length < 1 || segments.length > 2) {
+    const segments = relative.split(path.sep).filter(Boolean);
+    if (segments.length < 2) {
       throw new Error('文件视图层级不正确');
     }
+
     return {
-      root,
-      category: segments[0],
-      document: segments[1] || null,
-      absPath: path.resolve(String(folderPath)),
-      relative: segments.join('/')
+      category: segments.slice(0, -1).join('/'),
+      document: segments[segments.length - 1],
     };
   }
 
-  function keyOfFile(filePath, rootDir) {
-    const root = rootOf(rootDir);
-    const segments = relativeSegments(root, filePath);
-    if (segments.length !== 3) {
-      throw new Error('文件视图层级不正确');
+  function auditTarget(root, value) {
+    if (typeof value !== 'string' || !value) return '';
+    const target = path.isAbsolute(value)
+      ? value
+      : path.resolve(root, value);
+    const relative = path.relative(root, target);
+
+    if (relative && !isOutsideRoot(relative)) {
+      return relative.split(path.sep).join('/');
     }
-    const absPath = path.resolve(String(filePath));
-    return {
-      root,
-      category: segments[0],
-      document: segments[1],
-      fileName: segments[2],
-      filePath: absPath,
-      folderPath: path.dirname(absPath),
-      relative: segments.join('/')
-    };
+    return value.split(path.sep).join('/');
   }
 
-  async function audit(root, action, target, started) {
-    try {
-      await database.appendAuditLog(root, {
-        actor: 'ui',
-        action,
-        target,
-        result: 'success',
-        detail: `durationMs=${Date.now() - started}`
-      });
-    } catch {
-      /* 审计失败不得影响主流程 */
-    }
-  }
+  const service = {
+    workspace,
 
-  async function auditFailure(root, action, target, started, error) {
-    if (isWriteTimedOut()) return;
-    try {
-      await database.appendAuditLog(root, {
-        actor: 'ui',
-        action,
-        target,
-        result: 'failure',
-        errorCode: (error && error.code) || 'E_TOOL',
-        detail: `durationMs=${Date.now() - started}`
-      });
-    } catch {
-      /* 审计失败不得影响主流程 */
-    }
-  }
+    audit: async (event = {}) =>
+      database.appendAuditLog(event.rootDir || rootOf(), event),
 
-  function withWrite(rootDir, action, target, operation) {
-    const root = rootOf(rootDir);
-    const started = Date.now();
-    return enqueueWrite(root, operation)
-      .then(async (result) => {
-        await audit(root, action, target, started);
-        return result;
-      }, async (error) => {
-        await auditFailure(root, action, target, started, error);
-        throw error;
-      });
-  }
+    getInitialFolders,
 
-  // ---------- 目录与文档 ----------
+    getCapabilities: (rootDir, folderPath, status) =>
+      getCapabilities(rootOf(rootDir), folderPath, status),
 
-  async function listFolders(rootDir) {
-    return files.listFolders(rootOf(rootDir));
-  }
+    initializeFolders: (rootDir, folders) =>
+      files.initializeFolders(rootOf(rootDir), folders),
 
-  async function initializeFolders(rootDir, folderNames) {
-    return files.initializeFolders(rootOf(rootDir), folderNames);
-  }
+    listFolders: (rootDir) => files.listFolders(rootOf(rootDir)),
 
-  function initialFolders() {
-    return getInitialFolders();
-  }
+    scanFolder: (rootDir, folderPath) =>
+      files.scanFolder(rootOf(rootDir), folderPath),
 
-  function getInitialFoldersForRoot(rootDir) {
-    void rootDir;
-    return initialFolders();
-  }
+    readMarkdown: (rootDir, filePath) =>
+      files.readMarkdown(rootOf(rootDir), filePath),
 
-  async function scanFolder(rootDir, folderPath) {
-    const key = keyOfFolder(folderPath, rootDir);
-    if (!key.document) {
-      const info = await workspace.getInfo(key.category, null, { verbose: true });
-      return {
-        kind: 'category',
-        exists: true,
-        folderPath: key.absPath,
-        info,
-        versions: [],
-        actions: info.actions || [],
-        forms: info.forms || []
-      };
-    }
-    const info = await workspace.getInfo(key.category, key.document, { verbose: true });
-    return {
-      kind: 'document',
-      exists: true,
-      folderPath: key.absPath,
-      info,
-      versions: info.versions || [],
-      actions: info.actions || [],
-      forms: info.forms || []
-    };
-  }
+    createMarkdown: async (rootDir, folderPath, baseName) => {
+      const root = rootOf(rootDir);
+      const caps = getCapabilities(root, folderPath);
+      if (caps.capabilities?.createFile === false) {
+        throw new Error('当前目录不支持新增文件');
+      }
+      requireCapability(root, folderPath, 'edit');
+      const status = await getFolderStatus(root, folderPath);
+      requireStateCapability(root, folderPath, status, 'canCreateDocument');
+      return files.createMarkdown(root, folderPath, baseName);
+    },
 
-  async function readMarkdown(rootDir, filePath) {
-    const key = keyOfFile(filePath, rootDir);
-    const data = await files.readMarkdown(key.root, key.filePath);
-    const content = data && typeof data.content === 'string' ? data.content : '';
-    const comments = commentsOf(data);
-    const fileName = (data && data.fileName) || key.fileName;
+    createDirectory: async (rootDir, folderPath, name) => {
+      const root = rootOf(rootDir);
+      const caps = getCapabilities(root, folderPath);
+      if (!caps.capabilities || caps.capabilities.edit !== true) {
+        throw new Error('当前目录不支持该操作');
+      }
+      if (caps.capabilities?.createDirectory !== true) {
+        throw new Error('当前目录不支持新增目录');
+      }
+      return files.createDirectory(root, folderPath, name);
+    },
 
-    const baseCaps = await getPolicyCapabilities(key.root, key.folderPath);
-    const scan = await files.scanFolder(key.root, key.folderPath, {
-      versioned: Boolean(baseCaps && baseCaps.versioned),
-      documentName: key.document
-    });
-    const versions = scan && Array.isArray(scan.versions) ? scan.versions : [];
-    const max = versions[0] || null;
-    const isMax = max ? sameFile(max.filePath, key.filePath) : true;
-    let status = STATUS.STALE;
-    if (isMax) {
-      const stored = await getFolderStatus(key.root, key.folderPath);
-      status = statusOf(stored);
-    }
+    iterateFolder: async (rootDir, folderPath) => {
+      const root = rootOf(rootDir);
+      requireCapability(root, folderPath, 'iterate');
+      const status = await getFolderStatus(root, folderPath);
+      requireStateCapability(root, folderPath, status, 'canIterate');
+      return files.iterateFolder(root, folderPath);
+    },
 
-    const caps = await getPolicyCapabilities(key.root, key.folderPath, status || undefined);
-    const effectiveStatus = status || initialStatusOf(caps, caps && caps.versioned);
-    return {
-      category: key.category,
-      document: key.document,
-      version: versionOfFileName(fileName),
-      fileName,
-      filePath: key.filePath,
-      sourceHash: data.sourceHash,
-      commentRevision: database.commentRevision(comments),
-      content,
-      totalLines: countLines(content),
-      comments,
-      status: effectiveStatus,
-      statusLabel: labelOf(caps, effectiveStatus),
-      statusInfo: {
-        status: effectiveStatus,
-        label: labelOf(caps, effectiveStatus),
-        commentCount: comments.length
-      },
-      typeId: caps && caps.typeId,
-      versioned: Boolean(caps && caps.versioned),
-      structured: Boolean(caps && caps.editMode === 'structured'),
-      commentable: Boolean(caps && caps.capabilities && caps.capabilities.comment),
-      capabilities: (caps && caps.capabilities) || {},
-      editMode: caps && caps.editMode
-    };
-  }
+    saveComments: async (rootDir, filePath, comments) => {
+      const root = rootOf(rootDir);
+      const folder = folderOfFile(root, filePath);
+      requireCapability(root, folder, 'comment');
+      const status = await getFolderStatus(root, folder);
+      const caps = getCapabilities(root, folder, status);
+      const existing = await files.readMarkdown(root, filePath);
+      const oldCount = Array.isArray(existing.comments)
+        ? existing.comments.length
+        : 0;
+      const newCount = Array.isArray(comments) ? comments.length : 0;
+      const key = newCount > oldCount ? 'canAddComment' : 'canModifyComment';
+      if (!caps.state || caps.state[key] !== true) {
+        throw new Error('当前状态不可修改评论');
+      }
+      return files.saveComments(root, filePath, comments);
+    },
 
-  async function createMarkdown(rootDir, folderPath, name) {
-    const key = keyOfFolder(folderPath, rootDir);
-    return withWrite(key.root, 'createMarkdown', `${key.relative}/${name}`, async () => {
-      await requireCapability(key.root, key.absPath, 'createFile');
-      await requireStateCapability(key.root, key.absPath, 'canCreateDocument');
-      const result = await files.createMarkdown(key.root, key.absPath, name);
-      return {
-        ...result,
-        category: key.category,
-        document: result.document || result.name || String(name || '').replace(/\.md$/i, ''),
-        version: result.version || versionOfFileName(result.fileName)
-      };
-    });
-  }
-
-  async function createDirectory(rootDir, folderPath, name) {
-    const key = keyOfFolder(folderPath, rootDir);
-    return withWrite(key.root, 'createDirectory', `${key.relative}/${name}`, async () => {
-      await requireCapability(key.root, key.absPath, 'edit');
-      await requireCapability(key.root, key.absPath, 'createDirectory');
-      const result = await files.createDirectory(key.root, key.absPath, name);
-      return { category: key.category, ...result };
-    });
-  }
-
-  async function iterateFolder(rootDir, folderPath) {
-    const key = keyOfFolder(folderPath, rootDir);
-    if (!key.document) throw new Error('只能在文档上执行迭代');
-    return withWrite(key.root, 'iterateFolder', key.relative, async () => {
-      return workspace.iterateDocument(key.category, key.document, { actor: 'ui' });
-    });
-  }
-
-  async function deleteDirectory(rootDir, folderPath) {
-    const key = keyOfFolder(folderPath, rootDir);
-    if (!key.document) throw new Error('不能删除一级目录');
-    return withWrite(key.root, 'deleteDirectory', key.relative, async () => {
-      return workspace.deleteDirectory(key.category, key.document, {
-        actor: 'ui',
-        confirm: false
-      });
-    });
-  }
-
-  // ---------- 源码编辑 ----------
-
-  async function writeMarkdown(rootDir, filePath, content, expectHash) {
-    const key = keyOfFile(filePath, rootDir);
-    return withWrite(key.root, 'writeMarkdown', key.relative, async () => {
-      const constraints = await requireSourceWrite(key.root, key.folderPath, { fromGui: true });
-      const text = String(content ?? '');
-      const result = await files.writeMarkdownContent(key.root, key.filePath, text, {
+    writeMarkdown: async (rootDir, filePath, content) => {
+      const root = rootOf(rootDir);
+      const folder = folderOfFile(root, filePath);
+      // GUI 源码模式（人用）；MCP 的 write_source 仍只认 writeSource。
+      const caps = requireCapability(root, folder, 'guiSourceEdit');
+      // 源码保存跳过状态校验；MCP 写入仍按状态限制。
+      return files.writeMarkdownContent(root, filePath, content, {
         ignoreStatus: true,
-        ...constraints,
-        expectHash
+        requireNoComments: caps.editMode === 'structured',
       });
+    },
+
+    listMemoryEntriesByFile: async (rootDir, filePath) => {
+      const root = rootOf(rootDir);
+      const data = await files.readMarkdown(root, filePath);
       return {
-        category: key.category,
-        document: key.document,
-        version: versionOfFileName((result && result.fileName) || key.fileName),
-        fileName: (result && result.fileName) || key.fileName,
-        bytes: Buffer.byteLength(text, 'utf8'),
-        sourceHash: result.sourceHash
+        entries: entriesView(
+          data.content,
+          getEntryConfig('project-memory')
+        ),
       };
-    });
-  }
+    },
 
-  // ---------- 评论 ----------
+    addMemoryEntryByFile: async (rootDir, filePath, fields) => {
+      const root = rootOf(rootDir);
+      const { category, document } = keyOfFile(root, filePath);
+      const result = await workspace.patchEntry(category, document, {
+        operation: 'insert',
+        fields,
+      });
+      return result.entry;
+    },
 
-  async function saveComments(rootDir, filePath, comments, expectedRevision) {
-    const key = keyOfFile(filePath, rootDir);
-    const incoming = Array.isArray(comments) ? comments : [];
-    return withWrite(key.root, 'saveComments', key.relative, async () => {
-      const caps = await getPolicyCapabilities(key.root, key.folderPath);
-      if (!caps || !caps.capabilities || !caps.capabilities.comment) {
-        throw new Error('当前文档类型不支持评论');
-      }
-      const data = await files.readMarkdown(key.root, key.filePath);
-      const existing = commentsOf(data);
-      const total = countLines(data && data.content);
-      const existingById = new Map(
-        existing.filter((item) => commentIdOf(item)).map((item) => [commentIdOf(item), item])
+    updateMemoryEntryByFile: async (rootDir, filePath, entryId, fields) => {
+      const root = rootOf(rootDir);
+      const { category, document } = keyOfFile(root, filePath);
+      const result = await workspace.patchEntry(category, document, {
+        operation: 'update',
+        entryId,
+        fields,
+      });
+      return result.entry;
+    },
+
+    deleteMemoryEntryByFile: async (rootDir, filePath, entryId) => {
+      const root = rootOf(rootDir);
+      const { category, document } = keyOfFile(root, filePath);
+      // GUI 已经用 window.confirm 确认过，这里跳过主进程的二次确认弹框。
+      const result = await workspace.patchEntry(
+        category,
+        document,
+        {
+          operation: 'delete',
+          entryId,
+        },
+        { skipConfirm: true }
       );
-      const incomingIds = new Set(incoming.filter((item) => commentIdOf(item)).map(commentIdOf));
-      const normalized = incoming.map((item) => {
-        const id = commentIdOf(item);
-        const line = Number(item && item.line);
-        return {
-          id,
-          line: Number.isInteger(line) && line > 0 ? line : 1,
-          quote: item && item.quote !== undefined ? String(item.quote) : '',
-          text: item && item.text !== undefined ? String(item.text) : '',
-          role: item && item.role !== undefined ? String(item.role) : '用户',
-          createdAt: item && item.createdAt,
-          updatedAt: item && item.updatedAt
-        };
+      return result.entry;
+    },
+
+    addStructuredEntryByFile: async (rootDir, filePath, typeId, fields) => {
+      const root = rootOf(rootDir);
+      const folder = folderOfFile(root, filePath);
+      const caps = getCapabilities(root, folder);
+      if (caps.typeId !== typeId) {
+        throw new Error('文档类型与条目类型不匹配');
+      }
+      if (!caps.capabilities || caps.capabilities.writeEntries !== true) {
+        throw new Error('当前文档不支持条目编辑');
+      }
+
+      const { category, document } = keyOfFile(root, filePath);
+      const result = await workspace.patchEntry(category, document, {
+        operation: 'insert',
+        fields,
       });
-      const additions = normalized.filter((item) => !item.id || !existingById.has(item.id));
-      const updates = normalized.filter((item) => {
-        if (!item.id || !existingById.has(item.id)) return false;
-        const old = existingById.get(item.id);
-        return item.line !== Number(old.line)
-          || String(item.quote ?? '') !== String(old.quote ?? '')
-          || String(item.text ?? '') !== String(old.text ?? '')
-          || String(item.role ?? '') !== String(old.role ?? '');
+      return result.entry;
+    },
+
+    deleteDirectory: async (rootDir, folderPath) => {
+      const root = rootOf(rootDir);
+      const startedAt = Date.now();
+      const audit = (result, errorCode) =>
+        service
+          .audit({
+            rootDir: root,
+            actor: 'ui',
+            action: 'deleteDirectory',
+            target: auditTarget(root, folderPath),
+            result,
+            errorCode,
+            detail: `durationMs=${Date.now() - startedAt}`,
+          })
+          .catch(() => {});
+
+      try {
+        const target = path.isAbsolute(folderPath)
+          ? folderPath
+          : path.resolve(root, folderPath);
+        const relative = path.relative(root, target);
+
+        if (!relative || isOutsideRoot(relative)) {
+          throw new Error('路径不在当前目录内');
+        }
+
+        const segments = relative.split(path.sep).filter(Boolean);
+        if (segments.length < 2) {
+          throw new Error('一级目录不支持删除目录');
+        }
+
+        const document = segments[segments.length - 1];
+        const category = segments.slice(0, -1).join('/');
+        const result = await workspace.deleteDirectory(category, document);
+        await audit('success');
+        return result;
+      } catch (error) {
+        await audit('failure', error.code || 'E_IO');
+        throw error;
+      }
+    },
+
+    retryDelete: (rootDir, taskId) =>
+      deleteProtection.retryDelete(rootOf(rootDir), taskId),
+
+    cleanupTrash: (rootDir) =>
+      deleteProtection.cleanupTrash(rootOf(rootDir)),
+
+    getDocumentState: (rootDir, folderPath) =>
+      files.getDocumentState(rootOf(rootDir), folderPath),
+
+    setDocumentState: async (rootDir, folderPath, status) => {
+      const root = rootOf(rootDir);
+      const currentStatus = await getFolderStatus(root, folderPath);
+      const caps = getCapabilities(root, folderPath, currentStatus);
+      if (!caps.state || caps.state.canSetStatus !== true) {
+        throw new Error('当前状态不可切换');
+      }
+      const allowed = caps.statuses?.allowed || [];
+      if (!allowed.includes(status)) {
+        throw new Error('当前目录不支持该状态');
+      }
+      if (!canTransitionStatus(currentStatus, status)) {
+        throw new Error('状态只能向更高优先级切换，如需编辑请先迭代');
+      }
+      return files.setDocumentState(root, folderPath, status);
+    },
+  };
+
+  for (const name of [
+    'initializeFolders',
+    'createMarkdown',
+    'createDirectory',
+    'iterateFolder',
+    'saveComments',
+    'writeMarkdown',
+    'addMemoryEntryByFile',
+    'updateMemoryEntryByFile',
+    'deleteMemoryEntryByFile',
+    'addStructuredEntryByFile',
+    'setDocumentState',
+    'retryDelete',
+    'cleanupTrash',
+  ]) {
+    const original = service[name];
+    service[name] = (...args) => {
+      const root = rootOf(args[0]);
+      return enqueueWrite(root, async () => {
+        const startedAt = Date.now();
+        const target = auditTarget(root, args[1]);
+
+        try {
+          const result = await original.apply(service, args);
+          if (!isWriteTimedOut()) {
+            await service
+              .audit({
+                rootDir: root,
+                actor: 'ui',
+                action: name,
+                target,
+                result: 'success',
+                detail: `durationMs=${Date.now() - startedAt}`,
+              })
+              .catch(() => {});
+          }
+          return result;
+        } catch (error) {
+          if (!isWriteTimedOut()) {
+            await service
+              .audit({
+                rootDir: root,
+                actor: 'ui',
+                action: name,
+                target,
+                result: 'failure',
+                errorCode: error.code || 'E_IO',
+                detail: `durationMs=${Date.now() - startedAt}`,
+              })
+              .catch(() => {});
+          }
+          throw error;
+        }
       });
-      const removals = existing.filter((item) => !incomingIds.has(commentIdOf(item)));
-
-      for (const item of additions) {
-        if (item.line < 1 || item.line > total) {
-          throw new Error(`行号越界：${item.line}`);
-        }
-      }
-      for (const item of updates) {
-        if (item.line < 1 || item.line > total) {
-          throw new Error(`行号越界：${item.line}`);
-        }
-      }
-
-      if (additions.length) {
-        await requireStateCapability(key.root, key.folderPath, 'canAddComment');
-      }
-      if (updates.length || removals.length) {
-        await requireStateCapability(key.root, key.folderPath, 'canModifyComment');
-      }
-
-      const saved = await files.saveComments(key.root, key.filePath, normalized, expectedRevision);
-      const stored = savedComments(saved) || normalized;
-      return { comments: stored, commentCount: stored.length, commentRevision: database.commentRevision(stored) };
-    });
-  }
-
-  // ---------- 状态 ----------
-
-  async function getDocumentState(rootDir, filePath) {
-    const target = String(filePath || '');
-    const isFile = path.extname(target).toLowerCase() === '.md';
-    let key;
-    if (isFile) {
-      key = keyOfFile(target, rootDir);
-    } else {
-      const folder = keyOfFolder(target, rootDir);
-      if (!folder.document) throw new Error('文件视图层级不正确');
-      key = { ...folder, fileName: null, filePath: null, folderPath: folder.absPath };
-    }
-    const caps = await getPolicyCapabilities(key.root, key.folderPath);
-    const scan = await files.scanFolder(key.root, key.folderPath, {
-      versioned: Boolean(caps && caps.versioned),
-      documentName: key.document
-    });
-    const versions = scan && Array.isArray(scan.versions) ? scan.versions : [];
-    const max = versions[0] || null;
-    const isMax = isFile && max ? sameFile(max.filePath, key.filePath) : true;
-    let stored = null;
-    if (isMax) stored = await files.getDocumentState(key.root, key.folderPath);
-    const status = isMax
-      ? (statusOf(stored) || initialStatusOf(caps, caps && caps.versioned))
-      : STATUS.STALE;
-    return {
-      ...(stored && typeof stored === 'object' ? stored : {}),
-      status,
-      label: labelOf(caps, status)
     };
   }
 
-  async function setDocumentState(rootDir, filePath, status) {
-    const key = keyOfFile(filePath, rootDir);
-    const target = String(status || '');
-    return withWrite(key.root, 'setDocumentState', key.relative, async () => {
-      const currentStored = await getFolderStatus(key.root, key.folderPath);
-      const baseCaps = await getPolicyCapabilities(key.root, key.folderPath);
-      const current = statusOf(currentStored) || initialStatusOf(baseCaps, baseCaps && baseCaps.versioned);
-      const caps = await getPolicyCapabilities(key.root, key.folderPath, current);
-      await requireStateCapability(key.root, key.folderPath, 'canSetStatus');
-      const allowed = (caps && caps.statuses && Array.isArray(caps.statuses.allowed))
-        ? caps.statuses.allowed
-        : [STATUS.BASELINE, STATUS.EDITABLE, STATUS.REVIEW];
-      if (!allowed.includes(target)) {
-        throw new Error(`无效状态：${target}`);
-      }
-      if (!canTransitionStatus(current, target)) {
-        const suffix = target === STATUS.EDITABLE ? '，如需编辑请先迭代' : '';
-        throw new Error(`状态不能从 ${current} 流转到 ${target}${suffix}`);
-      }
-      const result = await files.setDocumentState(key.root, key.folderPath, target);
-      return {
-        ...(result && typeof result === 'object' ? result : {}),
-        status: target,
-        label: labelOf(caps, target)
-      };
-    });
-  }
-
-  // ---------- 结构化条目与记忆 ----------
-
-  async function listEntries(rootDir, folderPath, entriesOptions = {}) {
-    const key = keyOfFolder(folderPath, rootDir);
-    if (!key.document) throw new Error('document 不能为空');
-    return workspace.getEntries(key.category, key.document, entriesOptions);
-  }
-
-  async function listMemoryEntriesByFile(rootDir, filePath) {
-    const key = keyOfFile(filePath, rootDir);
-    const config = getEntryConfig('project-memory');
-    if (!config) return [];
-    const data = await files.readMarkdown(key.root, key.filePath);
-    const content = data && typeof data.content === 'string' ? data.content : '';
-    return entriesView(content, config);
-  }
-
-  async function recordAdd(rootDir, filePath, typeId, fields) {
-    if (typeId && typeof typeId === 'object') {
-      fields = typeId;
-      typeId = null;
-    }
-    const key = keyOfFile(filePath, rootDir);
-    return withWrite(key.root, 'recordAdd', key.relative, async () => {
-      const result = await workspace.patchEntry(key.category, key.document, {
-        operation: 'insert',
-        typeId,
-        title: fields && fields.title,
-        fields: fields || {}
-      }, { actor: 'ui' });
-      return result;
-    });
-  }
-
-  async function memoryList(rootDir, filePath, memoryOptions = {}) {
-    void memoryOptions;
-    return listMemoryEntriesByFile(rootDir, filePath);
-  }
-
-  async function memoryAdd(rootDir, filePath, fields) {
-    const key = keyOfFile(filePath, rootDir);
-    return withWrite(key.root, 'memoryAdd', key.relative, async () => {
-      const result = await workspace.patchEntry(key.category, key.document, {
-        operation: 'insert',
-        title: fields && fields.title,
-        fields: fields || {}
-      }, { actor: 'ui' });
-      return result.entry;
-    });
-  }
-
-  async function memoryUpdate(rootDir, filePath, entryId, fields) {
-    const key = keyOfFile(filePath, rootDir);
-    return withWrite(key.root, 'memoryUpdate', key.relative, async () => {
-      const result = await workspace.patchEntry(key.category, key.document, {
-        operation: 'update',
-        entryId: String(entryId),
-        title: fields && fields.title,
-        fields: fields || {}
-      }, { actor: 'ui' });
-      return result.entry;
-    });
-  }
-
-  async function memoryDelete(rootDir, filePath, entryId) {
-    const key = keyOfFile(filePath, rootDir);
-    return withWrite(key.root, 'memoryDelete', key.relative, async () => {
-      const result = await workspace.patchEntry(key.category, key.document, {
-        operation: 'delete',
-        entryId: String(entryId)
-      }, { actor: 'ui', skipConfirm: true });
-      return result.entry;
-    });
-  }
-
-  // ---------- 能力与清理 ----------
-
-  async function getCapabilities(rootDir, folderPath, status) {
-    const key = keyOfFolder(folderPath, rootDir);
-    let effective = status === undefined || status === null || status === '' ? null : String(status);
-    if (key.document && !effective) {
-      effective = statusOf(await getFolderStatus(key.root, key.absPath));
-    }
-    if (key.document && !effective) {
-      const info = await getPolicyTypeInfo(key.root, key.absPath);
-      effective = info && info.statuses && info.statuses.initial
-        ? info.statuses.initial
-        : STATUS.BASELINE;
-    }
-    return getPolicyCapabilities(key.root, key.absPath, effective || undefined);
-  }
-
-  async function retryDelete(rootDir, taskId) {
-    const root = rootOf(rootDir);
-    return withWrite(root, 'retryDelete', String(taskId), async () => retryDeleteTask(root, String(taskId)));
-  }
-
-  async function cleanupTrash(rootDir) {
-    const root = rootOf(rootDir);
-    return withWrite(root, 'cleanupTrash', '.sunset/trash', async () => cleanupTrashFiles(root));
-  }
-
-  return {
-    listFolders,
-    initializeFolders,
-    getInitialFolders: getInitialFoldersForRoot,
-    scanFolder,
-    readMarkdown,
-    createMarkdown,
-    createDirectory,
-    iterateFolder,
-    deleteDirectory,
-    writeMarkdown,
-    saveComments,
-    getDocumentState,
-    setDocumentState,
-    listEntries,
-    listMemoryEntriesByFile,
-    recordAdd,
-    memoryList,
-    memoryAdd,
-    memoryUpdate,
-    memoryDelete,
-    getCapabilities,
-    retryDelete,
-    cleanupTrash
-  };
+  return service;
 }
 
 module.exports = { createDocumentService };

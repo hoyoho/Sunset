@@ -42,7 +42,8 @@ test('Markdown 表格工具', () => {
 
 test('Markdown 精确替换与计数', () => {
   assert.equal(markdownEdit.countOccurrences('a a a', 'a'), 3);
-  assert.deepEqual(markdownEdit.replaceExact('a a a', 'a', 'b', false), { content: 'b a a', replaced: 1 });
+  assert.deepEqual(markdownEdit.replaceExact('a b a', 'b', 'c', false), { content: 'a c a', replaced: 1 });
+  assert.throws(() => markdownEdit.replaceExact('a a a', 'a', 'b', false), /匹配 3 处/);
   assert.deepEqual(markdownEdit.replaceExact('a a a', 'a', 'b', true), { content: 'b b b', replaced: 3 });
   assert.throws(() => markdownEdit.replaceExact('abc', 'x', 'y'), /未找到/);
 });
@@ -62,15 +63,16 @@ test('名称校验与路径安全', async () => {
   try {
     fs.mkdirSync(path.join(root, 'inside'));
     fs.writeFileSync(path.join(root, 'inside', 'a.md'), 'x');
-    assert.equal(isOutsideRoot(root, path.join(root, 'inside', 'a.md')), false);
-    assert.equal(isOutsideRoot(root, path.join(root, '..', 'x')), true);
+    const insideFile = path.join(root, 'inside', 'a.md');
+    assert.equal(isOutsideRoot(path.relative(root, insideFile)), false);
+    assert.equal(isOutsideRoot(path.relative(root, path.join(root, '..', 'x'))), true);
     assert.equal(isMetaPath(root, path.join(root, '.sunset', 'x')), true);
     assert.equal(isMetaPath(root, path.join(root, 'inside')), false);
-    assert.ok(resolveWithinRoot(root, 'inside/a.md'));
+    assert.ok(resolveWithinRoot(root, insideFile));
     assert.throws(() => resolveWithinRoot(root, '../x'), /路径不在当前目录内/);
-    assert.ok(resolveMarkdownPath(root, 'inside/a.md'));
-    assert.throws(() => resolveMarkdownPath(root, 'inside/a.txt'), /Markdown/);
-    await assert.doesNotReject(assertRealPathWithinRoot(root, path.join(root, 'inside', 'a.md')));
+    assert.ok(resolveMarkdownPath(root, insideFile));
+    assert.throws(() => resolveMarkdownPath(root, path.join(root, 'inside', 'a.txt')), /Markdown/);
+    await assert.doesNotReject(assertRealPathWithinRoot(root, insideFile));
 
     let linked = false;
     try {
@@ -104,7 +106,7 @@ test('时间戳、大纲与源码视图', () => {
   assert.equal(first.hasMore, true);
   assert.equal(first.nextOffset, 3);
 
-  const numbered = readSourceView(content, { offset: 2, limit: 1, withNumbers: true });
+  const numbered = readSourceView(content, { offset: 2, limit: 1, numbered: true });
   assert.equal(numbered.numbered, '2: 第二行');
   assert.equal(numbered.nextOffset, 3);
 
@@ -126,7 +128,11 @@ test('缩放纯函数', () => {
 });
 
 test('查找工具纯正则 API', () => {
-  assert.deepEqual(search.findRanges('😀', /(?:)/gu, 4).map(range => range.start), [0, 2]);
+  assert.deepEqual(search.findRanges('😀', /(?:)/gu, 4), []);
+  assert.deepEqual(
+    search.findRanges('a😀b😀', /😀/gu, 2).map((range) => range.start),
+    [1, 4]
+  );
   assert.deepEqual(search.findRanges('abc', /a/g, 0), []);
   const literal = search.buildRegExp('hello', { caseSensitive: false });
   assert.equal(literal.flags.includes('g'), true);
@@ -139,5 +145,5 @@ test('查找工具纯正则 API', () => {
   assert.equal(search.replaceAll('a a', search.buildRegExp('(a)', { regex: true }), '[$1]'), '[a] [a]');
   assert.equal(search.replaceAll('a', search.buildRegExp('a'), '$1', { literal: true }), '$1');
   assert.equal(search.buildRegExp('', {}), null);
-  assert.throws(() => search.buildRegExp('(', { regex: true }), /正则/);
+  assert.throws(() => search.buildRegExp('(', { regex: true }), SyntaxError);
 });

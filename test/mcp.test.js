@@ -15,7 +15,7 @@ const { createMcpService } = require('../src/main/mcp');
 async function createContext(offset) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-'));
   await files.initializeFolders(root);
-  const workspace = createWorkspaceService(root);
+  const workspace = createWorkspaceService(() => root);
   const service = createMcpService({ rootDir: root, workspace, audit: () => {} });
   const port = 42000 + (offset || 0) * 1000 + (process.pid % 1000);
   return {

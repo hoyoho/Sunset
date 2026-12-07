@@ -1,433 +1,483 @@
-'use strict';
-
 const crypto = require('node:crypto');
-const { markdownCell, splitCells, isTableLine } = require('./markdown-utils');
+const {
+  isTableLine,
+  markdownCell,
+  splitCells,
+} = require('./markdown-utils');
 
 const HEADING_PATTERN = /^##\s+(.+?)\s*$/;
+// 标题相似度阈值：低于它不提示，避免每次插入都冒出无关条目。
+// 0.6 能过滤掉「记忆A / 记忆B」这类只差一个字的短标题。
 const SIMILAR_TITLE_THRESHOLD = 0.6;
 
-/** 表格单元格还原：markdownCell 写入的 <br> 还原为换行 */
-function cellText(value) {
-  return String(value ?? '').replace(/<br\s*\/?>/gi, '\n');
-}
-
-/** 条目内容 hash：仅对 trimEnd 后的块文本取 sha1 前 8 位 */
-function hashOf(blockText) {
-  return crypto
-    .createHash('sha1')
-    .update(String(blockText).replace(/\s+$/, ''), 'utf8')
-    .digest('hex')
-    .slice(0, 8);
-}
-
-function isSeparatorRow(cells) {
-  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(String(cell).trim()));
-}
-
-/**
- * 解析文档中的二级标题与紧随其后的字段表格。
- * 返回 { lines, entries }，无 ID 的标题块同样保留，由 addressableEntries 过滤。
- */
-function parseDocument(content) {
-  const lines = String(content ?? '').split('\n');
+function parseEntryList(lines) {
   const entries = [];
+  let current = null;
   let inFence = false;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const fence = /^\s*(`{3,}|~{3,})/.exec(lines[i]);
-    if (fence) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+
+    if (/^\s*(```|~~~)/.test(line)) {
       inFence = !inFence;
       continue;
     }
     if (inFence) continue;
 
-    const heading = HEADING_PATTERN.exec(lines[i]);
-    if (!heading) continue;
-    const title = heading[1].trim();
-
-    let start = i + 1;
-    while (start < lines.length && lines[start].trim() === '') start += 1;
-    if (start >= lines.length || !isTableLine(lines[start])) continue;
-
-    const rows = [];
-    let end = start;
-    while (end < lines.length && isTableLine(lines[end])) {
-      const cells = splitCells(lines[end]);
-      const label = (cells[0] || '').trim();
-      if (label && label !== '字段' && !isSeparatorRow(cells)) {
-        rows.push({ label, value: cellText(cells.slice(1).join('|')) });
+    const match = HEADING_PATTERN.exec(line);
+    if (match) {
+      if (current) {
+        current.endIndex = index;
+        entries.push(current);
       }
-      end += 1;
+      current = {
+        title: match[1].trim(),
+        line: index + 1,
+        startIndex: index,
+        endIndex: lines.length,
+        fields: [],
+        fieldMap: {},
+      };
+      continue;
     }
 
-    const fieldMap = {};
-    for (const row of rows) {
-      if (fieldMap[row.label] === undefined) fieldMap[row.label] = row.value;
-    }
-    const blockText = lines.slice(i, end).join('\n');
-    entries.push({
-      title,
-      line: i + 1,
-      endLine: end,
-      endIndex: end,
-      rows,
-      fieldMap,
-      chars: rows.reduce((sum, row) => sum + row.value.length, 0),
-      hash: hashOf(blockText),
-      blockText
-    });
+    if (!current || !isTableLine(line)) continue;
+
+    const cells = splitCells(line);
+    if (cells.length < 2) continue;
+
+    const label = cells[0].trim();
+    if (!label || label === '字段' || /^-+$/.test(label)) continue;
+
+    current.fields.push({ label, value: cells[1].trim() });
+    current.fieldMap[label] = cells[1].trim();
   }
 
-  return { lines, entries };
+  if (current) {
+    current.endIndex = lines.length;
+    entries.push(current);
+  }
+
+  return entries;
 }
 
-/** 条目标签 -> 配置字段值；fixedRows 中带 key 的行同样读取 */
+function parseEntries(content) {
+  return parseEntryList(String(content ?? '').split('\n'));
+}
+
+// 表格单元格用 <br> 表示换行，读出来还原成真实换行，方便 GUI 和 agent。
+function cellText(value) {
+  return String(value ?? '').replace(/<br\s*\/?>/gi, '\n');
+}
+
 function valuesOf(entry, config) {
   const values = {};
-  for (const row of config.fixedRows || []) {
-    if (!row.key) continue;
-    values[row.key] = entry.fieldMap[row.label] === undefined ? '' : entry.fieldMap[row.label];
+  for (const field of config.fields) {
+    values[field.key] = cellText(entry.fieldMap[field.label]);
   }
-  for (const field of config.fields || []) {
-    values[field.key] = entry.fieldMap[field.label] === undefined ? '' : entry.fieldMap[field.label];
+  for (const row of config.fixedRows || []) {
+    if (row.key) values[row.key] = cellText(entry.fieldMap[row.label]);
   }
   return values;
 }
 
+function unknownFieldsOf(entry, config) {
+  const known = new Set([
+    ...config.fields.map((field) => field.label),
+    ...(config.fixedRows || []).map((row) => row.label),
+  ]);
+  return entry.fields.filter((field) => !known.has(field.label));
+}
+
 function entryIdOf(entry, config) {
-  const value = entry.fieldMap[config.idLabel];
-  return value === undefined ? '' : String(value).trim();
+  return String(entry.fieldMap[config.idLabel] ?? '').trim();
 }
 
-function addressableEntries(content, config) {
-  return parseDocument(content).entries
-    .map((entry) => {
-      const id = entryIdOf(entry, config);
-      return id ? { ...entry, id } : null;
-    })
-    .filter(Boolean);
+function parseDocument(content) {
+  const lines = String(content ?? '').split('\n');
+  return { lines, entries: parseEntryList(lines) };
 }
 
-function parseEntries(content, config) {
-  return addressableEntries(content, config);
+function findRawEntryOrNull(entries, entryId, config) {
+  const id = String(entryId ?? '').trim();
+  return entries.find((item) => entryIdOf(item, config) === id);
 }
 
-function tagsOf(value) {
-  if (!value) return [];
-  return String(value)
+function findRawEntry(entries, entryId, config) {
+  const entry = findRawEntryOrNull(entries, entryId, config);
+  if (!entry) throw new Error(`条目不存在：${entryId}`);
+  return entry;
+}
+
+function entryBlock(lines, entry) {
+  return lines.slice(entry.startIndex, entry.endIndex).join('\n');
+}
+
+function hashOf(text) {
+  return crypto
+    .createHash('sha1')
+    // 去掉尾部空行：纯格式调整不应改变 hash，避免 expectHash 误报冲突。
+    .update(String(text ?? '').trimEnd())
+    .digest('hex')
+    .slice(0, 8);
+}
+
+function tagsOf(values) {
+  return String(values.tags ?? '')
     .split(/[,，]/)
-    .map((item) => item.trim())
+    .map((tag) => tag.trim())
     .filter(Boolean);
 }
 
-/** 条目摘要：定位信息 + 可选 type/tags */
-function summarizeEntry(entry, config) {
-  const values = valuesOf(entry, config);
+// 列表用的骨架：只保留定位和判断所需的字段，不含正文。
+function summarizeEntry(
+  entry,
+  config,
+  block,
+  values = valuesOf(entry, config)
+) {
   const summary = {
     id: entryIdOf(entry, config),
     title: entry.title,
     line: entry.line,
-    endLine: entry.endLine,
-    chars: entry.chars,
-    hash: entry.hash
+    endLine: entry.endIndex,
+    // 粗略体积，供调用方在读详情前判断值不值得读。
+    chars: Object.values(values).reduce(
+      (total, value) => total + String(value ?? '').length,
+      0
+    ),
+    hash: hashOf(block),
   };
-  const keys = new Set([
-    ...(config.fixedRows || []).filter((row) => row.key).map((row) => row.key),
-    ...(config.fields || []).map((field) => field.key)
-  ]);
-  if (keys.has('type') && values.type) summary.type = values.type;
-  if (keys.has('tags')) summary.tags = tagsOf(values.tags);
+
+  // valuesOf 只会产出配置里声明过的字段，按 key 是否存在判断即可。
+  if ('type' in values) summary.type = values.type ?? '';
+  if ('tags' in values) summary.tags = tagsOf(values);
+
   return summary;
 }
 
-function entrySummaries(content, config, options = {}) {
-  return parseEntries(content, config).map((entry) => {
-    const summary = summarizeEntry(entry, config);
-    if (options.includeTags === false) delete summary.tags;
-    return summary;
-  });
+function entryView(entry, lines, config) {
+  const values = valuesOf(entry, config);
+  const fields = { ...values };
+  // ID 已经是 entry.id，字段里不再重复。
+  if (config.idKey) delete fields[config.idKey];
+
+  return {
+    ...summarizeEntry(entry, config, entryBlock(lines, entry), values),
+    fields,
+  };
 }
 
-function viewOf(entry, config, options = {}) {
-  const view = summarizeEntry(entry, config);
-  if (options.includeTags === false) delete view.tags;
-  const fields = valuesOf(entry, config);
-  delete fields[config.idKey];
-  view.fields = fields;
-  return view;
+// 没有 ID 的块（分节标题、手写说明）不可寻址，不进入条目列表。
+function addressableEntries(entries, config) {
+  return entries.filter((entry) => entryIdOf(entry, config) !== '');
 }
 
-/** 条目详情：摘要 + fields（不含 ID 字段） */
-function entriesView(content, config, options = {}) {
-  return parseEntries(content, config).map((entry) => viewOf(entry, config, options));
+function entrySummaries(content, config) {
+  const { lines, entries } = parseDocument(content);
+  return addressableEntries(entries, config).map((entry) =>
+    summarizeEntry(entry, config, entryBlock(lines, entry))
+  );
+}
+
+// 详情：骨架 + 完整字段。
+function entriesView(content, config) {
+  const { lines, entries } = parseDocument(content);
+  return addressableEntries(entries, config).map((entry) =>
+    entryView(entry, lines, config)
+  );
 }
 
 function countEntries(content, config) {
-  return parseEntries(content, config).length;
+  return addressableEntries(parseEntries(content), config).length;
 }
 
-function findEntryIn(parsed, entryId, config) {
-  const id = String(entryId ?? '').trim();
-  if (!id) throw new Error('必须提供 entryId');
-  const entry = parsed.entries.find((item) => entryIdOf(item, config) === id);
-  if (!entry) throw new Error(`未找到条目：${id}`);
-  return { ...entry, id };
+function findEntry(content, entryId, config) {
+  const { lines, entries } = parseDocument(content);
+  const entry = findRawEntryOrNull(entries, entryId, config);
+  return entry ? summarizeEntry(entry, config, entryBlock(lines, entry)) : null;
 }
 
-function findEntry(content, config, entryId) {
-  const id = String(entryId ?? '').trim();
-  if (!id) return null;
-  const entry = parseDocument(content).entries.find((item) => entryIdOf(item, config) === id);
-  return entry ? { ...entry, id } : null;
+function findEntryView(content, entryId, config) {
+  const { lines, entries } = parseDocument(content);
+  const entry = findRawEntryOrNull(entries, entryId, config);
+  return entry ? entryView(entry, lines, config) : null;
 }
 
-function findEntryView(content, config, entryId, options = {}) {
-  const entry = findEntry(content, config, entryId);
-  return entry ? viewOf(entry, config, options) : null;
-}
+function renderEntry(entry, config) {
+  const lines = [
+    `## ${String(entry.title ?? '').trim()}`,
+    '',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+  ];
 
-function normalizeForSimilar(text) {
-  return String(text ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
-}
-
-function bigrams(text) {
-  const map = new Map();
-  for (let i = 0; i < text.length - 1; i += 1) {
-    const gram = text.slice(i, i + 2);
-    map.set(gram, (map.get(gram) || 0) + 1);
+  for (const row of config.fixedRows || []) {
+    const value = row.key ? entry.values[row.key] : row.value;
+    lines.push(
+      `| ${markdownCell(row.label)} | ${markdownCell(value)} |`
+    );
   }
-  return map;
-}
 
-function diceCoefficient(leftText, rightText) {
-  const left = bigrams(leftText);
-  const right = bigrams(rightText);
-  if (left.size === 0 || right.size === 0) return 0;
-  let intersection = 0;
-  for (const [gram, count] of left) {
-    intersection += Math.min(count, right.get(gram) || 0);
+  for (const field of config.fields) {
+    lines.push(
+      `| ${markdownCell(field.label)} | ${markdownCell(
+        entry.values[field.key]
+      )} |`
+    );
   }
-  return (2 * intersection) / (leftText.length - 1 + (rightText.length - 1));
-}
 
-/**
- * 相似标题：bigram Dice >= 0.6，按分数降序取前 limit（默认 3）。
- * entries 可传条目对象、摘要或纯标题字符串。
- */
-function similarEntries(entries, title, limit = 3) {
-  if (typeof entries === 'string') {
-    const swapped = entries;
-    entries = title;
-    title = swapped;
+  for (const field of entry.unknownFields || []) {
+    lines.push(
+      `| ${markdownCell(field.label)} | ${markdownCell(field.value)} |`
+    );
   }
-  const list = Array.isArray(entries) ? entries : [];
-  const normalized = normalizeForSimilar(title);
-  if (!normalized) return [];
-  const size = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 3;
-  return list
-    .map((item) => (typeof item === 'string' ? item : item && item.title))
-    .filter((itemTitle) => itemTitle && itemTitle !== title)
-    .map((itemTitle) => ({
-      title: itemTitle,
-      score: Math.round(diceCoefficient(normalized, normalizeForSimilar(itemTitle)) * 100) / 100
-    }))
-    .filter((item) => item.score >= SIMILAR_TITLE_THRESHOLD)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, size);
+
+  return lines;
 }
 
-/** 生成下一个顺序 ID，如 TC-001 */
 function nextId(content, prefix) {
   const pattern = new RegExp(`${prefix}-(\\d+)`, 'g');
   let max = 0;
-  let match;
-  while ((match = pattern.exec(String(content ?? ''))) !== null) {
-    const value = Number(match[1]);
-    if (Number.isFinite(value) && value > max) max = value;
+  for (const match of String(content ?? '').matchAll(pattern)) {
+    max = Math.max(max, Number(match[1]));
   }
   return `${prefix}-${String(max + 1).padStart(3, '0')}`;
 }
 
-function normalizeFields(fields) {
-  if (fields === undefined || fields === null) return {};
-  if (typeof fields !== 'object' || Array.isArray(fields)) {
-    throw new Error('fields 必须是对象');
-  }
-  return fields;
-}
-
-function labelOfKey(config, key) {
-  if (key === 'title') return '标题';
-  const field = (config.fields || []).find((item) => item.key === key);
-  if (field) return field.label;
-  const row = (config.fixedRows || []).find((item) => item.key === key);
-  return row ? row.label : key;
-}
-
-/** 字段校验：未知字段白名单（insert 额外允许 title）与必填项 */
-function validateFields(fields, config, mode = 'update') {
-  const input = normalizeFields(fields);
-  const allowed = new Set(['title']);
-  for (const row of config.fixedRows || []) {
-    if (row.key) allowed.add(row.key);
-  }
-  for (const field of config.fields || []) {
-    allowed.add(field.key);
-  }
-  for (const key of Object.keys(input)) {
-    if (!allowed.has(key)) throw new Error(`未知字段：${key}`);
-  }
-  if (mode === 'insert') {
-    for (const key of config.required || []) {
-      const value = key === 'title' ? input.title : input[key];
-      if (value === undefined || value === null || String(value).trim() === '') {
-        throw new Error(`必填字段不能为空：${labelOfKey(config, key)}`);
-      }
+function validateFields(values, config, mode) {
+  for (const key of config.required || []) {
+    if (!String(values[key] ?? '').trim()) {
+      const field = config.fields.find((item) => item.key === key);
+      throw new Error(`字段不能为空：${field?.label || key}`);
     }
   }
-  return input;
+
+  if (mode === 'insert') {
+    const allowed = new Set([
+      'title',
+      ...config.fields.map((field) => field.key),
+      ...(config.fixedRows || [])
+        .filter((row) => row.key)
+        .map((row) => row.key),
+    ]);
+    for (const key of Object.keys(values)) {
+      if (!allowed.has(key)) throw new Error(`未知字段：${key}`);
+    }
+  }
 }
 
-/** 合并字段：ID 与 immutableKeys 不可修改，但原值回传放行 */
 function mergeValues(entry, patch, config) {
-  const current = valuesOf(entry, config);
-  const values = { ...current };
-  const immutable = new Set([config.idKey, ...(config.immutableKeys || [])]);
-  for (const [key, raw] of Object.entries(patch || {})) {
+  const values = valuesOf(entry, config);
+  const allowed = new Set([
+    ...config.fields.map((field) => field.key),
+    ...(config.fixedRows || [])
+      .filter((row) => row.key)
+      .map((row) => row.key),
+  ]);
+  // 条目 ID 永远是主键，不允许改；immutableKeys 用于其他只读字段。
+  const immutable = new Set(config.immutableKeys || []);
+  if (config.idKey) immutable.add(config.idKey);
+
+  for (const [key, value] of Object.entries(patch || {})) {
     if (key === 'title') continue;
-    const value = raw === undefined || raw === null ? '' : String(raw);
+    if (!allowed.has(key)) throw new Error(`未知字段：${key}`);
     if (immutable.has(key)) {
-      if (value.trim() !== String(current[key] ?? '').trim()) {
-        throw new Error(`${labelOfKey(config, key)} 不可修改`);
+      // 允许原样回传（GUI 表单会带全字段），真正改动才拒绝。
+      if (String(value ?? '').trim() === String(values[key] ?? '').trim()) {
+        continue;
       }
-      continue;
+      throw new Error(`字段不可修改：${key}`);
     }
     values[key] = value;
   }
+
   return values;
 }
 
-/** 渲染条目为行数组，始终渲染全部声明字段 */
-function renderEntry(title, values, config) {
-  const lines = [`## ${String(title).trim()}`, '', '| 字段 | 内容 |', '| --- | --- |'];
-  for (const row of config.fixedRows || []) {
-    const value = row.key ? values[row.key] : row.value;
-    lines.push(`| ${markdownCell(row.label)} | ${markdownCell(value)} |`);
-  }
-  for (const field of config.fields || []) {
-    lines.push(`| ${markdownCell(field.label)} | ${markdownCell(values[field.key])} |`);
-  }
-  return lines;
-}
-
-/** 用新块替换旧条目区间，并在块后补一个空行，避免相邻条目粘连 */
 function spliceEntry(lines, entry, blockLines) {
-  let end = entry.endIndex;
-  while (end < lines.length && lines[end].trim() === '') end += 1;
-  lines.splice(entry.line - 1, end - (entry.line - 1), ...blockLines, '');
-}
-
-function insertEntry(content, fields, config) {
-  const input = normalizeFields(fields);
-  const title = String(input.title ?? '').trim();
-  if (!title) throw new Error('标题不能为空');
-  validateFields(input, config, 'insert');
-
-  let id = String(input[config.idKey] ?? '').trim();
-  if (!id) {
-    if (typeof config.nextId !== 'function') throw new Error(`${config.idLabel} 不能为空`);
-    id = String(config.nextId(content) ?? '').trim();
-    if (!id) throw new Error(`${config.idLabel} 不能为空`);
-  }
-  if (parseEntries(content, config).some((entry) => entry.id === id)) {
-    throw new Error('条目 ID 已存在');
-  }
-
-  const values = { ...input, [config.idKey]: id };
-  for (const row of config.fixedRows || []) {
-    if (row.key && values[row.key] === undefined) values[row.key] = row.value || '';
-  }
-  const blockLines = renderEntry(title, values, config);
-  const blockText = blockLines.join('\n');
-  const base = String(content ?? '').replace(/\s+$/, '');
-  const newContent = base ? `${base}\n\n${blockText}\n` : `${blockText}\n`;
-  return { content: newContent, entry: { id, title, values } };
+  lines.splice(
+    entry.startIndex,
+    entry.endIndex - entry.startIndex,
+    ...blockLines,
+    ''
+  );
 }
 
 function updateEntry(content, entryId, patch, config) {
-  const input = patch && typeof patch === 'object' ? patch : {};
-  const hasFields = input.fields !== undefined;
-  const hasTitle = input.title !== undefined;
-  if (!hasFields && !hasTitle) throw new Error('必须提供 fields 或 title');
+  const { lines, entries } = parseDocument(content);
+  const entry = findRawEntry(entries, entryId, config);
 
-  const fields = normalizeFields(input.fields);
-  validateFields(fields, config, 'update');
+  const values = mergeValues(entry, patch, config);
+  validateFields(values, config, 'update');
 
-  const parsed = parseDocument(content);
-  const entry = findEntryIn(parsed, entryId, config);
-  const title = hasTitle ? String(input.title ?? '').trim() : entry.title;
-  if (!title) throw new Error('标题不能为空');
+  const title =
+    patch && typeof patch.title === 'string' && patch.title.trim()
+      ? patch.title.trim()
+      : entry.title;
 
-  const values = mergeValues(entry, fields, config);
-  const blockLines = renderEntry(title, values, config);
-  const lines = parsed.lines.slice();
-  spliceEntry(lines, entry, blockLines);
+  const block = renderEntry(
+    {
+      title,
+      values,
+      unknownFields: unknownFieldsOf(entry, config),
+    },
+    config
+  );
+  spliceEntry(lines, entry, block);
 
-  let nextContent = lines.join('\n').replace(/\s+$/, '');
-  if (nextContent) nextContent += '\n';
-
-  const newEntry = parseEntries(nextContent, config).find((item) => item.id === entry.id);
-  const newRange = newEntry
-    ? { startLine: newEntry.line, endLine: newEntry.endLine }
-    : { startLine: entry.line, endLine: entry.line + blockLines.length - 1 };
+  const nextContent = `${lines.join('\n').replace(/\s+$/, '')}\n`;
+  const id = entryIdOf(entry, config);
+  const updated = parseDocument(nextContent).entries.find(
+    (item) => entryIdOf(item, config) === id
+  );
 
   return {
     content: nextContent,
     entry: {
-      id: entry.id,
+      id: entryIdOf(entry, config),
       title,
-      line: newRange.startLine,
-      endLine: newRange.endLine,
-      hash: hashOf(blockLines.join('\n'))
-    }
+      values,
+    },
+    oldRange: { startLine: entry.line, endLine: entry.endIndex },
+    newRange: updated
+      ? { startLine: updated.line, endLine: updated.endIndex }
+      : { startLine: entry.line, endLine: entry.endIndex },
   };
 }
 
-function appendEntry(content, entryId, text, config, fieldKey) {
-  const id = String(entryId ?? '').trim();
-  if (!id) throw new Error('必须提供 entryId');
-  const value = String(text ?? '');
-  if (!value.trim()) throw new Error('追加内容不能为空');
+function insertEntry(content, fields, config) {
+  const values = { ...(fields || {}) };
+  if (config.nextId && !values[config.idKey]) {
+    values[config.idKey] = config.nextId(content);
+  }
+  validateFields(values, config, 'insert');
 
-  const key = fieldKey || ((config.fields || []).some((field) => field.key === 'content') ? 'content' : '');
-  if (!key || !(config.fields || []).some((field) => field.key === key)) {
-    throw new Error(`未知字段：${key}`);
+  const title =
+    typeof values.title === 'string' ? values.title.trim() : '';
+
+  if (!title) throw new Error('标题不能为空');
+
+  const id = config.idKey
+    ? String(values[config.idKey] ?? '').trim()
+    : '';
+  if (
+    id &&
+    parseEntries(content).some(
+      (entry) => entryIdOf(entry, config) === id
+    )
+  ) {
+    throw new Error(`条目 ID 已存在：${id}`);
   }
 
-  const entry = findEntryIn(parseDocument(content), id, config);
-  const current = valuesOf(entry, config)[key] || '';
-  const next = current ? `${current}\n${value}` : value;
-  const result = updateEntry(content, id, { fields: { [key]: next } }, config);
-  result.appendedChars = value.length;
-  return result;
+  const block = renderEntry(
+    {
+      title,
+      values,
+      unknownFields: [],
+    },
+    config
+  );
+
+  const base = String(content ?? '').replace(/\s+$/, '');
+  const next = base ? `${base}\n\n${block.join('\n')}\n` : `${block.join('\n')}\n`;
+
+  return {
+    content: next,
+    entry: {
+      id: String(values[config.idKey] ?? ''),
+      title,
+      values,
+    },
+  };
+}
+
+function appendEntry(content, entryId, text, config, fieldKey = 'content') {
+  const field = config.fields.find((item) => item.key === fieldKey);
+  if (!field) throw new Error(`当前文件类型不支持追加字段：${fieldKey}`);
+
+  const { entries } = parseDocument(content);
+  const entry = findRawEntry(entries, entryId, config);
+
+  const addition = String(text ?? '');
+  if (!addition.trim()) throw new Error('追加内容不能为空');
+
+  const current = valuesOf(entry, config)[fieldKey] ?? '';
+  const next = current ? `${current}\n${addition}` : addition;
+
+  return updateEntry(content, entryId, { [fieldKey]: next }, config);
+}
+
+function normalizeTitle(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function bigrams(text) {
+  const grams = new Map();
+  for (let index = 0; index < text.length - 1; index += 1) {
+    const gram = text.slice(index, index + 2);
+    grams.set(gram, (grams.get(gram) || 0) + 1);
+  }
+  return grams;
+}
+
+function diceCoefficient(left, right) {
+  let overlap = 0;
+  let total = 0;
+
+  for (const [gram, count] of left) {
+    total += count;
+    overlap += Math.min(count, right.get(gram) || 0);
+  }
+  for (const count of right.values()) total += count;
+
+  return total === 0 ? 0 : (2 * overlap) / total;
+}
+
+// 插入前的查重安全网：标题相似度够高才返回，避免模型重复写同一条记忆。
+function similarEntries(content, title, config, limit = 3) {
+  const target = normalizeTitle(title);
+  if (target.length < 2) return [];
+
+  const targetGrams = bigrams(target);
+
+  return addressableEntries(parseEntries(content), config)
+    .map((entry) => ({
+      id: entryIdOf(entry, config),
+      title: entry.title,
+      score: diceCoefficient(
+        targetGrams,
+        bigrams(normalizeTitle(entry.title))
+      ),
+    }))
+    .filter((item) => item.score >= SIMILAR_TITLE_THRESHOLD)
+    .sort((left, right) => right.score - left.score)
+    .slice(0, limit)
+    .map((item) => ({ ...item, score: Number(item.score.toFixed(2)) }));
 }
 
 function deleteEntry(content, entryId, config) {
-  const id = String(entryId ?? '').trim();
-  if (!id) throw new Error('必须提供 entryId');
-  const parsed = parseDocument(content);
-  const entry = findEntryIn(parsed, id, config);
-  const lines = parsed.lines.slice();
-  let end = entry.endIndex;
-  while (end < lines.length && lines[end].trim() === '') end += 1;
-  lines.splice(entry.line - 1, end - (entry.line - 1));
+  const { lines, entries } = parseDocument(content);
+  const entry = findRawEntry(entries, entryId, config);
 
-  let nextContent = lines.join('\n').replace(/\s+$/, '');
-  if (nextContent) nextContent += '\n';
+  const range = {
+    startLine: entry.line,
+    endLine: entry.endIndex,
+  };
+
+  lines.splice(entry.startIndex, entry.endIndex - entry.startIndex);
+
+  const remaining = lines.join('\n').replace(/\s+$/, '');
+
   return {
-    content: nextContent,
-    entry: { id: entry.id, title: entry.title },
-    range: { startLine: entry.line, endLine: entry.endIndex }
+    content: remaining ? `${remaining}\n` : '',
+    entry: {
+      id: entryIdOf(entry, config),
+      title: entry.title,
+    },
+    range,
   };
 }
 
@@ -435,17 +485,15 @@ module.exports = {
   parseEntries,
   valuesOf,
   entryIdOf,
-  addressableEntries,
-  summarizeEntry,
-  entrySummaries,
   entriesView,
+  entrySummaries,
   countEntries,
   findEntry,
   findEntryView,
-  similarEntries,
-  nextId,
-  insertEntry,
   updateEntry,
   appendEntry,
-  deleteEntry
+  insertEntry,
+  deleteEntry,
+  similarEntries,
+  nextId,
 };

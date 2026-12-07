@@ -1,83 +1,87 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('sunset', {
-  // ---------- 工作区与目录 ----------
   openDirectory: () => ipcRenderer.invoke('dialog:open-directory'),
-  initDirectory: (folderNames) => ipcRenderer.invoke('dialog:init-directory', folderNames),
-  initializeFolders: (rootDir, folderNames) =>
-    ipcRenderer.invoke('fs:initialize-folders', rootDir, folderNames),
-  getInitialFolders: () => ipcRenderer.invoke('app:initial-folders'),
-  getLaunchDirectory: () => ipcRenderer.invoke('app:launch-directory'),
-
-  // ---------- 文件视图：rootDir 作为首参，文件相关接口用 filePath ----------
+  initDirectory: (folderNames) =>
+    ipcRenderer.invoke('dialog:init-directory', folderNames),
+  initializeFolders: (rootDir, folders) =>
+    ipcRenderer.invoke('fs:initialize-folders', rootDir, folders),
   listFolders: (rootDir) => ipcRenderer.invoke('fs:list-folders', rootDir),
-  scanFolder: (rootDir, folderPath) => ipcRenderer.invoke('fs:scan-folder', rootDir, folderPath),
-  readMarkdown: (rootDir, filePath) => ipcRenderer.invoke('fs:read-markdown', rootDir, filePath),
-  writeMarkdown: (rootDir, filePath, content, expectHash) =>
-    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content, expectHash),
-  createMarkdown: (rootDir, parent, name) =>
-    ipcRenderer.invoke('fs:create-markdown', rootDir, parent, name),
-  createDirectory: (rootDir, parent, name) =>
-    ipcRenderer.invoke('fs:create-directory', rootDir, parent, name),
-  iterateFolder: (rootDir, folderPath) => ipcRenderer.invoke('fs:iterate-folder', rootDir, folderPath),
-  saveComments: (rootDir, filePath, comments, expectedRevision) =>
-    ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments, expectedRevision),
+  scanFolder: (rootDir, folderPath) =>
+    ipcRenderer.invoke('fs:scan-folder', rootDir, folderPath),
+  readMarkdown: (rootDir, filePath) =>
+    ipcRenderer.invoke('fs:read-markdown', rootDir, filePath),
+  createMarkdown: (rootDir, folderPath, baseName) =>
+    ipcRenderer.invoke('fs:create-markdown', rootDir, folderPath, baseName),
+  createDirectory: (rootDir, folderPath, name) =>
+    ipcRenderer.invoke('fs:create-directory', rootDir, folderPath, name),
+  iterateFolder: (rootDir, folderPath) =>
+    ipcRenderer.invoke('fs:iterate-folder', rootDir, folderPath),
+  saveComments: (rootDir, filePath, comments) =>
+    ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments),
+  writeMarkdown: (rootDir, filePath, content) =>
+    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content),
   deleteDirectory: (rootDir, folderPath) =>
     ipcRenderer.invoke('fs:delete-directory', rootDir, folderPath),
-  retryDelete: (rootDir, taskId) => ipcRenderer.invoke('fs:retry-delete', rootDir, taskId),
-  cleanupTrash: (rootDir) => ipcRenderer.invoke('fs:cleanup-trash', rootDir),
-
-  // ---------- 文档状态与能力 ----------
-  getDocumentState: (rootDir, filePath) =>
-    ipcRenderer.invoke('fs:get-document-state', rootDir, filePath),
-  setDocumentState: (rootDir, filePath, status) =>
-    ipcRenderer.invoke('fs:set-document-state', rootDir, filePath, status),
-  getCapabilities: (rootDir, folderPath, status) =>
-    ipcRenderer.invoke('app:capabilities', rootDir, folderPath, status),
-
-  // ---------- 结构化条目与记忆：用 filePath 定位 category/document ----------
-  recordAdd: (rootDir, filePath, typeId, fields) =>
-    ipcRenderer.invoke('record:add', rootDir, filePath, typeId, fields),
-  memoryList: (rootDir, filePath, options) =>
-    ipcRenderer.invoke('memory:list', rootDir, filePath, options),
+  openPath: (rootDir, target) =>
+    ipcRenderer.invoke('shell:open-path', rootDir, target),
+  retryDelete: (rootDir, taskId) =>
+    ipcRenderer.invoke('fs:retry-delete', rootDir, taskId),
+  cleanupTrash: (rootDir) =>
+    ipcRenderer.invoke('fs:cleanup-trash', rootDir),
+  getDocumentState: (rootDir, folderPath) =>
+    ipcRenderer.invoke('fs:get-document-state', rootDir, folderPath),
+  setDocumentState: (rootDir, folderPath, status) =>
+    ipcRenderer.invoke('fs:set-document-state', rootDir, folderPath, status),
+  getMcpSettings: () => ipcRenderer.invoke('mcp:get-settings'),
+  saveMcpSettings: (ip, port, enabled) =>
+    ipcRenderer.invoke('mcp:save-settings', ip, port, enabled),
+  getLaunchDirectory: () => ipcRenderer.invoke('app:launch-directory'),
+  memoryList: (rootDir, filePath) =>
+    ipcRenderer.invoke('memory:list', rootDir, filePath),
   memoryAdd: (rootDir, filePath, fields) =>
     ipcRenderer.invoke('memory:add', rootDir, filePath, fields),
   memoryUpdate: (rootDir, filePath, entryId, fields) =>
     ipcRenderer.invoke('memory:update', rootDir, filePath, entryId, fields),
   memoryDelete: (rootDir, filePath, entryId) =>
     ipcRenderer.invoke('memory:delete', rootDir, filePath, entryId),
-
-  // ---------- 系统 ----------
-  openPath: (rootDir, target) => ipcRenderer.invoke('shell:open-path', rootDir, target),
-  copyText: (text) => ipcRenderer.invoke('app:copy-text', text),
+  recordAdd: (rootDir, filePath, typeId, fields) =>
+    ipcRenderer.invoke('record:add', rootDir, filePath, typeId, fields),
+  getInitialFolders: () => ipcRenderer.invoke('app:initial-folders'),
   getAppInfo: () => ipcRenderer.invoke('app:info'),
-
-  // ---------- MCP ----------
-  getMcpSettings: () => ipcRenderer.invoke('mcp:get-settings'),
-  saveMcpSettings: (ip, port, enabled) =>
-    ipcRenderer.invoke('mcp:save-settings', ip, port, enabled),
-
-  // ---------- 视图上下文 ----------
+  getCapabilities: (rootDir, folderPath, status) =>
+    ipcRenderer.invoke('app:capabilities', rootDir, folderPath, status),
   getLastViewContext: () => ipcRenderer.invoke('app:last-view-context'),
-  reportViewContext: (context) => ipcRenderer.send('app:update-view-context', context),
-  onWorkspaceChanged: (handler) =>
-    ipcRenderer.on('app:workspace-changed', (_event, payload) => handler(payload)),
-  onConfirmDelete: (handler) =>
-    ipcRenderer.on('app:confirm-delete', (_event, payload) => handler(payload)),
-  respondConfirmDelete: (id, confirmed) =>
-    ipcRenderer.send('app:confirm-delete-response', { id, confirmed }),
-
-  // ---------- 窗口 ----------
-  // window:close 不会替渲染进程确认未保存的修改，
-  // 调用前必须先在渲染进程完成 askUnsavedChanges 等确认流程。
+  reportViewContext: (context) =>
+    ipcRenderer.send('app:update-view-context', context),
+  onWorkspaceChanged: (callback) => {
+    ipcRenderer.on('app:workspace-changed', (_event, payload) =>
+      callback(payload)
+    );
+  },
+  onConfirmDelete: (callback) => {
+    ipcRenderer.on('app:confirm-delete', (_event, request) =>
+      callback(request)
+    );
+  },
+  respondConfirmDelete: (id, confirmed) => {
+    ipcRenderer.send('app:confirm-delete-response', { id, confirmed });
+  },
   windowControls: {
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+    // 调用方必须先确认未保存的改动，主进程收到就直接关
     close: () => ipcRenderer.send('window:close'),
-    // level 为 Electron zoomLevel：0 = 100%，每级约 1.2 倍。
+    // Electron zoomLevel：0 = 100%，每级 1.2 倍
     setZoom: (level) => ipcRenderer.send('window:set-zoom', level),
-    onMaximizedChange: (handler) =>
-      ipcRenderer.on('window:maximized', (_event, payload) => handler(payload)),
-    onCloseRequested: (handler) => ipcRenderer.on('window:close-requested', () => handler())
-  }
+    onMaximizedChange: (callback) => {
+      ipcRenderer.on('window:maximized', (_event, maximized) =>
+        callback(maximized)
+      );
+    },
+    onCloseRequested: (callback) => {
+      ipcRenderer.on('window:close-requested', () => callback());
+    },
+  },
+  copyText: (text) => ipcRenderer.invoke('app:copy-text', text),
 });
