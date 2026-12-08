@@ -1,5 +1,6 @@
 const path = require('node:path');
 const { isOutsideRoot } = require('./storage/paths');
+const { ISSUE_DOCUMENTS } = require('./storage/bootstrap');
 const {
   DEFAULT_FOLDERS,
   STATUS_LABELS,
@@ -34,11 +35,11 @@ function getStateCapabilities(type, status) {
 
   return {
     status: current,
-    canCreateDocument: includesStatus(rules.createDocument, current),
+    canCreateDocument: type.capabilities.edit && type.capabilities.createFile !== false && includesStatus(rules.createDocument, current),
     canIterate:
       Boolean(type.versioned) && includesStatus(rules.iterate, current),
-    canWriteSource: includesStatus(rules.writeSource, current),
-    canWriteEntries: includesStatus(rules.writeEntries, current),
+    canWriteSource: type.capabilities.writeSource === true && includesStatus(rules.writeSource, current),
+    canWriteEntries: type.capabilities.writeEntries === true && includesStatus(rules.writeEntries, current),
     canAddComment: includesStatus(rules.addComment, current),
     canModifyComment: includesStatus(rules.modifyComment, current),
     canDeleteDocument: includesStatus(rules.deleteDocument, current),
@@ -98,8 +99,14 @@ function getTypeInfo(category, document) {
     actions: type.actions || [],
     forms: type.forms || {},
     fieldGuide: getFieldGuide(type),
-    mcpTools: type.mcpTools || [],
+    mcpTools: toolsForType(type),
   };
+}
+
+function toolsForType(type) {
+  return (type.mcpTools || []).filter((tool) =>
+    tool !== 'create_directory' || type.capabilities.createDirectory === true
+  );
 }
 
 function isCategoryNode(rootDir, folderPath) {
@@ -116,6 +123,14 @@ function isCategoryNode(rootDir, folderPath) {
 
 function getCapabilities(rootDir, folderPath, status) {
   const type = getTypeForFolderPath(rootDir, folderPath);
+  const capabilities = resolveCapabilities(type);
+  const state = getStateCapabilities(type, status);
+  const parts = path.relative(rootDir, folderPath).split(path.sep);
+  if (parts.length === 2 && parts[0].replace(/^\d+_/, '') === '问题跟踪' &&
+      ISSUE_DOCUMENTS.includes(parts[1])) {
+    capabilities.delete = false;
+    state.canDeleteDocument = false;
+  }
   const actions = isCategoryNode(rootDir, folderPath)
     ? type.categoryActions || []
     : type.actions || [];
@@ -124,15 +139,15 @@ function getCapabilities(rootDir, folderPath, status) {
     typeId: type.id,
     editMode: type.editMode || 'free-text',
     versioned: type.versioned,
-    capabilities: resolveCapabilities(type),
-    state: getStateCapabilities(type, status),
+    capabilities,
+    state,
     actions,
     forms: type.forms || {},
     fieldGuide: getFieldGuide(type),
     statuses: type.statuses,
     statusLabels: STATUS_LABELS,
     mcpStatusTo: type.rules?.mcpStatusTo || [],
-    mcpTools: type.mcpTools || [],
+    mcpTools: toolsForType(type),
   };
 }
 

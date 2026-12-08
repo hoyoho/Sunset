@@ -12,6 +12,7 @@ const {
 const {
   assertWritableLatest,
   readMarkdown,
+  readMarkdownText,
   saveComments,
   writeMarkdownContent,
 } = require('./storage/markdown');
@@ -28,6 +29,7 @@ module.exports = {
   iterateFolder,
   assertWritableLatest,
   readMarkdown,
+  readMarkdownText,
   saveComments,
   countComments: database.countComments,
   countCommentsForFiles: database.countCommentsForFiles,

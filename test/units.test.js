@@ -91,10 +91,10 @@ test('名称校验与路径安全', async () => {
 
 test('时间戳、大纲与源码视图', () => {
   assert.match(stamp(new Date(2026, 0, 2, 3, 4, 5)), /^2026-01-02 03:04:05$/);
-  assert.deepEqual(parseOutline('# 一\n\n## 二\n```\n# 三\n```\n'), [
+  assert.deepEqual(parseOutline('# 一\n\n## 二\n```\n# 三\n```\n**结论**\n------\n'), [
     { level: 1, text: '一', line: 1 },
     { level: 2, text: '二', line: 3 },
-    { level: 1, text: '三', line: 5 }
+    { level: 2, text: '结论', line: 7 }
   ]);
   assert.deepEqual(normalizeLines('a\r\nb\r\n'), ['a', 'b', '']);
 

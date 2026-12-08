@@ -118,6 +118,187 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
   assert.equal(unknown.json.error.code, -32602);
 });
 
+test('项目检索跨文档分页，按命中位置读取，并提示当前可用操作', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+  async function call(name, args) {
+    const reply = await ctx.service.dispatch({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+    assert.equal(reply.result.isError, undefined, reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  }
+  for (const [category, document] of [['03_系统需求', '登录策略'], ['08_测试用例', '登录测试']]) {
+    const file = await files.createMarkdown(ctx.root, path.join(ctx.root, category), document);
+    fs.writeFileSync(file.filePath, '# 登录\n失败后允许重试\n');
+  }
+  const first = await call('search_project', { query: '重试', limit: 1 });
+  assert.equal(first.nextOffset, 1);
+  const second = await call('search_project', { query: '重试', limit: 1, offset: first.nextOffset });
+  assert.equal(second.nextOffset, null);
+  assert.notEqual(first.matches[0].document, second.matches[0].document);
+  const { category, document, typeId, version, line } = second.matches[0];
+  const filtered = await call('search_project', { query: '重试', typeId });
+  assert.equal(filtered.matches.length, 1);
+  const excerpt = await call('read_source', { category, document, version, offset: line, limit: 1 });
+  assert.equal(excerpt.content, '失败后允许重试');
+  const info = await call('get_info', { category, document });
+  assert.ok(info.suggestedTools.includes('patch_entry'));
+  assert.deepEqual(info.statusTargets, ['review']);
+  assert.ok(info.suggestedTools.includes('set_status'));
+  assert.equal(second.matches[0].entryId, undefined);
+  await call('set_status', { category, document, status: 'review' });
+  const review = await call('get_info', { category, document });
+  assert.ok(review.suggestedTools.includes('add_comment'));
+  assert.ok(!review.suggestedTools.includes('patch_entry'));
+  const detailed = await call('get_info', { category, document, verbose: true });
+  assert.deepEqual(detailed.suggestedTools, review.suggestedTools);
+  assert.deepEqual(detailed.statusTargets, ['baseline']);
+  assert.ok(detailed.mcpTools.includes('patch_entry'));
+  assert.ok(!detailed.availableTools.includes('patch_entry'));
+  assert.ok(detailed.availableTools.includes('set_status'));
+  assert.ok(!detailed.availableTools.includes('update_comment'));
+  await call('add_comment', { category, document, line: 1, text: '补充边界情况' });
+  const commented = await call('get_info', { category, document, verbose: true });
+  assert.ok(commented.availableTools.includes('update_comment'));
+});
+
+test('MCP 项目记忆发现、查重与更新', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+  const category = '10_项目记忆';
+  const draft = { title: '约定', content: '按模块运行测试', tags: '测试' };
+  async function call(name, args) {
+    const response = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(response.result.isError, undefined, response.result.content[0].text);
+    return JSON.parse(response.result.content[0].text);
+  }
+
+  assert.equal((await call('save_memory', draft)).status, 'no_document');
+  await ctx.workspace.createFile(category, '开发');
+  for (const partial of [{ category }, { document: '开发' }]) {
+    const response = await ctx.service.dispatch({
+      id: 1, method: 'tools/call',
+      params: { name: 'save_memory', arguments: { ...draft, ...partial } },
+    });
+    assert.equal(response.result.isError, true);
+    const error = JSON.parse(response.result.content[0].text);
+    assert.equal(error.code, 'INCOMPLETE_TARGET');
+    assert.deepEqual(error.recovery.provideTogether, ['category', 'document']);
+    assert.deepEqual(error.recovery.omitTogether, ['category', 'document']);
+    const lookup = error.recovery.lookup;
+    assert.deepEqual((await call(lookup.tool, lookup.arguments)).documents, [{ category, document: '开发' }]);
+  }
+  assert.equal((await call('search_memory', { query: draft.title })).total, 0);
+
+  const [first, second] = await Promise.all([
+    call('save_memory', draft),
+    call('save_memory', draft),
+  ]);
+  assert.equal(first.status, 'inserted');
+  assert.equal(second.status, 'similar_entries');
+  assert.equal(second.similar[0].id, first.entry.id);
+  assert.equal(second.similar[0].preview, draft.content);
+
+  const search = await call('search_memory', { query: '按模块' });
+  assert.equal(search.total, 1);
+  assert.equal(search.entries[0].document, first.document);
+  assert.equal(search.entries[0].id, first.entry.id);
+  const project = await call('search_project', { query: '按模块' });
+  const hit = project.matches[0];
+  assert.equal(hit.entryId, first.entry.id);
+  const detail = await call('get_entries', {
+    category: hit.category, document: hit.document, version: hit.version, entryId: hit.entryId,
+  });
+  assert.equal(detail.entry.fields.content, draft.content);
+
+  const updated = await call('save_memory', {
+    entryId: first.entry.id,
+    expectHash: second.similar[0].hash,
+    content: '提交前运行全部测试',
+  });
+  assert.equal(updated.status, 'updated');
+  assert.equal(updated.entry.id, first.entry.id);
+  assert.equal((await call('save_memory', { ...draft, allowSimilar: true })).status, 'inserted');
+  assert.equal((await call('search_memory', {})).total, 2);
+
+  await ctx.workspace.createFile(category, '发布');
+  const selection = await call('save_memory', draft);
+  assert.equal(selection.status, 'select_document');
+  assert.equal(selection.documents.length, 2);
+  const explicit = await call('save_memory', { ...draft, category, document: '发布' });
+  assert.equal(explicit.status, 'inserted');
+  assert.equal(explicit.document, '发布');
+});
+
+test('MCP 目标校验、写入权限和错误恢复', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+  async function call(name, args, expectedCode) {
+    const reply = await ctx.service.dispatch({
+      id: 1, method: 'tools/call', params: { name, arguments: args },
+    });
+    const data = JSON.parse(reply.result.content[0].text);
+    assert.equal(reply.result.isError, expectedCode ? true : undefined, data.message);
+    if (expectedCode) assert.equal(data.code, expectedCode, data.message);
+    return data;
+  }
+  const typo = '99_不存在';
+  await call('get_info', { category: typo }, 'CATEGORY_NOT_FOUND');
+  await call('create_file', { category: typo, name: '文档' }, 'CATEGORY_NOT_FOUND');
+  assert.equal(fs.existsSync(path.join(ctx.root, typo)), false);
+  const issue = { category: '09_问题跟踪', document: '缺陷记录' };
+  const mistake = await call('get_info', { category: Object.values(issue).join('/') }, 'DOCUMENT_AS_CATEGORY');
+  const { tool, ...corrected } = mistake.recovery;
+  const brief = await call(tool, corrected);
+  const full = await call(tool, { ...corrected, verbose: true });
+  assert.deepEqual(brief.capabilities, full.capabilities);
+  assert.deepEqual(brief.state, full.state);
+  assert.equal(brief.state.canCreateDocument, false);
+  assert.equal(full.availableTools.includes('delete_file'), false);
+  await call('delete_file', issue, 'CAPABILITY_DENIED');
+  assert.ok(fs.existsSync(path.join(ctx.root, issue.category, issue.document, '缺陷记录.md')));
+
+  const original = { category: '01_原始需求' };
+  const category = await call('get_info', { ...original, verbose: true });
+  assert.equal(category.capabilities.createDirectory, false);
+  assert.equal(category.mcpTools.includes('create_directory'), false);
+  await call('create_directory', { ...original, name: '意外目录' }, 'TOOL_NOT_ALLOWED');
+  const nested = { category: '12_综合目录' };
+  await call('create_directory', { ...nested, name: '合法子目录' });
+  const target = { category: nested.category + '/合法子目录', document: '说明' };
+  await call('create_file', { category: target.category, name: target.document });
+  await call('write_source', { ...target, content: '正文' });
+  const mismatch = await call('patch_source', { ...target, oldString: '其他', newString: '替换' }, 'TEXT_NOT_FOUND');
+  const { tool: read, ...location } = mismatch.recovery;
+  assert.equal((await call(read, location)).content, '正文');
+  await call('read_source', original, 'MISSING_ARGUMENT');
+  await call('get_info', { ...original, document: '不存在' }, 'DOCUMENT_NOT_FOUND');
+  const cases = { category: '08_测试用例', document: '测试' };
+  await call('create_file', { category: cases.category, name: cases.document });
+  const editable = await call('get_info', { ...cases, verbose: true });
+  assert.equal(editable.state.canWriteSource, false);
+  assert.equal(editable.state.canWriteEntries, true);
+  await call('patch_entry', { ...cases, operation: 'insert', title: '登录', fields: {
+    source: 'SR-001', steps: '提交凭据', expected: '进入首页',
+  } });
+  const version = editable.latestVersion;
+  const blocked = await call('add_comment', { ...cases, version, line: 1, text: '评审' }, 'STATE_NOT_ALLOWED');
+  assert.equal(blocked.recovery.tool, 'get_info');
+  assert.equal(blocked.recovery.currentStatus, 'editable');
+  assert.deepEqual(blocked.recovery.allowedStatuses, ['review']);
+  assert.deepEqual(blocked.recovery.optionalTransition.arguments, { ...cases, status: 'review' });
+  assert.equal(blocked.recovery.optionalTransition.tool, 'set_status');
+  assert.match(blocked.recovery.optionalTransition.when, /送审/);
+  const after = await call('get_status', cases);
+  assert.equal(after.status, 'editable');
+  assert.equal(after.version, version);
+  assert.equal(after.commentCount, 0);
+  assert.deepEqual((await call('get_comments', { ...cases, version })).comments, []);
+});
+
 test('MCP HTTP 错误语义', async (t) => {
   const ctx = await createContext(1);
   t.after(async () => {

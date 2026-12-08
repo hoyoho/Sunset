@@ -17,6 +17,7 @@ const { replaceExact } = require('./markdown-edit');
 const {
   entriesView,
   entrySummaries,
+  entryLocations,
   countEntries,
   findEntry,
   findEntryView,
@@ -147,32 +148,72 @@ function mcpCapabilities(capabilities) {
   return rest;
 }
 
+function toolChoices(info) {
+  const { capabilities, state, mcpTools } = info;
+  if (!info.document) {
+    const create = capabilities.edit && capabilities.createFile !== false && state.canCreateDocument;
+    const availableTools = mcpTools.filter((name) =>
+      name === 'get_info' || (create && name === 'create_file')
+      || (create && capabilities.createDirectory && name === 'create_directory')
+      || (name === 'delete_directory' && capabilities.delete)
+    );
+    return { availableTools, suggestedTools: availableTools.filter((name) => name.startsWith('create_')) };
+  }
+
+  const editable = !info.versioned || !info.commentCount;
+  const writeSource = editable && capabilities.writeSource && state.canWriteSource;
+  const writeEntries = editable && capabilities.writeEntries && state.canWriteEntries;
+  const statusTargets = mcpTools.includes('set_status') && state.mcpCanSetStatus
+    ? info.mcpStatusTo.filter((status) => status !== state.status && canTransitionStatus(state.status, status))
+    : [];
+  const modifyComment = capabilities.comment && state.canModifyComment && info.commentCount > 0;
+  const allowed = {
+    get_info: true, get_status: true, get_outline: true, read_source: true, search_source: true,
+    get_entries: true, get_comments: true, write_source: writeSource, patch_source: writeSource,
+    patch_entry: writeEntries, save_memory: writeEntries, add_comment: capabilities.comment && state.canAddComment,
+    update_comment: modifyComment, delete_comment: modifyComment,
+    iterate_document: capabilities.iterate && state.canIterate, set_status: statusTargets.length > 0,
+    delete_file: capabilities.delete && state.canDeleteDocument,
+  };
+  const availableTools = mcpTools.filter((name) => allowed[name]);
+  const suggested = [
+    info.editMode === 'structured' ? 'get_entries' : 'read_source',
+    info.typeId === 'project-memory' ? 'save_memory' : 'patch_entry',
+    'patch_source', 'add_comment', 'set_status', 'iterate_document',
+  ];
+  return { availableTools, suggestedTools: suggested.filter((name) => availableTools.includes(name)), statusTargets };
+}
+
 // MCP 默认只要「能写什么、怎么填」，UI 用的 actions/forms/mcpTools 放 verbose。
 // 这里用 allowlist，新增字段不会默认泄漏到精简结果里。
-function briefInfo(info) {
-  const mcpTools = Array.isArray(info.mcpTools) ? info.mcpTools : [];
-  const mcpWriteSource = mcpTools.includes('write_source');
-  const mcpWriteEntries = mcpTools.includes('patch_entry');
+function describeInfo(info, verbose) {
+  const { availableTools, suggestedTools, statusTargets } = toolChoices(info);
+  const capabilities = mcpCapabilities(info.capabilities);
+  capabilities.writeSource = capabilities.writeSource === true && info.mcpTools.includes('write_source');
+  capabilities.writeEntries = capabilities.writeEntries === true && info.mcpTools.includes('patch_entry');
+  capabilities.createFile = capabilities.edit && capabilities.createFile !== false && info.mcpTools.includes('create_file');
+  const state = { ...info.state, canCreateDocument: !info.document && availableTools.includes('create_file') };
+  if (info.document) {
+    state.canWriteSource = availableTools.includes('write_source');
+    state.canWriteEntries = availableTools.includes('patch_entry');
+    state.canIterate = availableTools.includes('iterate_document');
+    state.canAddComment = availableTools.includes('add_comment');
+    state.canModifyComment = availableTools.includes('update_comment');
+    state.canDeleteDocument = availableTools.includes('delete_file');
+    state.canSetStatus = availableTools.includes('set_status');
+    state.mcpCanSetStatus = state.canSetStatus;
+  }
+  if (verbose) return { ...info, capabilities, state, availableTools, suggestedTools, statusTargets };
   return {
+    suggestedTools,
+    ...(statusTargets?.length ? { statusTargets } : {}),
     category: info.category,
     document: info.document,
     typeId: info.typeId,
     editMode: info.editMode,
     versioned: info.versioned,
-    capabilities: {
-      ...info.capabilities,
-      writeSource: mcpWriteSource,
-      writeEntries: mcpWriteEntries,
-    },
-    state: {
-      ...info.state,
-      ...(info.state.canWriteSource === undefined
-        ? {}
-        : { canWriteSource: info.state.canWriteSource && mcpWriteSource }),
-      ...(info.state.canWriteEntries === undefined
-        ? {}
-        : { canWriteEntries: info.state.canWriteEntries && mcpWriteEntries }),
-    },
+    capabilities,
+    state,
     fieldGuide: info.fieldGuide.map((field) => ({
       form: field.form,
       key: field.key,
@@ -193,9 +234,9 @@ function assertEntryHash(content, entryId, expectHash, config) {
   const current = findEntry(content, entryId, config);
   if (!current) throw new Error(`条目不存在：${entryId}`);
   if (current.hash !== String(expectHash)) {
-    throw new Error(
-      `条目已被修改（当前 hash ${current.hash}），请重新读取后再改`
-    );
+    throw Object.assign(new Error(`条目已被修改（当前 hash ${current.hash}），请重新读取后再改`), {
+      code: 'ENTRY_CONFLICT', recovery: { tool: 'get_entries', entryId },
+    });
   }
 }
 
@@ -266,14 +307,37 @@ function createWorkspaceService(getRootDir, options = {}) {
     return folder;
   }
 
+  async function categoryFolder(category) {
+    const root = getRoot();
+    const folder = folderOf(category);
+    const scan = await files.scanFolder(root, folder);
+    if (!scan.exists) {
+      throw Object.assign(new Error('分类目录不存在'), {
+        code: 'CATEGORY_NOT_FOUND', recovery: { tool: 'get_file_view' },
+      });
+    }
+    const segments = categoryPath(category);
+    if (segments.length > 1 && scan.versions.length) {
+      const document = segments.pop();
+      throw Object.assign(new Error('该路径指向文档，请分别提供 category 和 document'), {
+        code: 'DOCUMENT_AS_CATEGORY', recovery: { tool: 'get_info', category: segments.join('/'), document },
+      });
+    }
+    return folder;
+  }
+
   async function versionState(category, document, version) {
     const root = getRoot();
     const folder = folderOf(category, document);
     const scan = await files.scanFolder(root, folder);
 
-    if (!scan.exists) throw new Error('文件视图不存在');
+    if (!scan.exists) throw Object.assign(new Error('文件视图不存在'), {
+      code: 'DOCUMENT_NOT_FOUND', recovery: { tool: 'get_file_view' },
+    });
     const versions = scan.versions || [];
-    if (versions.length === 0) throw new Error('文件视图没有版本');
+    if (versions.length === 0) throw Object.assign(new Error('文件视图没有版本'), {
+      code: 'NO_DOCUMENT_VERSION', recovery: { tool: 'get_file_view' },
+    });
 
     const max = versions[0];
     let target = null;
@@ -282,7 +346,9 @@ function createWorkspaceService(getRootDir, options = {}) {
       target = versions.find(
         (item) => item.version === String(version)
       );
-      if (!target) throw new Error(`版本不存在：${version}`);
+      if (!target) throw Object.assign(new Error(`版本不存在：${version}`), {
+        code: 'VERSION_NOT_FOUND', recovery: { tool: 'get_info', verbose: true },
+      });
     } else {
       target = max;
     }
@@ -304,7 +370,131 @@ function createWorkspaceService(getRootDir, options = {}) {
     }));
   }
 
+  async function* projectDocuments(root, typeId) {
+    async function* visit(nodes) {
+      for (const node of nodes) {
+        const type = getTypeForFolderPath(root, node.path);
+        const relative = path.relative(root, node.path);
+        const parent = path.dirname(relative);
+        if (parent !== '.' && (!typeId || type.id === typeId) && type.mcpTools.includes('read_source')) {
+          const { versions } = await files.scanFolder(root, node.path);
+          if (versions.length) {
+            yield { category: categoryKey(parent), document: node.name, typeId: type.id, latest: versions[0] };
+          }
+        }
+        yield* visit(node.children);
+      }
+    }
+    yield* visit(await files.listFolders(root));
+  }
+
+  async function memoryDocuments() {
+    const documents = [];
+    for await (const { category, document } of projectDocuments(getRoot(), 'project-memory')) {
+      documents.push({ category, document });
+    }
+    return documents;
+  }
+
   const service = {
+    async searchProject({ query, typeId, offset = 0, limit = 20 }) {
+      if (typeof query !== 'string' || !query.trim()) throw new Error('query 不能为空');
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0) {
+        throw new Error('limit 必须是 1 到 100 的整数，offset 必须是非负整数');
+      }
+      const root = getRoot();
+      const matches = [];
+      let skipped = 0;
+      for await (const { category, document, typeId: type, latest } of projectDocuments(root, typeId)) {
+        const content = await files.readMarkdownText(root, latest.filePath);
+        const result = searchSourceView(content, query, { context: 0, maxLineChars: 240 });
+        if (!result.matches.length) continue;
+        const config = getEntryConfig(type);
+        const entries = config ? entryLocations(content, config) : [];
+        let index = 0;
+        for (const { line, text } of result.matches) {
+          if (skipped++ < offset) continue;
+          if (matches.length === limit) return { matches, nextOffset: offset + limit };
+          while (index < entries.length && entries[index].endLine < line) index++;
+          const entry = entries[index];
+          matches.push({
+            category, document, typeId: type, version: latest.version, line, text,
+            ...(entry && entry.line <= line ? { entryId: entry.id } : {}),
+          });
+        }
+      }
+      return { matches, nextOffset: null };
+    },
+    async searchMemory({ query = '', limit = 20 } = {}) {
+      if (typeof query !== 'string' || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new Error('query 必须是字符串，limit 必须是 1 到 100 的整数');
+      }
+      const documents = await memoryDocuments();
+      const entries = [];
+      const keyword = query.trim().toLowerCase();
+      for (const target of documents) {
+        const result = await service.getEntries(target.category, target.document, {
+          includeContent: true,
+        });
+        for (const entry of result.entries) {
+          const { content, tags } = entry.fields;
+          if (!keyword || [entry.title, content, tags].some((value) =>
+            String(value ?? '').toLowerCase().includes(keyword)
+          )) {
+            const { fields, ...summary } = entry;
+            entries.push({ ...target, ...summary, preview: String(content ?? '').slice(0, 200) });
+          }
+        }
+      }
+      return { documents, total: entries.length, entries: entries.slice(0, limit) };
+    },
+
+    async saveMemory(args = {}) {
+      const { category, document, entryId, expectHash, allowSimilar } = args;
+      if (Boolean(category) !== Boolean(document)) {
+        throw Object.assign(new Error('请同时提供 category 和 document，或同时省略这两个字段；省略时会自动选中唯一的记忆文档。'), {
+          code: 'INCOMPLETE_TARGET',
+          recovery: {
+            provideTogether: ['category', 'document'],
+            omitTogether: ['category', 'document'],
+            lookup: { tool: 'search_memory', arguments: { limit: 1 } },
+          },
+        });
+      }
+      if (entryId !== undefined && (typeof entryId !== 'string' || !entryId.trim())) {
+        throw new Error('entryId 必须是非空字符串');
+      }
+      let target = { category, document };
+      if (!category) {
+        const documents = await memoryDocuments();
+        if (documents.length !== 1) {
+          return { status: documents.length ? 'select_document' : 'no_document', documents };
+        }
+        [target] = documents;
+      }
+      if (getTypeForFolderPath(getRoot(), folderOf(target.category, target.document)).id !== 'project-memory') {
+        throw new Error('目标必须是项目记忆文档');
+      }
+
+      const fields = {};
+      for (const key of ['title', 'content', 'type', 'tags']) {
+        if (args[key] === undefined) continue;
+        if (typeof args[key] !== 'string') throw new Error(`${key} 必须是字符串`);
+        fields[key] = args[key];
+      }
+      const result = await service.patchEntry(target.category, target.document, {
+        operation: entryId ? 'update' : 'insert',
+        entryId,
+        expectHash,
+        fields,
+      }, { checkSimilar: allowSimilar !== true });
+      return {
+        ...target,
+        ...result,
+        status: result.status || (entryId ? 'updated' : 'inserted'),
+      };
+    },
+
     async getFileView() {
       const root = getRoot();
       const tree = await files.listFolders(root);
@@ -315,7 +505,7 @@ function createWorkspaceService(getRootDir, options = {}) {
       const root = getRoot();
 
       if (!document) {
-        const folder = folderOf(category);
+        const folder = await categoryFolder(category);
         const { state, ...caps } = getCapabilities(root, folder);
         const info = {
           category: categoryKey(category),
@@ -331,7 +521,7 @@ function createWorkspaceService(getRootDir, options = {}) {
           updatedAt: '',
           versions: [],
         };
-        return options.verbose === true ? info : briefInfo(info);
+        return describeInfo(info, options.verbose === true);
       }
 
       const {
@@ -342,6 +532,19 @@ function createWorkspaceService(getRootDir, options = {}) {
         status,
       } = await versionState(category, document);
       const caps = getCapabilities(rootDir, folder, status);
+      if (options.verbose !== true) {
+        const config = getEntryConfig(caps.typeId);
+        const info = {
+          ...caps, category: categoryKey(category), document: safeName(document, '文档'),
+          latestVersion: max.version, ...(await fileTimes(max.filePath)),
+          commentCount: await files.countComments(rootDir, max.filePath),
+        };
+        if (config) {
+          const content = await files.readMarkdownText(rootDir, max.filePath);
+          info.entryCount = countEntries(content, config);
+        }
+        return describeInfo(info, false);
+      }
       const commentCounts = await files.countCommentsForFiles(
         rootDir,
         versions.map((item) => item.filePath)
@@ -388,13 +591,12 @@ function createWorkspaceService(getRootDir, options = {}) {
         if (config) info.entryCount = countEntries(latestContent, config);
       }
 
-      if (options.verbose === true) return info;
-
-      return briefInfo(info);
+      return describeInfo(info, true);
     },
 
     getTypeInfo(category, document) {
-      return getTypeInfoByCategory(category, document);
+      const [topLevel, child] = categoryPath(category);
+      return getTypeInfoByCategory(topLevel, child ?? document);
     },
 
     async getOutline(category, document, version) {
@@ -462,14 +664,15 @@ function createWorkspaceService(getRootDir, options = {}) {
       const root = getRoot();
       const categoryName = categoryKey(category);
       const fileName = safeName(name, '文件名称');
-      const caps = getCapabilities(root, folderOf(category));
+      const folder = await categoryFolder(category);
+      const caps = getCapabilities(root, folder);
       if (caps.capabilities?.createFile === false) {
         throw new Error('当前目录不支持新增文件');
       }
-      requireCapability(root, folderOf(category), 'edit');
+      requireCapability(root, folder, 'edit');
       const result = await files.createMarkdown(
         root,
-        folderOf(category),
+        folder,
         fileName
       );
 
@@ -490,12 +693,13 @@ function createWorkspaceService(getRootDir, options = {}) {
     async createDirectory(category, name) {
       const root = getRoot();
       const categoryName = categoryKey(category);
-      const folder = folderOf(category);
+      const folder = await categoryFolder(category);
       const caps = getCapabilities(root, folder);
       if (caps.capabilities?.createFile === false) {
         throw new Error('当前目录不支持新增目录');
       }
       requireCapability(root, folder, 'edit');
+      requireCapability(root, folder, 'createDirectory');
       const result = await files.createDirectory(
         root,
         folder,
@@ -568,6 +772,19 @@ function createWorkspaceService(getRootDir, options = {}) {
         }
         similar = similarEntries(data.raw, fields.title, config);
         result = insertEntry(data.raw, fields, config);
+        if (options.checkSimilar && similar.length > 0) {
+          return {
+            status: 'similar_entries',
+            similar: similar.map((match) => {
+              const entry = findEntryView(data.raw, match.id, config);
+              return {
+                ...match,
+                hash: entry.hash,
+                preview: String(entry.fields.content ?? '').slice(0, 200),
+              };
+            }),
+          };
+        }
       } else if (operation === 'delete') {
         if (!args.entryId) throw new Error('缺少 entryId');
         assertEntryHash(data.raw, args.entryId, args.expectHash, config);
@@ -798,19 +1015,27 @@ function createWorkspaceService(getRootDir, options = {}) {
     },
 
     async addComment(category, document, args = {}) {
-      const { root, folder, target, status } = await versionState(
+      const { root, folder, target, max, status } = await versionState(
         category,
         document,
         args.version
       );
-      requireCapability(root, folder, 'comment');
-      requireStateCapability(
-        root,
-        folder,
-        status,
-        'canAddComment',
-        '当前状态不可添加评论'
-      );
+      const caps = requireCapability(root, folder, 'comment', status);
+      if (!caps.state.canAddComment) {
+        const allowedStatuses = getTypeForFolderPath(root, folder).rules.addComment;
+        const recovery = { tool: 'get_info', currentStatus: status, allowedStatuses };
+        if (target.version === max.version && caps.state.mcpCanSetStatus &&
+            caps.mcpTools.includes('set_status') && caps.mcpStatusTo.includes('review') &&
+            allowedStatuses.includes('review') && canTransitionStatus(status, 'review')) {
+          recovery.optionalTransition = {
+            when: '仅当本次任务已授权将该文档送审时使用。',
+            tool: 'set_status', arguments: { category, document, status: 'review' },
+          };
+        }
+        throw Object.assign(new Error(`当前状态 ${status} 不可添加评论；允许评论的状态为 ${allowedStatuses.join('、')}。`), {
+          code: 'STATE_NOT_ALLOWED', recovery,
+        });
+      }
 
       const lineNumber = Math.trunc(Number(args.line));
       const text = typeof args.text === 'string' ? args.text.trim() : '';
@@ -1173,6 +1398,7 @@ function createWorkspaceService(getRootDir, options = {}) {
     'createFile',
     'createDirectory',
     'patchEntry',
+    'saveMemory',
     'patchSource',
     'iterateDocument',
     'addComment',

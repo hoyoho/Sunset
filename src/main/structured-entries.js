@@ -180,6 +180,21 @@ function entrySummaries(content, config) {
   );
 }
 
+function entryLocations(content, config) {
+  const locations = parseEntries(content).map((entry) => ({
+    id: entryIdOf(entry, config),
+    line: entry.line,
+    endLine: entry.endIndex,
+  }));
+  const seen = new Set();
+  const ambiguous = new Set();
+  for (const { id } of locations) {
+    if (seen.has(id)) ambiguous.add(id);
+    seen.add(id);
+  }
+  return locations.filter(({ id }) => id && !ambiguous.has(id));
+}
+
 // 详情：骨架 + 完整字段。
 function entriesView(content, config) {
   const { lines, entries } = parseDocument(content);
@@ -439,19 +454,19 @@ function diceCoefficient(left, right) {
 // 插入前的查重安全网：标题相似度够高才返回，避免模型重复写同一条记忆。
 function similarEntries(content, title, config, limit = 3) {
   const target = normalizeTitle(title);
-  if (target.length < 2) return [];
+  if (!target) return [];
 
   const targetGrams = bigrams(target);
 
   return addressableEntries(parseEntries(content), config)
-    .map((entry) => ({
-      id: entryIdOf(entry, config),
-      title: entry.title,
-      score: diceCoefficient(
-        targetGrams,
-        bigrams(normalizeTitle(entry.title))
-      ),
-    }))
+    .map((entry) => {
+      const title = normalizeTitle(entry.title);
+      return {
+        id: entryIdOf(entry, config),
+        title: entry.title,
+        score: title === target ? 1 : diceCoefficient(targetGrams, bigrams(title)),
+      };
+    })
     .filter((item) => item.score >= SIMILAR_TITLE_THRESHOLD)
     .sort((left, right) => right.score - left.score)
     .slice(0, limit)
@@ -487,6 +502,7 @@ module.exports = {
   entryIdOf,
   entriesView,
   entrySummaries,
+  entryLocations,
   countEntries,
   findEntry,
   findEntryView,

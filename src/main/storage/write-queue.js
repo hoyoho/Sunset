@@ -24,7 +24,7 @@ function createTimeoutController(timeoutMs) {
       timer = null;
       settled = true;
       timedOut = true;
-      rejectTimeout(new Error('写操作超时'));
+      rejectTimeout(timeoutError());
     }, remaining);
   }
 
@@ -40,7 +40,7 @@ function createTimeoutController(timeoutMs) {
     if (settled || timer) return;
     if (remaining <= 0) {
       settled = true;
-      rejectTimeout(new Error('写操作超时'));
+      rejectTimeout(timeoutError());
       return;
     }
     start();
@@ -59,6 +59,12 @@ function createTimeoutController(timeoutMs) {
   }
 
   return { promise, start, pause, resume, stop, isTimedOut };
+}
+
+function timeoutError() {
+  return Object.assign(new Error('写操作超时'), {
+    code: 'WRITE_TIMEOUT', recovery: { outcome: 'unknown', instruction: '重新读取目标，核实结果后再决定是否重试' },
+  });
 }
 
 function enqueueWrite(rootDir, operation, options = {}) {

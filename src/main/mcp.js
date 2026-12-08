@@ -20,6 +20,7 @@ const AUDITED_TOOLS = new Set([
   'write_source',
   'patch_source',
   'patch_entry',
+  'save_memory',
   'add_comment',
   'update_comment',
   'delete_comment',
@@ -124,9 +125,24 @@ const VIEW_KEY_SCHEMA = {
 function createToolDefinitions(workspace) {
   return [
     {
+      name: 'search_project',
+      description: '文档位置未知时，跨文档搜索最新版本的正文。可按 typeId 过滤。带 entryId 的命中可用 get_entries 读取完整条目；其他命中用 read_source 并将 line 作为 offset。nextOffset 可取下一页。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', minLength: 1 },
+          typeId: { type: 'string' },
+          offset: { type: 'integer', minimum: 0 },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+        },
+        required: ['query'],
+      },
+      handler: (args) => workspace.searchProject(args),
+    },
+    {
       name: 'get_file_view',
       description:
-        '查看项目资料大纲（仅名称、类型和子节点；能力与字段说明用 get_info，动作/表单等 UI 元数据用 get_info(verbose: true)）',
+        '浏览项目目录树，返回名称、类型和子节点。按内容找文档用 search_project，读取某份文档的章节目录用 get_outline。',
       inputSchema: {
         type: 'object',
         properties: {},
@@ -136,7 +152,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_info',
       description:
-        '获取目录或文档信息：类型、是否支持版本、能力、状态、字段说明（fieldGuide）。默认精简返回；verbose=true 时额外返回 actions/forms/mcpTools/版本列表等 UI 元数据。分类级查询的 state 只含 canCreateDocument',
+        '了解目标目录或最新文档的类型、状态与字段。suggestedTools 是常用操作的推荐子集。verbose=true 时 mcpTools 列出类型支持的工具，availableTools 列出针对当前目标和状态可选的操作，statusTargets 列出可切换到的新状态。调用时仍校验参数、目录内容和确认条件。详细结果还含表单与版本列表。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -155,7 +171,7 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'get_outline',
-      description: '以文件视图 + 版本号为 Key 获取大纲（标题与行号）',
+      description: '已知文档时，读取指定版本的章节标题与行号。省略 version 使用最新版本。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -173,6 +189,37 @@ function createToolDefinitions(workspace) {
           args.document,
           args.version
         ),
+    },
+    {
+      name: 'search_memory',
+      description: '查找项目记忆文档与条目。query 匹配标题、标签或正文，省略则列出条目。结果包含文档位置、条目 ID、hash 和正文预览。读取全文请用 get_entries 和 entryId。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+        },
+      },
+      handler: (args) => workspace.searchMemory(args),
+    },
+    {
+      name: 'save_memory',
+      description: '保存能指导后续任务的项目约定、已确认的设计决策或可复用的经验。先判断下次遇到什么情况会用到它；只有本轮进度、尝试过程或一次性结果时跳过写入。按主题用 search_memory 检索。同一决策有变化时读取原文，用 entryId 更新为完整的当前结论，可传 expectHash。新主题传 title 和 content。同时省略 category 和 document 时，唯一文档自动选中，多份返回候选，没有则返回 no_document。指定目标需同时提供两个字段。similar_entries 表示尚未写入，确认属于不同主题后才传 allowSimilar=true。超时先查询结果。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          category: VIEW_KEY_SCHEMA.category,
+          document: VIEW_KEY_SCHEMA.document,
+          title: { type: 'string', description: '使用后续任务能搜到的主题，如「记忆写入超时后的重试」，避免用日期或任务进度命名。' },
+          content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外。示例：记忆写入超时后，先查询目标条目；确认缺失后再重试，以免重复写入。' },
+          type: { type: 'string' },
+          tags: { type: 'string' },
+          entryId: { type: 'string' },
+          expectHash: { type: 'string' },
+          allowSimilar: { type: 'boolean', default: false },
+        },
+      },
+      handler: (args) => workspace.saveMemory(args),
     },
     {
       name: 'get_entries',
@@ -254,7 +301,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'patch_entry',
       description:
-        '结构化条目编辑。新建用 operation=insert + title + fields（不需要 entryId）；更新用 operation=update 按字段合并；追加用 operation=append（仅限有 content 字段的类型）；删除用 operation=delete（含 ## 标题行，并同步调整评论行号）。仅最大版本、编辑状态。返回只含定位信息与 changed，不回传正文；insert 若命中相似标题会返回 similar',
+        '结构化条目编辑。项目记忆的新增和更新优先用 save_memory，任务过程留在当前会话。新建用 operation=insert + title + fields（不需要 entryId）；更新用 operation=update 按字段合并；追加用 operation=append（仅限有 content 字段的类型）；删除用 operation=delete（含 ## 标题行，并同步调整评论行号）。仅最大版本、编辑状态。返回只含定位信息与 changed，不回传正文；insert 若命中相似标题会返回 similar',
       inputSchema: {
         type: 'object',
         properties: {
@@ -376,7 +423,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'search_source',
       description:
-        '在单个文档内检索关键词，返回命中行号、片段和上下文；单行默认截断到 500 字符，truncated 标记是否截断',
+        '已知文档时检索正文，可指定历史版本。返回命中行号、片段和上下文，单行默认截断到 500 字符，truncated 标记是否截断。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -434,7 +481,7 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'add_comment',
-      description: '以文件视图 + 版本号为 Key 增加评论',
+      description: '在指定版本的源码行添加评审意见。版本化文档需处于评审状态，问题跟踪文档可在可编辑状态评论。可通过 get_info 查看当前操作。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -489,7 +536,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_status',
       description:
-        '以文件视图 + 版本号为 Key 查询状态（可编辑/已基线/已陈旧/评审中）、评论数、创建时间与更新时间',
+        '查询指定版本的状态、评论数、创建和更新时间。省略 version 使用最新版本。需要字段或可执行操作时直接用 get_info。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -530,7 +577,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'write_source',
       description:
-        '以文件视图 + 版本号为 Key 写入原文（仅最大版本、编辑状态）',
+        '替换整份自由文本文档的 Markdown 正文。仅在确需全文覆盖时使用，局部修改用 patch_source。仅限最新可编辑版本。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -618,6 +665,10 @@ class McpService {
     this.workspace = options.workspace || null;
     this.audit = typeof options.audit === 'function' ? options.audit : null;
     this.tools = createToolDefinitions({
+      searchProject: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.searchProject(args);
+      },
       getFileView: () => {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.getFileView();
@@ -633,6 +684,14 @@ class McpService {
       getEntries: (category, document, options) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.getEntries(category, document, options);
+      },
+      searchMemory: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.searchMemory(args);
+      },
+      saveMemory: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.saveMemory(args);
       },
       createFile: (category, name) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
@@ -1081,6 +1140,7 @@ class McpService {
         : '2025-03-26',
       capabilities: { tools: {} },
       serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
+      instructions: 'Sunset是一套集AI记忆管理、文档管理、代码配置管理于一体的工具包。定位未知文档用 search_project，浏览目录用 get_file_view。get_info 可查看最新版本的字段和 suggestedTools。查询或核查完成后直接回答并引用文档位置。需要持久化时，评审意见用评论，已确认的需求、缺陷或用例变化更新对应条目，跨任务可复用的约定用 save_memory。仅在任务需要新版本时迭代。写入超时先读取目标确认结果。',
     };
   }
 
@@ -1153,29 +1213,36 @@ class McpService {
         if (!tool) throw new RpcError(-32602, `未知工具：${name}`);
 
         const args = params?.arguments ?? {};
-        if (!this.isToolAllowed(name, args)) {
-          const info = this.workspace?.getTypeInfo?.(args.category, args.document);
-          let hint = '';
-          if (
-            info?.editMode === 'structured' &&
-            (name === 'write_source' || name === 'patch_source')
-          ) {
-            hint =
-              '；结构化文档请用 patch_entry（新建：operation=insert + title + fields，不需要 entryId）';
-          } else if (info?.editMode === 'free-text' && name === 'patch_entry') {
-            hint = '；自由文本请用 patch_source / write_source';
-          }
-          throw new RpcError(-32602, `工具 ${name} 不适用于该目录类型${hint}`);
-        }
-
         const startedAt = Date.now();
         try {
+          const missing = (tool.inputSchema.required || []).filter((key) =>
+            args[key] === undefined || args[key] === null
+          );
+          if (missing.length) throw Object.assign(new Error(`缺少必填参数：${missing.join('、')}`), {
+            code: 'MISSING_ARGUMENT', recovery: { required: missing },
+          });
+          if (!this.isToolAllowed(name, args)) {
+            const info = this.workspace?.getTypeInfo?.(args.category, args.document);
+            let hint = '';
+            if (
+              info?.editMode === 'structured' &&
+              (name === 'write_source' || name === 'patch_source')
+            ) {
+              hint =
+                '；结构化文档请用 patch_entry（新建：operation=insert + title + fields，不需要 entryId）';
+            } else if (info?.editMode === 'free-text' && name === 'patch_entry') {
+              hint = '；自由文本请用 patch_source / write_source';
+            }
+            throw Object.assign(new Error(`工具 ${name} 不适用于该目录类型${hint}`), {
+              code: 'TOOL_NOT_ALLOWED', recovery: { tool: 'get_info', category: args.category, document: args.document },
+            });
+          }
           const result = await tool.handler(args);
           if (AUDITED_TOOLS.has(name)) {
             this.recordAudit({
               actor: 'agent',
               action: name,
-              target: auditTargetOf(args),
+              target: auditTargetOf(name === 'save_memory' && result.document ? result : args),
               result: 'success',
               detail: `durationMs=${Date.now() - startedAt}`,
             });
@@ -1200,7 +1267,13 @@ class McpService {
             content: [
               {
                 type: 'text',
-                text: String(error?.message ?? error),
+                text: JSON.stringify({
+                  code: error.code || 'E_TOOL', message: error.message,
+                  category: args.category, document: args.document,
+                  recovery: error.recovery?.tool && error.recovery.tool !== 'get_file_view'
+                    ? { category: args.category, document: args.document, ...error.recovery }
+                    : error.recovery,
+                }),
               },
             ],
             isError: true,

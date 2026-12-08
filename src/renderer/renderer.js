@@ -92,6 +92,15 @@ let showSource = false;
 let toastTimer = null;
 let folderLoadToken = 0;
 let snapshotLoadToken = 0;
+const readingPositions = new Map();
+
+function rememberReadingPosition() {
+  if (!currentSnapshot?.filePath || showSource) return;
+  const key = currentSnapshot.filePath;
+  readingPositions.delete(key);
+  readingPositions.set(key, docScrollEl.scrollTop);
+  if (readingPositions.size > 100) readingPositions.delete(readingPositions.keys().next().value);
+}
 let capabilitiesLoadToken = 0;
 let renderToken = 0;
 let creatingFile = false;
@@ -106,6 +115,7 @@ const SEARCH_SKIP_SELECTOR =
   'script, style, svg, .line-number, .mermaid-block, mjx-container';
 
 let searchOpen = false;
+let searchTrigger = null;
 let searchReplaceExpanded = false;
 let searchMatches = [];
 let searchIndex = -1;
@@ -531,7 +541,7 @@ function stepSearch(delta) {
     return;
   }
 
-  if (searchMatches.length === 0) {
+  if (searchDebounceTimer || searchMatches.length === 0) {
     runSearch({ scroll: true });
     return;
   }
@@ -548,6 +558,7 @@ function openSearch(options = {}) {
   }
 
   const wasOpen = searchOpen;
+  if (!wasOpen) searchTrigger = document.activeElement;
   searchOpen = true;
   searchPanelEl.hidden = false;
 
@@ -607,9 +618,11 @@ function closeSearch() {
   updateSearchModeAvailability();
   updateSearchReplaceAvailability();
 
-  if (sourceEditorEl) {
-    sourceEditorEl.focus();
+  if (searchPanelEl.contains(document.activeElement) || document.activeElement === document.body) {
+    const target = sourceEditorEl || (searchTrigger?.getClientRects().length ? searchTrigger : docScrollEl);
+    target.focus({ preventScroll: true });
   }
+  searchTrigger = null;
 }
 
 function buildCurrentReplacement(range, text) {
@@ -636,6 +649,7 @@ function replaceCurrentSearchMatch() {
     return;
   }
 
+  if (searchDebounceTimer) runSearch({ scroll: false });
   if (searchMatches.length === 0 || searchIndex < 0) {
     runSearch({ scroll: false });
     return;
@@ -947,6 +961,12 @@ function renderMarkdown() {
           line,
           (body) => {
             body.innerHTML = html;
+            for (const table of body.querySelectorAll('table')) {
+              const scroll = document.createElement('div');
+              scroll.className = 'markdown-table-scroll';
+              table.replaceWith(scroll);
+              scroll.append(table);
+            }
           },
           endLine
         );
@@ -1159,6 +1179,7 @@ function updateStatusSelect(status) {
 }
 
 async function refreshVersionStatus() {
+  const snapshot = currentSnapshot;
   if (!currentSnapshot || !selectedFolder || documentVersions.length === 0) {
     updateStatusSelect(null);
     return;
@@ -1180,7 +1201,7 @@ async function refreshVersionStatus() {
     status = 'baseline';
   }
 
-  updateStatusSelect(status);
+  if (snapshot === currentSnapshot) updateStatusSelect(status);
 }
 
 docStatusEl.addEventListener('change', async () => {
@@ -1274,6 +1295,7 @@ function renderSourceEditor() {
   textarea.addEventListener('input', () => {
     updateGutter();
     updateSourceDirty();
+    if (searchOpen) scheduleSearch();
   });
   textarea.addEventListener('scroll', () => {
     gutter.scrollTop = textarea.scrollTop;
@@ -1285,7 +1307,7 @@ function renderSourceEditor() {
       return;
     }
 
-    if (event.key === 'Tab') {
+    if (event.key === 'Tab' && !event.shiftKey) {
       event.preventDefault();
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
@@ -1364,7 +1386,7 @@ function askUnsavedChanges(message, options = {}) {
   unsavedDetailEl.textContent =
     options.detail || '保存后继续切换，或放弃本次修改。';
   unsavedSaveEl.textContent = options.saveLabel || '保存并继续';
-  unsavedModalEl.hidden = false;
+  window.SunsetDialogs.open(unsavedModalEl);
   unsavedCancelEl.focus();
 
   return new Promise((resolve) => {
@@ -1377,7 +1399,7 @@ function closeUnsavedDialog(choice) {
 
   const resolve = unsavedResolver;
   unsavedResolver = null;
-  unsavedModalEl.hidden = true;
+  window.SunsetDialogs.close(unsavedModalEl);
   resolve(choice);
 }
 
@@ -1479,7 +1501,9 @@ function buildTreeNodes(nodes) {
     row.dataset.path = node.path;
     if (selectedFolder && selectedFolder.path === node.path) {
       row.classList.add('active');
+      row.setAttribute('aria-current', 'page');
     }
+    if (node.children.length) row.setAttribute('aria-expanded', String(expandedPaths.has(node.path)));
 
     const caret = document.createElement('span');
     caret.className = 'tree-caret';
@@ -1496,7 +1520,15 @@ function buildTreeNodes(nodes) {
     label.textContent = node.name;
 
     row.append(caret, icon, label);
-    row.addEventListener('click', () => onFolderClick(node));
+    row.addEventListener('click', (event) => {
+      if (event.target.closest('.tree-caret') && node.children.length) {
+        if (expandedPaths.has(node.path)) expandedPaths.delete(node.path);
+        else expandedPaths.add(node.path);
+        renderTree();
+      } else {
+        onFolderClick(node);
+      }
+    });
     row.addEventListener('contextmenu', (event) => {
       if (!rootDirectory) return;
       const segments = pathSegmentsUnderRoot(node.path);
@@ -1520,6 +1552,7 @@ function buildTreeNodes(nodes) {
 }
 
 function renderTree() {
+  const focusedPath = document.activeElement.closest('.tree-row')?.dataset.path;
   window.SunsetRecords.hideMenu();
   folderTreeEl.replaceChildren();
 
@@ -1532,35 +1565,33 @@ function renderTree() {
   }
 
   folderTreeEl.append(buildTreeNodes(folderNodes));
+  if (focusedPath) folderTreeEl.querySelector(`[data-path="${CSS.escape(focusedPath)}"]`)?.focus({ preventScroll: true });
 }
 
-function plainInline(text) {
-  try {
-    const container = document.createElement('div');
-    container.innerHTML = DOMPurify.sanitize(
-      marked.parseInline(text || '')
-    );
-    return (container.textContent || '').trim();
-  } catch {
-    return String(text || '').trim();
+folderTreeEl.addEventListener('keydown', (event) => {
+  const row = event.target.closest('.tree-row');
+  if (!row || event.altKey || event.ctrlKey || event.metaKey) return;
+  const rows = [...folderTreeEl.querySelectorAll('.tree-row')];
+  const index = rows.indexOf(row);
+  let target;
+  switch (event.key) {
+    case 'ArrowDown': target = rows[index + 1]; break;
+    case 'ArrowUp': target = rows[index - 1]; break;
+    case 'Home': target = rows[0]; break;
+    case 'End': target = rows.at(-1); break;
+    case 'ArrowRight':
+      if (row.getAttribute('aria-expanded') === 'false') row.querySelector('.tree-caret').click();
+      else if (row.getAttribute('aria-expanded') === 'true') target = rows[index + 1];
+      break;
+    case 'ArrowLeft':
+      if (row.getAttribute('aria-expanded') === 'true') row.querySelector('.tree-caret').click();
+      else target = row.parentElement.parentElement.closest('.tree-node')?.querySelector('.tree-row');
+      break;
+    default: return;
   }
-}
-
-function buildOutline(source) {
-  const tokens = marked.lexer(source);
-  let line = 1;
-  const items = [];
-
-  for (const token of tokens) {
-    if (token.type === 'heading') {
-      const text = plainInline(token.text) || '(无标题)';
-      items.push({ level: token.depth, text, line });
-    }
-    line += ((token.raw ?? '').match(/\n/g) || []).length;
-  }
-
-  return items;
-}
+  event.preventDefault();
+  target?.focus();
+});
 
 function renderOutline() {
   outlineEl.replaceChildren();
@@ -1574,7 +1605,7 @@ function renderOutline() {
     return;
   }
 
-  const items = buildOutline(currentSource);
+  const items = window.sunsetMarkdown.parseOutline(currentSource);
   if (items.length === 0) {
     outlineEl.append(empty);
     return;
@@ -1592,7 +1623,11 @@ function renderOutline() {
       '--outline-level',
       String(item.level - baseLevel)
     );
-    button.addEventListener('click', () => focusLine(item.line));
+    button.addEventListener('click', () => {
+      outlineEl.querySelector('[aria-current]')?.removeAttribute('aria-current');
+      button.setAttribute('aria-current', 'location');
+      focusLine(item.line);
+    });
     outlineEl.append(button);
   }
 }
@@ -1604,6 +1639,7 @@ function setSidebarView(view) {
     const active = tab.dataset.view === view;
     tab.classList.toggle('active', active);
     tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
   }
 
   folderTreeEl.hidden = view !== 'files';
@@ -1618,6 +1654,14 @@ function setSidebarView(view) {
 
 for (const tab of sidebarTabEls) {
   tab.addEventListener('click', () => setSidebarView(tab.dataset.view));
+  tab.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? sidebarTabEls[0] : event.key === 'End'
+      ? sidebarTabEls[sidebarTabEls.length - 1] : [...sidebarTabEls].find((item) => item !== tab);
+    setSidebarView(next.dataset.view);
+    next.focus();
+  });
 }
 
 function expandPathTo(nodes, targetPath, ancestors = []) {
@@ -1667,6 +1711,7 @@ async function loadSnapshot(snapshot) {
     return;
   }
 
+  rememberReadingPosition();
   const token = ++snapshotLoadToken;
   try {
     const result = await window.sunset.readMarkdown(
@@ -1682,6 +1727,7 @@ async function loadSnapshot(snapshot) {
     commentsStore.set(snapshot.filePath, comments);
     hidePopover();
     renderMarkdown();
+    if (!showSource) docScrollEl.scrollTop = readingPositions.get(snapshot.filePath) || 0;
     renderComments();
     renderOutline();
     reportViewContext();
@@ -1701,6 +1747,8 @@ async function loadSnapshot(snapshot) {
 
 async function loadFolder(node) {
   const token = ++folderLoadToken;
+  ++snapshotLoadToken;
+  rememberReadingPosition();
 
   // 调用方（selectFolderNode）已经确认过未保存的修改，这里只做清理
   leaveSourceEditing();
@@ -1770,6 +1818,8 @@ function onFolderClick(node) {
 }
 
 function resetPreview(title, hint) {
+  ++folderLoadToken;
+  ++snapshotLoadToken;
   currentSnapshot = null;
   currentSource = '';
   documentVersions = [];
@@ -1855,8 +1905,8 @@ function renderComments() {
 
     const editable = canModifyCommentNow();
     const actions = editable
-      ? '双击或回车编辑，右键或 Delete 删除'
-      : '双击或回车编辑';
+      ? '回车定位原文，双击或 F2 编辑，右键或 Delete 删除'
+      : '点击或回车定位原文';
 
     card.append(meta, quote, text);
     card.title = actions;
@@ -1882,12 +1932,16 @@ function renderComments() {
       );
     });
     card.addEventListener('keydown', (event) => {
-      if (event.key === 'Delete') {
+      if (event.key === 'Delete' && editable) {
         event.preventDefault();
         removeComment(comment);
         return;
       }
       if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        focusLine(comment.line);
+      }
+      if (event.key === 'F2' && editable) {
         event.preventDefault();
         const rect = card.getBoundingClientRect();
         openEditPopover(
@@ -1898,6 +1952,7 @@ function renderComments() {
       }
     });
     card.addEventListener('dblclick', (event) => {
+      if (!editable) return;
       event.preventDefault();
       event.stopPropagation();
       openEditPopover(comment, event.clientX, event.clientY);
@@ -1928,9 +1983,18 @@ function findBlockByLine(line) {
 }
 
 function focusLine(line) {
+  if (sourceEditorEl) {
+    const lines = sourceEditorEl.value.split('\n');
+    const index = Math.min(Math.max(Number(line) - 1, 0), lines.length - 1);
+    const start = lines.slice(0, index).reduce((offset, text) => offset + text.length + 1, 0);
+    sourceEditorEl.focus({ preventScroll: true });
+    sourceEditorEl.setSelectionRange(start, start);
+    scrollSourceToRange({ start });
+    return;
+  }
   const block = findBlockByLine(line);
   if (!block) return;
-  block.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  block.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   block.classList.remove('flash');
   void block.offsetWidth;
   block.classList.add('flash');
@@ -2298,14 +2362,6 @@ searchInputEl.addEventListener('input', () => {
 searchInputEl.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault();
-    if (searchDebounceTimer) {
-      clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
-    if (searchMatches.length === 0) {
-      runSearch({ scroll: true });
-      return;
-    }
     stepSearch(event.shiftKey ? -1 : 1);
   } else if (event.key === 'Escape') {
     event.preventDefault();
@@ -2384,7 +2440,10 @@ commentInputEl.addEventListener('keydown', (event) => {
     event.preventDefault();
     submitComment();
   }
-  if (event.key === 'Escape') hidePopover();
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    hidePopover();
+  }
 });
 
 document.addEventListener('pointerdown', (event) => {
@@ -2395,10 +2454,31 @@ document.addEventListener('pointerdown', (event) => {
 
 window.addEventListener('resize', hidePopover);
 
-function enableSplitterDrag(splitter, applyWidth) {
+function enableSplitterDrag(splitter, property, fromRight, label) {
   let dragging = false;
+  const root = document.documentElement;
+  const defaultWidth = parseFloat(getComputedStyle(root).getPropertyValue(property));
+  function setWidth(requested) {
+    const width = Math.min(Math.max(requested, SIDE_PANE_MIN_WIDTH), SIDE_PANE_MAX_WIDTH);
+    root.style.setProperty(property, `${width}px`);
+    splitter.setAttribute('aria-valuenow', String(width));
+  }
+  splitter.tabIndex = 0;
+  splitter.title = `${label}：拖动或按左右键调整，双击恢复默认宽度`;
+  splitter.setAttribute('aria-label', label);
+  splitter.setAttribute('aria-valuemin', SIDE_PANE_MIN_WIDTH);
+  splitter.setAttribute('aria-valuemax', SIDE_PANE_MAX_WIDTH);
+  setWidth(defaultWidth);
+  splitter.addEventListener('dblclick', () => setWidth(defaultWidth));
+  splitter.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
+    event.preventDefault();
+    const delta = (event.key === 'ArrowRight' ? 16 : -16) * (fromRight ? -1 : 1);
+    setWidth(event.key === 'Home' ? defaultWidth : Number(splitter.getAttribute('aria-valuenow')) + delta);
+  });
 
   splitter.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
     dragging = true;
     splitter.setPointerCapture(event.pointerId);
     splitter.classList.add('dragging');
@@ -2406,7 +2486,7 @@ function enableSplitterDrag(splitter, applyWidth) {
 
   splitter.addEventListener('pointermove', (event) => {
     if (!dragging) return;
-    applyWidth(event.clientX);
+    setWidth(fromRight ? window.innerWidth - event.clientX : event.clientX);
   });
 
   const stopDragging = () => {
@@ -2418,21 +2498,8 @@ function enableSplitterDrag(splitter, applyWidth) {
   splitter.addEventListener('pointercancel', stopDragging);
 }
 
-enableSplitterDrag(splitterEl, (clientX) => {
-  const width = Math.min(
-    Math.max(clientX, SIDE_PANE_MIN_WIDTH),
-    SIDE_PANE_MAX_WIDTH
-  );
-  document.documentElement.style.setProperty('--sidebar-width', `${width}px`);
-});
-
-enableSplitterDrag(commentSplitterEl, (clientX) => {
-  const width = window.innerWidth - clientX;
-  document.documentElement.style.setProperty(
-    '--comment-width',
-    `${Math.min(Math.max(width, SIDE_PANE_MIN_WIDTH), SIDE_PANE_MAX_WIDTH)}px`
-  );
-});
+enableSplitterDrag(splitterEl, '--sidebar-width', false, '文件侧栏宽度');
+enableSplitterDrag(commentSplitterEl, '--comment-width', true, '评论栏宽度');
 
 function closeMenus() {
   for (const menu of menubarEl.querySelectorAll('.menu.open')) {
@@ -2529,12 +2596,12 @@ async function showNewFileDialog(parent = selectedFolder, mode = 'file') {
   newFileInputEl.value = '';
   newFileErrorEl.hidden = true;
   newFileErrorEl.textContent = '';
-  newFileModalEl.hidden = false;
+  window.SunsetDialogs.open(newFileModalEl);
   newFileInputEl.focus();
 }
 
 function hideNewFileDialog() {
-  newFileModalEl.hidden = true;
+  window.SunsetDialogs.close(newFileModalEl);
   newFileErrorEl.hidden = true;
   newFileErrorEl.textContent = '';
   newFileParent = null;
@@ -2560,7 +2627,7 @@ function showDeleteConfirm(request) {
       : '将删除该空分类目录，操作不可撤销。';
   }
 
-  confirmModalEl.hidden = false;
+  window.SunsetDialogs.open(confirmModalEl);
   confirmCancelEl.focus();
 }
 
@@ -2580,7 +2647,7 @@ function finishDeleteConfirm(confirmed) {
 
   const id = pendingConfirmId;
   pendingConfirmId = null;
-  confirmModalEl.hidden = true;
+  window.SunsetDialogs.close(confirmModalEl);
 
   if (window.sunset && window.sunset.respondConfirmDelete) {
     window.sunset.respondConfirmDelete(id, confirmed);
@@ -2605,7 +2672,7 @@ unsavedModalEl.addEventListener('pointerdown', (event) => {
 });
 
 function hideAboutModal() {
-  aboutModalEl.hidden = true;
+  window.SunsetDialogs.close(aboutModalEl);
 }
 
 async function openAbout() {
@@ -2638,7 +2705,7 @@ async function openAbout() {
 
   aboutOsEl.textContent = os;
   aboutVersionEl.textContent = `version ${info.version || '1.0.0'}`;
-  aboutModalEl.hidden = false;
+  window.SunsetDialogs.open(aboutModalEl);
   aboutCloseEl.focus();
 }
 
@@ -2648,7 +2715,7 @@ function showMcpError(message) {
 }
 
 function hideMcpModal() {
-  mcpModalEl.hidden = true;
+  window.SunsetDialogs.close(mcpModalEl);
   mcpErrorEl.hidden = true;
   mcpErrorEl.textContent = '';
 }
@@ -2665,7 +2732,7 @@ async function showMcpSettings() {
   mcpPortEl.value = '';
   mcpEnabledEl.checked = false;
   updateMcpEnabledText();
-  mcpModalEl.hidden = false;
+  window.SunsetDialogs.open(mcpModalEl);
 
   try {
     const status = await window.sunset.getMcpSettings();
@@ -2990,6 +3057,20 @@ menubarEl.addEventListener('click', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented) return;
+  const modal = window.SunsetDialogs.top();
+  if (modal) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (modal === unsavedModalEl) closeUnsavedDialog('cancel');
+      else if (modal === confirmModalEl) finishDeleteConfirm(false);
+      else if (modal === newFileModalEl) hideNewFileDialog();
+      else if (modal === mcpModalEl) hideMcpModal();
+      else if (modal === aboutModalEl) hideAboutModal();
+      else window.SunsetRecords.closeDialog();
+    }
+    return;
+  }
   const withModifier = event.ctrlKey || event.metaKey;
 
   if (withModifier && !event.altKey && event.key.toLowerCase() === 'f') {
@@ -3012,25 +3093,13 @@ document.addEventListener('keydown', (event) => {
     openDirectory();
   }
   if (event.key === 'Escape') {
-    if (unsavedResolver) {
-      event.preventDefault();
-      closeUnsavedDialog('cancel');
-      return;
-    }
     if (searchOpen) {
       event.preventDefault();
       closeSearch();
       return;
     }
-    if (pendingConfirmId !== null) {
-      finishDeleteConfirm(false);
-    }
     closeMenus();
-    hideNewFileDialog();
-    hideMcpModal();
-    hideAboutModal();
     window.SunsetRecords.hideMenu();
-    window.SunsetRecords.closeDialog();
   }
 });
 

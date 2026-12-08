@@ -17,7 +17,9 @@ async function assertWritableLatest(rootDir, target, options = {}) {
     (type.versioned !== false || options.requireNoComments === true) &&
     comments.length > 0
   ) {
-    throw new Error('文件包含评论，禁止编辑');
+    throw Object.assign(new Error('文件包含评论，禁止编辑'), {
+      code: 'DOCUMENT_HAS_COMMENTS', recovery: { tool: 'get_comments' },
+    });
   }
 
   const scan = await scanFolder(rootDir, folder);
@@ -29,7 +31,9 @@ async function assertWritableLatest(rootDir, target, options = {}) {
     !latestPath ||
     latestPath.toLowerCase() !== targetPath.toLowerCase()
   ) {
-    throw new Error('仅允许编辑最大版本');
+    throw Object.assign(new Error('仅允许编辑最大版本'), {
+      code: 'STALE_VERSION', recovery: { tool: 'get_info', latestVersion: latest?.version },
+    });
   }
 
   // GUI 源码模式允许在任意状态下保存；MCP 写入不传 ignoreStatus，仍受状态约束。
@@ -37,7 +41,9 @@ async function assertWritableLatest(rootDir, target, options = {}) {
     const stored = await database.getDocumentStatus(rootDir, folder);
     const status = stored || type.statuses?.initial || 'baseline';
     if (status !== 'editable') {
-      throw new Error('当前状态不可编辑');
+      throw Object.assign(new Error('当前状态不可编辑'), {
+        code: 'DOCUMENT_READ_ONLY', recovery: { tool: 'get_info', status },
+      });
     }
   }
 
@@ -55,10 +61,15 @@ async function writeMarkdownContent(rootDir, filePath, content, options = {}) {
   return { fileName: path.basename(target) };
 }
 
-async function readMarkdown(rootDir, filePath) {
+async function readMarkdownText(rootDir, filePath) {
   const target = resolveMarkdownPath(rootDir, filePath);
   await assertRealPathWithinRoot(rootDir, target);
-  const content = (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
+  return (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
+}
+
+async function readMarkdown(rootDir, filePath) {
+  const target = resolveMarkdownPath(rootDir, filePath);
+  const content = await readMarkdownText(rootDir, target);
   const comments = await database.getComments(rootDir, target);
   return { content, comments };
 }
@@ -75,5 +86,6 @@ module.exports = {
   assertWritableLatest,
   writeMarkdownContent,
   readMarkdown,
+  readMarkdownText,
   saveComments,
 };

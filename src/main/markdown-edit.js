@@ -24,11 +24,13 @@ function replaceExact(content, oldString, newString, replaceAll = false) {
   const source = String(content ?? '');
   const count = countOccurrences(source, oldString);
 
-  if (count === 0) throw new Error('oldString 未找到');
+  if (count === 0) throw Object.assign(new Error('oldString 未找到'), {
+    code: 'TEXT_NOT_FOUND', recovery: { tool: 'read_source' },
+  });
   if (count > 1 && replaceAll !== true) {
-    throw new Error(
-      `oldString 匹配 ${count} 处，请提供更多上下文或设置 replaceAll`
-    );
+    throw Object.assign(new Error(`oldString 匹配 ${count} 处，请提供更多上下文或设置 replaceAll`), {
+      code: 'TEXT_AMBIGUOUS', recovery: { tool: 'search_source', query: oldString },
+    });
   }
 
   if (replaceAll === true) {

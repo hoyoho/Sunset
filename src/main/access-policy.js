@@ -1,10 +1,12 @@
 const files = require('./files');
 const { getCapabilities } = require('./policy');
 
-function requireCapability(rootDir, folderPath, key) {
-  const caps = getCapabilities(rootDir, folderPath);
+function requireCapability(rootDir, folderPath, key, status) {
+  const caps = getCapabilities(rootDir, folderPath, status);
   if (!caps.capabilities || caps.capabilities[key] !== true) {
-    throw new Error('当前目录不支持该操作');
+    throw Object.assign(new Error('当前目录不支持该操作'), {
+      code: 'CAPABILITY_DENIED', recovery: { tool: 'get_info' },
+    });
   }
   return caps;
 }
@@ -27,7 +29,9 @@ function requireStateCapability(
 ) {
   const caps = getCapabilities(rootDir, folderPath, status);
   if (!caps.state || caps.state[key] !== true) {
-    throw new Error(message);
+    throw Object.assign(new Error(message), {
+      code: 'STATE_NOT_ALLOWED', recovery: { tool: 'get_info', status },
+    });
   }
   return caps;
 }

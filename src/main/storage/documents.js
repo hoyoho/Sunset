@@ -23,7 +23,12 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   });
 
   const folder = path.join(parent, base);
-  await fs.mkdir(folder, { recursive: true });
+  try {
+    await fs.mkdir(folder);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  await assertRealPathWithinRoot(rootDir, folder);
 
   const type = getTypeForFolderPath(rootDir, folderPath);
   const fileName =

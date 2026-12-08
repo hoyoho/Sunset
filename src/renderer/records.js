@@ -235,7 +235,7 @@
   }
 
   function closeDialog() {
-    recordModalEl.hidden = true;
+    window.SunsetDialogs.close(recordModalEl);
     recordFormEl.replaceChildren();
     recordInputs = new Map();
     pendingRecord = null;
@@ -359,7 +359,7 @@
     recordHintEl.textContent = `将追加到「${resolved.node.name}」的 ${resolved.target.fileName}`;
     hideError();
     renderForm(schema, action.defaults || {});
-    recordModalEl.hidden = false;
+    window.SunsetDialogs.open(recordModalEl);
   }
 
   async function openMemoryDialog(node, entry) {
@@ -410,7 +410,7 @@
         ? { title: entry.title, ...(entry.fields || {}) }
         : {}
     );
-    recordModalEl.hidden = false;
+    window.SunsetDialogs.open(recordModalEl);
   }
 
   async function reloadNode(node) {

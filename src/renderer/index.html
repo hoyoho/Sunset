@@ -279,7 +279,7 @@
               </div>
             </div>
           </div>
-          <div class="doc-scroll" id="doc-scroll">
+          <div class="doc-scroll" id="doc-scroll" tabindex="-1" aria-label="文档正文" role="region">
             <article class="markdown" id="markdown"></article>
           </div>
         </section>
@@ -404,7 +404,7 @@
       </div>
     </div>
 
-    <div class="toast" id="toast" hidden></div>
+    <div class="toast" id="toast" role="status" hidden></div>
 
     <div class="comment-popover" id="comment-popover" hidden>
       <p class="popover-meta" id="popover-meta"></p>
@@ -439,8 +439,10 @@
     <script src="vendor/mathjax/tex-svg.js"></script>
     <script src="vendor/mermaid/mermaid.min.js"></script>
     <script src="vendor/marked.umd.js"></script>
+    <script src="../main/memory.js"></script>
     <script src="vendor/purify.min.js"></script>
     <script src="theme.js"></script>
+    <script src="dialogs.js"></script>
     <script src="records.js"></script>
     <script src="search.js"></script>
     <script src="zoom.js"></script>

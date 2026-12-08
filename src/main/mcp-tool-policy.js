@@ -54,6 +54,8 @@ const ISSUE_MCP_TOOLS = NON_VERSIONED_STRUCTURED_MCP_TOOLS.filter(
 
 const MEMORY_MCP_TOOLS = [
   ...DIRECTORY_MCP_TOOLS,
+  'search_memory',
+  'save_memory',
   'create_file',
   'create_directory',
   'read_source',
