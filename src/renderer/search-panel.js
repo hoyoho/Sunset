@@ -1,7 +1,7 @@
 (function () {
   const SEARCH_MAX_MATCHES = 3000;
   const SEARCH_SKIP_SELECTOR =
-    'script, style, svg, .line-number, .mermaid-block, mjx-container';
+    'script, style, svg, .line-number, .mermaid-block, .katex';
 
   const searchPanelEl = document.getElementById('search-panel');
   const searchInputEl = document.getElementById('search-input');
@@ -24,6 +24,7 @@
   let searchTrigger = null;
   let searchReplaceExpanded = false;
   let searchMatches = [];
+  let searchTotal = 0;
   let searchIndex = -1;
   let searchMatchKind = 'preview';
   let searchDebounceTimer = null;
@@ -33,12 +34,12 @@
     regex: false,
   };
 
-  function isSearchSourceMode() {
-    return Boolean(deps?.isEditingSource() && deps?.getSourceEditor());
+  function getEditor() {
+    return deps?.getActiveEditor?.() || null;
   }
 
   function updateSearchReplaceAvailability() {
-    const enabled = Boolean(deps?.canReplaceSource()) && searchMatches.length > 0;
+    const enabled = Boolean(deps?.canReplaceSource()) && searchTotal > 0;
     searchReplaceEl.disabled = !enabled;
     searchReplaceAllEl.disabled = !enabled;
   }
@@ -66,13 +67,18 @@
       return;
     }
 
-    const total = searchMatches.length;
+    const total = searchTotal;
     const current = searchIndex >= 0 ? searchIndex + 1 : 0;
     searchStatusEl.textContent = `${current}/${total}`;
     searchStatusEl.classList.toggle('error', total === 0);
   }
 
   function clearHighlights() {
+    const editor = getEditor();
+    if (editor && typeof editor.clearSearch === 'function') {
+      editor.clearSearch();
+    }
+
     const markdownEl = deps?.markdownEl;
     if (!markdownEl) return;
 
@@ -141,24 +147,12 @@
     return marks;
   }
 
-  function scrollSourceToRange(range) {
-    const editor = deps?.getSourceEditor();
-    if (!editor) return;
-
-    const value = editor.value;
-    const lineIndex = value.slice(0, range.start).split('\n').length - 1;
-    const style = getComputedStyle(editor);
-    const lineHeight = parseFloat(style.lineHeight) || 24;
-    const target = lineIndex * lineHeight - editor.clientHeight / 2 + lineHeight;
-    editor.scrollTop = Math.max(0, target);
-  }
-
   function focusSearchMatch(index, options = {}) {
     const { scroll = true } = options;
-    if (searchMatches.length === 0) return;
+    if (searchTotal === 0) return;
 
-    searchIndex = Math.max(0, Math.min(index, searchMatches.length - 1));
-    const editor = deps?.getSourceEditor();
+    searchIndex = Math.max(0, Math.min(index, searchTotal - 1));
+    const editor = getEditor();
 
     if (searchMatchKind === 'preview') {
       for (let i = 0; i < searchMatches.length; i += 1) {
@@ -168,16 +162,22 @@
         );
       }
 
-      if (scroll) {
+      if (scroll && searchMatches[searchIndex]) {
         searchMatches[searchIndex].scrollIntoView({
           block: 'center',
           inline: 'nearest',
         });
       }
-    } else if (editor) {
+    } else if (searchMatchKind === 'source' && editor?.kind === 'source') {
       const range = searchMatches[searchIndex];
-      editor.setSelectionRange(range.start, range.end);
-      if (scroll) scrollSourceToRange(range);
+      editor.setSearchDecorations(searchMatches, searchIndex);
+      if (range) {
+        editor.setSelectionRange(range.start, range.end, { scroll });
+      }
+    } else if (searchMatchKind === 'wysiwyg' && editor?.kind === 'wysiwyg') {
+      const result = editor.focusMatch(searchIndex, { scroll });
+      searchTotal = result.total;
+      searchIndex = result.index;
     }
 
     updateSearchStatus();
@@ -198,9 +198,16 @@
 
     const query = searchInputEl.value;
     const previousIndex = keepIndex ? searchIndex : -1;
+    const editor = getEditor();
 
     searchMatches = [];
-    searchMatchKind = isSearchSourceMode() ? 'source' : 'preview';
+    searchTotal = 0;
+    searchMatchKind =
+      editor?.kind === 'source'
+        ? 'source'
+        : editor?.kind === 'wysiwyg'
+          ? 'wysiwyg'
+          : 'preview';
     updateAvailability();
 
     if (!query) {
@@ -227,18 +234,31 @@
       return;
     }
 
-    const editor = deps?.getSourceEditor();
-    if (searchMatchKind === 'source' && editor) {
+    if (searchMatchKind === 'source' && editor?.kind === 'source') {
       searchMatches = window.SunsetSearch.findRanges(
-        editor.value,
+        editor.getValue(),
         regex,
         SEARCH_MAX_MATCHES
       );
+      searchTotal = searchMatches.length;
+    } else if (searchMatchKind === 'wysiwyg' && editor?.kind === 'wysiwyg') {
+      const targetIndex = previousIndex >= 0 ? previousIndex : 0;
+      const result = editor.search(regex, {
+        keepIndex,
+        activeIndex: targetIndex,
+        scroll,
+      });
+      searchTotal = result.total;
+      searchIndex = result.index;
+      updateSearchStatus();
+      updateSearchReplaceAvailability();
+      return;
     } else {
       searchMatches = highlightPreviewMatches(regex);
+      searchTotal = searchMatches.length;
     }
 
-    if (searchMatches.length === 0) {
+    if (searchTotal === 0) {
       searchIndex = -1;
       updateSearchStatus();
       updateSearchReplaceAvailability();
@@ -247,7 +267,7 @@
 
     const nextIndex =
       previousIndex >= 0
-        ? Math.min(previousIndex, searchMatches.length - 1)
+        ? Math.min(previousIndex, searchTotal - 1)
         : 0;
 
     focusSearchMatch(nextIndex, { scroll });
@@ -272,12 +292,12 @@
       return;
     }
 
-    if (searchDebounceTimer || searchMatches.length === 0) {
+    if (searchDebounceTimer || searchTotal === 0) {
       runSearch({ scroll: true });
       return;
     }
 
-    const total = searchMatches.length;
+    const total = searchTotal;
     const next = (searchIndex + delta + total) % total;
     focusSearchMatch(next, { scroll: true });
   }
@@ -293,29 +313,23 @@
     searchOpen = true;
     searchPanelEl.hidden = false;
 
-    const editor = deps.getSourceEditor();
+    const editor = getEditor();
     if (typeof options.query === 'string') {
       searchInputEl.value = options.query;
     } else if (!wasOpen) {
-      const selection = window.getSelection();
-      const selected = selection ? selection.toString().trim() : '';
-      if (
-        selected &&
-        selected.length <= 200 &&
-        selection.anchorNode &&
-        deps.markdownEl.contains(selection.anchorNode)
-      ) {
-        searchInputEl.value = selected;
-      } else if (
-        editor &&
-        document.activeElement === editor &&
-        editor.selectionEnd > editor.selectionStart
-      ) {
-        const sourceSelection = editor.value
-          .slice(editor.selectionStart, editor.selectionEnd)
-          .trim();
-        if (sourceSelection && sourceSelection.length <= 200) {
-          searchInputEl.value = sourceSelection;
+      const editorSelected = editor?.getSelectedText?.().trim() || '';
+      if (editorSelected && editorSelected.length <= 200) {
+        searchInputEl.value = editorSelected;
+      } else {
+        const selection = window.getSelection();
+        const selected = selection ? selection.toString().trim() : '';
+        if (
+          selected &&
+          selected.length <= 200 &&
+          selection.anchorNode &&
+          deps.markdownEl.contains(selection.anchorNode)
+        ) {
+          searchInputEl.value = selected;
         }
       }
     }
@@ -337,6 +351,7 @@
     searchOpen = false;
     searchReplaceExpanded = false;
     searchMatches = [];
+    searchTotal = 0;
     searchIndex = -1;
     searchMatchKind = 'preview';
   }
@@ -354,18 +369,21 @@
       searchPanelEl.contains(document.activeElement) ||
       document.activeElement === document.body
     ) {
-      const editor = deps?.getSourceEditor();
-      const target =
-        editor ||
-        (searchTrigger?.getClientRects().length
-          ? searchTrigger
-          : deps?.docScrollEl);
-      target?.focus({ preventScroll: true });
+      const editor = getEditor();
+      if (editor) {
+        editor.focus();
+      } else {
+        const target =
+          searchTrigger?.getClientRects?.().length
+            ? searchTrigger
+            : deps?.docScrollEl;
+        target?.focus({ preventScroll: true });
+      }
     }
     searchTrigger = null;
   }
 
-  function buildCurrentReplacement(range, text) {
+  function buildReplacementForSlice(slice) {
     const raw = searchReplaceInputEl.value;
     if (!searchOptions.regex) return raw;
 
@@ -377,7 +395,6 @@
     }
     if (!regex) return null;
 
-    const slice = text.slice(range.start, range.end);
     const flags = regex.flags.replace('g', '');
     const single = new RegExp(`^(?:${regex.source})$`, flags);
     return slice.replace(single, raw);
@@ -390,24 +407,33 @@
     }
 
     if (searchDebounceTimer) runSearch({ scroll: false });
-    if (searchMatches.length === 0 || searchIndex < 0) {
+    if (searchTotal === 0 || searchIndex < 0) {
       runSearch({ scroll: false });
       return;
     }
 
-    const editor = deps.getSourceEditor();
+    const editor = getEditor();
     if (!editor) return;
 
-    const range = searchMatches[searchIndex];
-    const text = editor.value;
-    const replacement = buildCurrentReplacement(range, text);
-    if (replacement === null) return;
-
-    editor.value =
-      text.slice(0, range.start) + replacement + text.slice(range.end);
-    editor.dispatchEvent(new Event('input'));
-    runSearch({ keepIndex: true, scroll: false });
-    searchReplaceInputEl.focus();
+    if (editor.kind === 'source') {
+      const range = searchMatches[searchIndex];
+      if (!range) return;
+      const text = editor.getValue();
+      const slice = text.slice(range.start, range.end);
+      const replacement = buildReplacementForSlice(slice);
+      if (replacement === null) return;
+      editor.replaceRange(range.start, range.end, replacement);
+      runSearch({ keepIndex: true, scroll: false });
+      searchReplaceInputEl.focus();
+    } else if (editor.kind === 'wysiwyg') {
+      const replaced = editor.replaceCurrent((matchedText) =>
+        buildReplacementForSlice(matchedText)
+      );
+      if (replaced) {
+        runSearch({ keepIndex: true, scroll: false });
+      }
+      searchReplaceInputEl.focus();
+    }
   }
 
   function replaceAllSearchMatches() {
@@ -428,26 +454,36 @@
     }
     if (!regex) return;
 
-    const editor = deps.getSourceEditor();
+    const editor = getEditor();
     if (!editor) return;
 
-    const text = editor.value;
-    const ranges = window.SunsetSearch.findRanges(text, regex, Infinity);
-    if (ranges.length === 0) return;
+    if (editor.kind === 'source') {
+      const text = editor.getValue();
+      const ranges = window.SunsetSearch.findRanges(text, regex, Infinity);
+      if (ranges.length === 0) return;
 
-    const next = window.SunsetSearch.replaceAll(
-      text,
-      regex,
-      searchReplaceInputEl.value,
-      { literal: !searchOptions.regex }
-    );
-    if (next === text) return;
+      const next = window.SunsetSearch.replaceAll(
+        text,
+        regex,
+        searchReplaceInputEl.value,
+        { literal: !searchOptions.regex }
+      );
+      if (next === text) return;
 
-    editor.value = next;
-    editor.dispatchEvent(new Event('input'));
-    runSearch({ scroll: false });
-    deps.showToast(`已替换 ${ranges.length} 处`);
-    searchReplaceInputEl.focus();
+      editor.replaceAllText(next);
+      runSearch({ scroll: false });
+      deps.showToast(`已替换 ${ranges.length} 处`);
+      searchReplaceInputEl.focus();
+    } else if (editor.kind === 'wysiwyg') {
+      const count = editor.replaceAll(regex, searchReplaceInputEl.value, {
+        literal: !searchOptions.regex,
+      });
+      if (count > 0) {
+        runSearch({ scroll: false });
+        deps.showToast(`已替换 ${count} 处`);
+      }
+      searchReplaceInputEl.focus();
+    }
   }
 
   function bindSearchOption(button, key) {

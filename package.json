@@ -20,6 +20,7 @@
     },
     "files": [
       "src/**/*",
+      "!src/editor-bundle/**",
       "assets/**/*",
       "package.json"
     ],
@@ -52,10 +53,32 @@
     }
   },
   "devDependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/language-data": "^6.5.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/highlight": "^1.2.5",
     "electron": "^45.0.0",
     "electron-builder": "^26.18.0",
-    "mathjax": "^3.2.2",
-    "mermaid": "^12.3.0"
+    "esbuild": "^0.28.2",
+    "katex": "^0.19.1",
+    "markdown-it": "^15.0.3",
+    "mermaid": "^12.3.0",
+    "prosemirror-commands": "^1.7.2",
+    "prosemirror-dropcursor": "^1.8.4",
+    "prosemirror-gapcursor": "^1.4.1",
+    "prosemirror-history": "^1.5.3",
+    "prosemirror-inputrules": "^1.7.0",
+    "prosemirror-keymap": "^1.2.3",
+    "prosemirror-markdown": "^1.14.1",
+    "prosemirror-model": "^1.25.13",
+    "prosemirror-schema-list": "^1.6.1",
+    "prosemirror-state": "^1.4.4",
+    "prosemirror-tables": "^1.8.5",
+    "prosemirror-transform": "^1.12.8",
+    "prosemirror-view": "^1.44.3"
   },
   "dependencies": {
     "dompurify": "^3.4.17",

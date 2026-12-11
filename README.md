@@ -42,7 +42,7 @@ npm start
 # 运行单元测试与集成测试（node --test）
 npm test
 
-# 验证 Markdown / MathJax / Mermaid 预览渲染与布局
+# 验证 Markdown / KaTeX / Mermaid 预览渲染与布局
 npx electron scripts/check-markdown-preview.cjs
 
 # 构建 Windows 安装包与便携版（输出至 dist/）

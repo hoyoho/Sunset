@@ -17,8 +17,8 @@ const source = [
 function inspectPreview() {
   const root = document.querySelector('#markdown');
   const selectors = ['h1','h2','strong','em','del','p code','a','blockquote','ul ul',
-    'input:checked','ol','pre code.language-js','mjx-container:not([display]) svg',
-    'mjx-container[display] svg','.mermaid-block svg','hr'];
+    'input:checked','ol','pre code.language-js','.katex',
+    '.katex-display .katex','.mermaid-block svg','hr'];
   const [field, wide] = root.querySelectorAll('.markdown-table-scroll');
   return {
     viewport: innerWidth,

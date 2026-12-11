@@ -1,0 +1,483 @@
+import MarkdownIt from 'markdown-it';
+import {
+  MarkdownParser,
+  MarkdownSerializer,
+  defaultMarkdownSerializer,
+} from 'prosemirror-markdown';
+import { editorSchema } from './schema.js';
+
+function brTagPlugin(md) {
+  md.inline.ruler.before('html_inline', 'br_tag', (state, silent) => {
+    if (state.src.charCodeAt(state.pos) !== 0x3c) return false;
+    const slice = state.src.slice(state.pos, state.posMax);
+    const match = slice.match(/^<br\s*\/?>/i);
+    if (!match) return false;
+
+    if (!silent) {
+      state.push('hardbreak', 'br', 0);
+    }
+
+    state.pos += match[0].length;
+    return true;
+  });
+}
+
+function mathInlinePlugin(md) {
+  md.inline.ruler.after('escape', 'math_inline', (state, silent) => {
+    const start = state.pos;
+    if (state.src.charCodeAt(start) !== 0x24) return false;
+    if (state.src.charCodeAt(start + 1) === 0x24) return false;
+
+    const afterOpen = state.src.charCodeAt(start + 1);
+    if (afterOpen === 0x20 || afterOpen === 0x09 || Number.isNaN(afterOpen)) return false;
+
+    let pos = start + 1;
+    let found = -1;
+    while (pos < state.posMax) {
+      const ch = state.src.charCodeAt(pos);
+      if (ch === 0x5c) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 0x0a) return false;
+      if (ch === 0x24) {
+        const prev = state.src.charCodeAt(pos - 1);
+        if (prev !== 0x20 && prev !== 0x09) {
+          found = pos;
+          break;
+        }
+      }
+      pos++;
+    }
+
+    if (found === -1) return false;
+    const content = state.src.slice(start + 1, found);
+    if (!content.trim()) return false;
+
+    if (!silent) {
+      const token = state.push('math_inline', 'math', 0);
+      token.markup = '$';
+      token.content = content;
+    }
+
+    state.pos = found + 1;
+    return true;
+  });
+}
+
+function mathBlockPlugin(md) {
+  md.block.ruler.before(
+    'fence',
+    'math_block',
+    (state, startLine, endLine, silent) => {
+      let pos = state.bMarks[startLine] + state.tShift[startLine];
+      let max = state.eMarks[startLine];
+
+      if (pos + 2 > max) return false;
+      if (state.src.slice(pos, pos + 2) !== '$$') return false;
+
+      const firstLineRest = state.src.slice(pos + 2, max).trim();
+      if (firstLineRest.endsWith('$$') && firstLineRest.length >= 2) {
+        if (silent) return true;
+        const token = state.push('math_block', 'math', 0);
+        token.block = true;
+        token.markup = '$$';
+        token.content = firstLineRest.slice(0, -2).trim();
+        token.map = [startLine, startLine + 1];
+        state.line = startLine + 1;
+        return true;
+      }
+
+      if (firstLineRest.length > 0) return false;
+
+      let nextLine = startLine;
+      let closed = false;
+      while (++nextLine < endLine) {
+        pos = state.bMarks[nextLine] + state.tShift[nextLine];
+        max = state.eMarks[nextLine];
+        if (pos < max && state.sCount[nextLine] < state.blkIndent) break;
+        const lineText = state.src.slice(pos, max).trim();
+        if (lineText === '$$') {
+          closed = true;
+          break;
+        }
+      }
+
+      if (!closed) return false;
+      if (silent) return true;
+
+      const contentLines = [];
+      for (let line = startLine + 1; line < nextLine; line++) {
+        const lineStart = state.bMarks[line] + Math.min(state.tShift[line], state.blkIndent);
+        const lineEnd = state.eMarks[line];
+        contentLines.push(state.src.slice(lineStart, lineEnd));
+      }
+
+      const token = state.push('math_block', 'math', 0);
+      token.block = true;
+      token.markup = '$$';
+      token.content = contentLines.join('\n');
+      token.map = [startLine, nextLine + 1];
+      state.line = nextLine + 1;
+      return true;
+    },
+    { alt: ['paragraph', 'reference', 'blockquote', 'list'] },
+  );
+}
+
+function findMatchingClose(tokens, openIndex, openType, closeType) {
+  let depth = 0;
+  for (let i = openIndex; i < tokens.length; i++) {
+    if (tokens[i].type === openType) depth++;
+    else if (tokens[i].type === closeType) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function getTaskItemState(tokens, liOpenIndex, liCloseIndex) {
+  for (let i = liOpenIndex + 1; i < liCloseIndex; i++) {
+    if (tokens[i].type === 'inline' && tokens[i].children && tokens[i].children.length > 0) {
+      const firstChild = tokens[i].children[0];
+      if (firstChild.type === 'text') {
+        const match = firstChild.content.match(/^\[([ xX])\]\s(.*)$/s);
+        if (match) {
+          return { isTask: true, checked: match[1].toLowerCase() === 'x', inlineTokenIndex: i };
+        }
+        const emptyMatch = firstChild.content.match(/^\[([ xX])\]$/);
+        if (emptyMatch) {
+          return { isTask: true, checked: emptyMatch[1].toLowerCase() === 'x', inlineTokenIndex: i };
+        }
+      }
+      return { isTask: false, checked: false, inlineTokenIndex: -1 };
+    }
+    if (tokens[i].type === 'list_item_open') break;
+  }
+  return { isTask: false, checked: false, inlineTokenIndex: -1 };
+}
+
+function taskListPlugin(md) {
+  md.core.ruler.after('inline', 'sunset_task_lists', (state) => {
+    const tokens = state.tokens;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== 'bullet_list_open') continue;
+      const ulClose = findMatchingClose(tokens, i, 'bullet_list_open', 'bullet_list_close');
+      if (ulClose === -1) continue;
+
+      const directItems = [];
+      let j = i + 1;
+      while (j < ulClose) {
+        if (tokens[j].type === 'list_item_open') {
+          const liClose = findMatchingClose(tokens, j, 'list_item_open', 'list_item_close');
+          if (liClose === -1) break;
+          const info = getTaskItemState(tokens, j, liClose);
+          directItems.push({
+            open: j,
+            close: liClose,
+            isTask: info.isTask,
+            checked: info.checked,
+            inlineIdx: info.inlineTokenIndex,
+          });
+          j = liClose + 1;
+        } else {
+          j++;
+        }
+      }
+
+      if (directItems.length === 0 || !directItems.every((item) => item.isTask)) continue;
+
+      tokens[i].type = 'task_list_open';
+      tokens[i].tag = 'ul';
+      tokens[ulClose].type = 'task_list_close';
+      tokens[ulClose].tag = 'ul';
+
+      for (const item of directItems) {
+        tokens[item.open].type = 'task_item_open';
+        tokens[item.open].attrSet('data-checked', String(item.checked));
+        tokens[item.close].type = 'task_item_close';
+        if (item.inlineIdx !== -1) {
+          const inlineTok = tokens[item.inlineIdx];
+          const firstChild = inlineTok.children[0];
+          firstChild.content = firstChild.content.replace(/^\[([ xX])\]\s?/, '');
+          inlineTok.content = inlineTok.content.replace(/^\[([ xX])\]\s?/, '');
+        }
+      }
+    }
+  });
+}
+
+function listIsTight(tokens, i) {
+  while (++i < tokens.length) {
+    if (tokens[i].type !== 'list_item_open' && tokens[i].type !== 'task_item_open') {
+      return Boolean(tokens[i].hidden);
+    }
+  }
+  return false;
+}
+
+function getCellAlignment(tok) {
+  const style = tok.attrGet('style') || '';
+  const match = style.match(/text-align:\s*(left|center|right)/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function createTokenizer(breaks = false) {
+  const md = new MarkdownIt('default', {
+    html: false,
+    linkify: true,
+    breaks: Boolean(breaks),
+  });
+  md.use(brTagPlugin);
+  md.use(mathInlinePlugin);
+  md.use(mathBlockPlugin);
+  md.use(taskListPlugin);
+  return md;
+}
+
+const parserTokens = {
+  blockquote: { block: 'blockquote' },
+  paragraph: { block: 'paragraph' },
+  list_item: { block: 'list_item' },
+  bullet_list: {
+    block: 'bullet_list',
+    getAttrs: (_tok, tokens, i) => ({ tight: listIsTight(tokens, i) }),
+  },
+  ordered_list: {
+    block: 'ordered_list',
+    getAttrs: (tok, tokens, i) => ({
+      order: Number(tok.attrGet('start')) || 1,
+      tight: listIsTight(tokens, i),
+    }),
+  },
+  task_list: { block: 'task_list' },
+  task_item: {
+    block: 'task_item',
+    getAttrs: (tok) => ({
+      checked: tok.attrGet('data-checked') === 'true',
+    }),
+  },
+  heading: {
+    block: 'heading',
+    getAttrs: (tok) => ({ level: Number(tok.tag.slice(1)) || 1 }),
+  },
+  code_block: { block: 'code_block', noCloseToken: true },
+  fence: {
+    block: 'code_block',
+    getAttrs: (tok) => ({ params: tok.info || '' }),
+    noCloseToken: true,
+  },
+  hr: { node: 'horizontal_rule' },
+  image: {
+    node: 'image',
+    getAttrs: (tok) => ({
+      src: tok.attrGet('src') || '',
+      title: tok.attrGet('title') || null,
+      alt: (tok.children && tok.children[0] && tok.children[0].content) || null,
+    }),
+  },
+  hardbreak: { node: 'hard_break' },
+  math_block: {
+    node: 'math_block',
+    getAttrs: (tok) => ({ content: tok.content || '' }),
+  },
+  math_inline: {
+    node: 'math_inline',
+    getAttrs: (tok) => ({ content: tok.content || '' }),
+  },
+  table: { block: 'table' },
+  thead: { ignore: true },
+  tbody: { ignore: true },
+  tr: { block: 'table_row' },
+  th: {
+    block: 'table_header',
+    getAttrs: (tok) => ({ alignment: getCellAlignment(tok) }),
+  },
+  td: {
+    block: 'table_cell',
+    getAttrs: (tok) => ({ alignment: getCellAlignment(tok) }),
+  },
+  em: { mark: 'em' },
+  strong: { mark: 'strong' },
+  s: { mark: 'strike' },
+  link: {
+    mark: 'link',
+    getAttrs: (tok) => ({
+      href: tok.attrGet('href') || '',
+      title: tok.attrGet('title') || null,
+    }),
+  },
+  code_inline: { mark: 'code', noCloseToken: true },
+};
+
+export const markdownParser = new MarkdownParser(
+  editorSchema,
+  createTokenizer(false),
+  parserTokens,
+);
+
+const markdownParserWithBreaks = new MarkdownParser(
+  editorSchema,
+  createTokenizer(true),
+  {
+    ...parserTokens,
+    softbreak: { node: 'hard_break' },
+  },
+);
+
+const sharedMarks = {
+  ...defaultMarkdownSerializer.marks,
+  strike: {
+    open: '~~',
+    close: '~~',
+    mixable: true,
+    expelEnclosingWhitespace: true,
+  },
+};
+
+function serializeImageNode(state, node) {
+  const alt = state.esc(node.attrs.alt || '');
+  const src = String(node.attrs.src || '').replace(/[()]/g, '\\$&');
+  const title = node.attrs.title
+    ? ` "${String(node.attrs.title).replace(/"/g, '\\"')}"`
+    : '';
+  state.text(`![${alt}](${src}${title})`, false);
+}
+
+function serializeMathInlineNode(state, node) {
+  state.text(`$${node.attrs.content || ''}$`, false);
+}
+
+const tableCellSerializer = new MarkdownSerializer(
+  {
+    text: defaultMarkdownSerializer.nodes.text,
+    paragraph(state, node) {
+      state.renderInline(node, false);
+    },
+    hard_break(state) {
+      state.text('<br>', false);
+    },
+    image: serializeImageNode,
+    math_inline: serializeMathInlineNode,
+  },
+  sharedMarks,
+);
+
+function escapeTablePipes(text) {
+  let out = '';
+  let backslashes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\\') {
+      backslashes += 1;
+      out += ch;
+      continue;
+    }
+    if (ch === '|' && backslashes % 2 === 0) {
+      out += '\\|';
+    } else {
+      out += ch;
+    }
+    backslashes = 0;
+  }
+  return out;
+}
+
+function serializeTableCellText(cell) {
+  const para = editorSchema.nodes.paragraph.create(null, cell.content);
+  const wrapper = editorSchema.nodes.doc.create(null, para);
+  const serialized = tableCellSerializer
+    .serialize(wrapper, { tightLists: true })
+    .replace(/\r?\n/g, '<br>');
+  return escapeTablePipes(serialized);
+}
+
+function createSerializer(breaks = false) {
+  return new MarkdownSerializer(
+    {
+      ...defaultMarkdownSerializer.nodes,
+      hard_break(state, node, parent, index) {
+        for (let i = index + 1; i < parent.childCount; i++) {
+          if (parent.child(i).type !== node.type) {
+            state.text(breaks ? '\n' : '\\\n', false);
+            return;
+          }
+        }
+      },
+      bullet_list(state, node) {
+        state.renderList(node, '  ', () => '- ');
+      },
+      image: serializeImageNode,
+      task_list(state, node) {
+        state.renderList(node, '  ', () => '- ');
+      },
+      task_item(state, node) {
+        state.write(node.attrs.checked ? '[x] ' : '[ ] ');
+        state.renderContent(node);
+      },
+      math_block(state, node) {
+        state.write('$$\n');
+        state.text(node.attrs.content || '', false);
+        state.ensureNewLine();
+        state.write('$$');
+        state.closeBlock(node);
+      },
+      math_inline: serializeMathInlineNode,
+      table(state, node) {
+        const rows = [];
+        const alignments = [];
+
+        node.forEach((row, _offset, rowIndex) => {
+          const cells = [];
+          row.forEach((cell, _cellOffset, colIndex) => {
+            cells.push(serializeTableCellText(cell));
+            if (rowIndex === 0) {
+              alignments[colIndex] = cell.attrs.alignment || null;
+            }
+          });
+          rows.push(cells);
+        });
+
+        if (rows.length === 0) return;
+
+        const colCount = Math.max(...rows.map((r) => r.length));
+        const formatRow = (cells) =>
+          `| ${Array.from({ length: colCount }, (_, idx) => cells[idx] || '').join(' | ')} |`;
+
+        state.write(formatRow(rows[0]) + '\n');
+
+        const separator = Array.from({ length: colCount }, (_, idx) => {
+          const align = alignments[idx];
+          if (align === 'center') return ':---:';
+          if (align === 'right') return '---:';
+          if (align === 'left') return ':---';
+          return '---';
+        });
+        state.write(`| ${separator.join(' | ')} |\n`);
+
+        for (let r = 1; r < rows.length; r++) {
+          state.write(formatRow(rows[r]) + '\n');
+        }
+        state.closeBlock(node);
+      },
+      table_row() {},
+      table_cell() {},
+      table_header() {},
+    },
+    sharedMarks,
+  );
+}
+
+export const markdownSerializer = createSerializer(false);
+const markdownSerializerWithBreaks = createSerializer(true);
+
+export function parseMarkdownToDoc(markdown, { breaks = false } = {}) {
+  const parser = breaks ? markdownParserWithBreaks : markdownParser;
+  return parser.parse(markdown || '');
+}
+
+export function serializeDocToMarkdown(doc, { breaks = false } = {}) {
+  const serializer = breaks ? markdownSerializerWithBreaks : markdownSerializer;
+  return serializer.serialize(doc, { tightLists: true });
+}

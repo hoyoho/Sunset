@@ -1,0 +1,570 @@
+import { lift, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands';
+import { dropCursor } from 'prosemirror-dropcursor';
+import { gapCursor } from 'prosemirror-gapcursor';
+import { redo, undo } from 'prosemirror-history';
+import { liftListItem, wrapInList } from 'prosemirror-schema-list';
+import { EditorState, Plugin, PluginKey, TextSelection } from 'prosemirror-state';
+import {
+  addColumnAfter,
+  addRowAfter,
+  deleteColumn,
+  deleteRow,
+  deleteTable,
+  isInTable,
+  tableEditing,
+} from 'prosemirror-tables';
+import { Decoration, DecorationSet, EditorView } from 'prosemirror-view';
+import { createInputRulesPlugin, createKeymapPlugins } from './input-rules.js';
+import { parseMarkdownToDoc, serializeDocToMarkdown } from './markdown.js';
+import {
+  CodeBlockNodeView,
+  MathBlockNodeView,
+  MathInlineNodeView,
+  TableNodeView,
+  TaskItemNodeView,
+} from './node-views.js';
+import { editorSchema } from './schema.js';
+
+const searchPluginKey = new PluginKey('sunset-pm-search');
+const SEARCH_MAX_MATCHES = 3000;
+
+function findRegexMatchesInDoc(doc, regex) {
+  if (!regex) return [];
+  const matches = [];
+  const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`;
+
+  doc.descendants((node, pos) => {
+    if (matches.length >= SEARCH_MAX_MATCHES) return false;
+    if (!node.isTextblock) return true;
+
+    let blockText = '';
+    const posMap = [];
+    node.forEach((child, offset) => {
+      const childStart = pos + 1 + offset;
+      if (child.isText && child.text) {
+        for (let i = 0; i < child.text.length; i += 1) {
+          posMap.push(childStart + i);
+        }
+        blockText += child.text;
+      } else {
+        for (let i = 0; i < child.nodeSize; i += 1) {
+          posMap.push(-1);
+          blockText += '\uFFFC';
+        }
+      }
+    });
+
+    if (!blockText) return false;
+
+    const re = new RegExp(regex.source, flags);
+    let m;
+    while ((m = re.exec(blockText)) !== null) {
+      if (m[0].length === 0) {
+        const cp = blockText.codePointAt(re.lastIndex);
+        re.lastIndex += cp !== undefined && cp > 0xffff ? 2 : 1;
+        continue;
+      }
+      const start = m.index;
+      const end = m.index + m[0].length;
+      let crossesSentinel = false;
+      for (let i = start; i < end; i += 1) {
+        if (posMap[i] < 0) {
+          crossesSentinel = true;
+          break;
+        }
+      }
+      if (!crossesSentinel) {
+        matches.push({
+          from: posMap[start],
+          to: posMap[end - 1] + 1,
+          text: m[0],
+        });
+        if (matches.length >= SEARCH_MAX_MATCHES) break;
+      }
+    }
+
+    return false;
+  });
+
+  return matches;
+}
+
+function createSearchPlugin() {
+  return new Plugin({
+    key: searchPluginKey,
+    state: {
+      init: () => ({ regex: null, matches: [], activeIndex: -1 }),
+      apply(tr, value, _oldState, newState) {
+        const meta = tr.getMeta(searchPluginKey);
+        if (meta) {
+          const regex = meta.regex !== undefined ? meta.regex : value.regex;
+          const matches = regex ? findRegexMatchesInDoc(newState.doc, regex) : [];
+          let activeIndex = meta.activeIndex !== undefined ? meta.activeIndex : value.activeIndex;
+          if (matches.length === 0) activeIndex = -1;
+          else if (activeIndex < 0 || activeIndex >= matches.length) activeIndex = 0;
+          return { regex, matches, activeIndex };
+        }
+        if (tr.docChanged && value.regex) {
+          const matches = findRegexMatchesInDoc(newState.doc, value.regex);
+          const activeIndex =
+            matches.length > 0 ? Math.min(Math.max(value.activeIndex, 0), matches.length - 1) : -1;
+          return { regex: value.regex, matches, activeIndex };
+        }
+        return value;
+      },
+    },
+    props: {
+      decorations(state) {
+        const s = searchPluginKey.getState(state);
+        if (!s || s.matches.length === 0) return DecorationSet.empty;
+        const decos = s.matches.map((m, idx) =>
+          Decoration.inline(m.from, m.to, {
+            class: idx === s.activeIndex ? 'search-hit search-hit-current' : 'search-hit',
+          }),
+        );
+        return DecorationSet.create(state.doc, decos);
+      },
+    },
+  });
+}
+
+function isMarkActive(state, markType) {
+  if (!markType) return false;
+  const { from, $from, to, empty } = state.selection;
+  if (empty) {
+    return Boolean(markType.isInSet(state.storedMarks || $from.marks()));
+  }
+  return state.doc.rangeHasMark(from, to, markType);
+}
+
+function hasAncestor(state, nodeType) {
+  if (!nodeType) return false;
+  const { $from } = state.selection;
+  for (let d = $from.depth; d > 0; d -= 1) {
+    if ($from.node(d).type === nodeType) return true;
+  }
+  return false;
+}
+
+function computeFormatState(state) {
+  const { $from } = state.selection;
+  const { nodes, marks } = editorSchema;
+  const parentType = $from.parent.type;
+  return {
+    heading: parentType === nodes.heading ? $from.parent.attrs.level : null,
+    paragraph: parentType === nodes.paragraph,
+    bold: isMarkActive(state, marks.strong),
+    italic: isMarkActive(state, marks.em),
+    strike: isMarkActive(state, marks.strike),
+    code: isMarkActive(state, marks.code),
+    blockquote: hasAncestor(state, nodes.blockquote),
+    bulletList: hasAncestor(state, nodes.bullet_list),
+    orderedList: hasAncestor(state, nodes.ordered_list),
+    taskList: hasAncestor(state, nodes.task_list),
+    codeBlock: parentType === nodes.code_block,
+    inTable: isInTable(state),
+  };
+}
+
+export function createWysiwygEditor({
+  mountEl,
+  initialMarkdown = '',
+  initialDirty = false,
+  wrapCode = false,
+  breaks = false,
+  onChange,
+  onSave,
+  onTableStateChange,
+  onFormatStateChange,
+}) {
+  let currentWrapCode = Boolean(wrapCode);
+  let currentBreaks = Boolean(breaks);
+  let suppressChange = false;
+  const codeBlockViews = new Set();
+
+  const initialDoc = parseMarkdownToDoc(initialMarkdown, { breaks: currentBreaks });
+  let cleanDoc = initialDirty ? null : initialDoc;
+  const state = EditorState.create({
+    doc: initialDoc,
+    plugins: [
+      createInputRulesPlugin(),
+      ...createKeymapPlugins({ onSave }),
+      dropCursor({ width: 2 }),
+      gapCursor(),
+      tableEditing(),
+      createSearchPlugin(),
+    ],
+  });
+
+  const view = new EditorView(mountEl, {
+    state,
+    nodeViews: {
+      code_block: (node, pmView, getPos) => {
+        const nv = new CodeBlockNodeView(node, pmView, getPos, {
+          onSave,
+          getWrapCode: () => currentWrapCode,
+        });
+        codeBlockViews.add(nv);
+        const origDestroy = nv.destroy.bind(nv);
+        nv.destroy = () => {
+          codeBlockViews.delete(nv);
+          origDestroy();
+        };
+        return nv;
+      },
+      math_block: (node, pmView, getPos) => new MathBlockNodeView(node, pmView, getPos),
+      math_inline: (node, pmView, getPos) => new MathInlineNodeView(node, pmView, getPos),
+      task_item: (node, pmView, getPos) => new TaskItemNodeView(node, pmView, getPos),
+      table: (node) => new TableNodeView(node),
+    },
+    dispatchTransaction(tr) {
+      const nextState = view.state.apply(tr);
+      view.updateState(nextState);
+      if (tr.docChanged && !suppressChange) {
+        const dirty = cleanDoc ? !nextState.doc.eq(cleanDoc) : true;
+        onChange?.(dirty);
+      }
+      if (tr.selectionSet || tr.docChanged || tr.storedMarksSet) {
+        const fmt = computeFormatState(nextState);
+        onFormatStateChange?.(fmt);
+        onTableStateChange?.(fmt.inTable);
+      }
+    },
+  });
+
+  {
+    const fmt = computeFormatState(view.state);
+    onFormatStateChange?.(fmt);
+    onTableStateChange?.(fmt.inTable);
+  }
+
+  function scrollPosIntoView(pos) {
+    try {
+      const domAt = view.domAtPos(pos);
+      const el = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      // ignore out of range
+    }
+  }
+
+  return {
+    kind: 'wysiwyg',
+    view,
+
+    getValue() {
+      return serializeDocToMarkdown(view.state.doc, { breaks: currentBreaks });
+    },
+
+    setValue(markdown, { silent = true } = {}) {
+      const doc = parseMarkdownToDoc(markdown, { breaks: currentBreaks });
+      const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
+      tr.setSelection(TextSelection.atStart(tr.doc));
+      suppressChange = silent;
+      view.dispatch(tr);
+      suppressChange = false;
+      if (silent) {
+        cleanDoc = view.state.doc;
+      }
+    },
+
+    markClean() {
+      cleanDoc = view.state.doc;
+    },
+
+    setBreaks(enabled, sourceMarkdown) {
+      const next = Boolean(enabled);
+      if (next === currentBreaks) return;
+      const wasClean = Boolean(cleanDoc && view.state.doc.eq(cleanDoc));
+      const md = sourceMarkdown !== undefined
+        ? sourceMarkdown
+        : serializeDocToMarkdown(view.state.doc, { breaks: currentBreaks });
+      currentBreaks = next;
+      const doc = parseMarkdownToDoc(md, { breaks: currentBreaks });
+      const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
+      tr.setSelection(TextSelection.atStart(tr.doc));
+      suppressChange = true;
+      view.dispatch(tr);
+      suppressChange = false;
+      if (wasClean && sourceMarkdown !== undefined) {
+        cleanDoc = view.state.doc;
+      }
+    },
+
+    focus() {
+      view.focus();
+    },
+
+    hasFocus() {
+      return view.hasFocus() || mountEl.contains(document.activeElement);
+    },
+
+    getSelectedText() {
+      const { from, to, empty } = view.state.selection;
+      if (empty) return '';
+      return view.state.doc.textBetween(from, to, ' ');
+    },
+
+    setWrapCode(enabled) {
+      currentWrapCode = Boolean(enabled);
+      for (const nv of codeBlockViews) {
+        nv.setWrapCode(currentWrapCode);
+      }
+    },
+
+    // Search & Replace API for Sunset's SearchPanel
+    search(regex, { keepIndex = false, activeIndex = 0, scroll = true } = {}) {
+      const prev = searchPluginKey.getState(view.state);
+      const nextIdx = keepIndex && prev && prev.activeIndex >= 0 ? prev.activeIndex : activeIndex;
+      view.dispatch(view.state.tr.setMeta(searchPluginKey, { regex, activeIndex: nextIdx }));
+      const s = searchPluginKey.getState(view.state);
+      if (!s || s.matches.length === 0) return { total: 0, index: -1 };
+      if (scroll) scrollPosIntoView(s.matches[s.activeIndex].from);
+      return { total: s.matches.length, index: s.activeIndex };
+    },
+
+    focusMatch(index, { scroll = true } = {}) {
+      const s = searchPluginKey.getState(view.state);
+      if (!s || s.matches.length === 0) return { total: 0, index: -1 };
+      const clamped = Math.max(0, Math.min(index, s.matches.length - 1));
+      view.dispatch(view.state.tr.setMeta(searchPluginKey, { activeIndex: clamped }));
+      if (scroll) scrollPosIntoView(s.matches[clamped].from);
+      return { total: s.matches.length, index: clamped };
+    },
+
+    replaceCurrent(getReplacement) {
+      const s = searchPluginKey.getState(view.state);
+      if (!s || s.matches.length === 0 || s.activeIndex < 0) return false;
+      const match = s.matches[s.activeIndex];
+      const replacement = getReplacement(match.text);
+      if (replacement === null || replacement === undefined) return false;
+      const tr = view.state.tr.insertText(replacement, match.from, match.to);
+      view.dispatch(tr);
+      return true;
+    },
+
+    replaceAll(regex, replaceText, { literal = true } = {}) {
+      const matches = findRegexMatchesInDoc(view.state.doc, regex);
+      if (matches.length === 0) return 0;
+      const flags = regex.flags.replace('g', '');
+      const single = new RegExp(`^(?:${regex.source})$`, flags);
+      const tr = view.state.tr;
+      for (let i = matches.length - 1; i >= 0; i -= 1) {
+        const m = matches[i];
+        const nextText = literal ? replaceText : m.text.replace(single, replaceText);
+        tr.insertText(nextText, m.from, m.to);
+      }
+      view.dispatch(tr);
+      return matches.length;
+    },
+
+    clearSearch() {
+      view.dispatch(view.state.tr.setMeta(searchPluginKey, { regex: null, activeIndex: -1 }));
+    },
+
+    focusLine(line, sourceText = '') {
+      // Match heading by (level, text) and nth occurrence up to `line`, otherwise scroll proportionally
+      const lines = String(sourceText || '').split('\n');
+      const targetIndex = Math.max(0, Number(line) - 1);
+      const targetLineText = (lines[targetIndex] || '').trim();
+      const headingMatch = targetLineText.match(/^(#{1,6})\s+(.*)$/);
+      if (headingMatch) {
+        const targetLevel = headingMatch[1].length;
+        const headingText = headingMatch[2].replace(/\s+#+\s*$/, '').trim();
+        let nth = 0;
+        let inFence = false;
+        for (let i = 0; i < targetIndex && i < lines.length; i += 1) {
+          const raw = lines[i];
+          if (/^\s*(?:```|~~~)/.test(raw)) {
+            inFence = !inFence;
+            continue;
+          }
+          if (inFence) continue;
+          const m = raw.trim().match(/^(#{1,6})\s+(.*)$/);
+          if (
+            m &&
+            m[1].length === targetLevel &&
+            m[2].replace(/\s+#+\s*$/, '').trim() === headingText
+          ) {
+            nth += 1;
+          }
+        }
+
+        let firstMatchPos = null;
+        let nthMatchPos = null;
+        let seen = 0;
+        view.state.doc.descendants((node, pos) => {
+          if (nthMatchPos !== null) return false;
+          if (
+            node.type === editorSchema.nodes.heading &&
+            node.attrs.level === targetLevel &&
+            node.textContent.trim() === headingText
+          ) {
+            if (firstMatchPos === null) firstMatchPos = pos;
+            if (seen === nth) {
+              nthMatchPos = pos;
+              return false;
+            }
+            seen += 1;
+          }
+          return true;
+        });
+        const foundPos = nthMatchPos !== null ? nthMatchPos : firstMatchPos;
+        if (foundPos !== null) {
+          const clamped = Math.min(foundPos + 1, view.state.doc.content.size);
+          view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))));
+          scrollPosIntoView(clamped);
+          view.focus();
+          return;
+        }
+      }
+
+      const ratio = lines.length > 1 ? Math.min(1, Math.max(0, (Number(line) - 1) / lines.length)) : 0;
+      const approxPos = Math.floor(view.state.doc.content.size * ratio);
+      const clamped = Math.max(1, Math.min(approxPos, view.state.doc.content.size));
+      view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))));
+      scrollPosIntoView(clamped);
+      view.focus();
+    },
+
+    // Formatting commands
+    undo: () => {
+      undo(view.state, view.dispatch);
+      view.focus();
+    },
+    redo: () => {
+      redo(view.state, view.dispatch);
+      view.focus();
+    },
+    setHeading: (level) => {
+      const { $from } = view.state.selection;
+      if (
+        $from.parent.type === editorSchema.nodes.heading &&
+        $from.parent.attrs.level === level
+      ) {
+        setBlockType(editorSchema.nodes.paragraph)(view.state, view.dispatch);
+      } else {
+        setBlockType(editorSchema.nodes.heading, { level })(view.state, view.dispatch);
+      }
+      view.focus();
+    },
+    setParagraph: () => {
+      setBlockType(editorSchema.nodes.paragraph)(view.state, view.dispatch);
+      view.focus();
+    },
+    toggleBold: () => {
+      toggleMark(editorSchema.marks.strong)(view.state, view.dispatch);
+      view.focus();
+    },
+    toggleItalic: () => {
+      toggleMark(editorSchema.marks.em)(view.state, view.dispatch);
+      view.focus();
+    },
+    toggleStrike: () => {
+      toggleMark(editorSchema.marks.strike)(view.state, view.dispatch);
+      view.focus();
+    },
+    toggleInlineCode: () => {
+      toggleMark(editorSchema.marks.code)(view.state, view.dispatch);
+      view.focus();
+    },
+    toggleBlockquote: () => {
+      if (hasAncestor(view.state, editorSchema.nodes.blockquote)) {
+        lift(view.state, view.dispatch);
+      } else {
+        wrapIn(editorSchema.nodes.blockquote)(view.state, view.dispatch);
+      }
+      view.focus();
+    },
+    toggleBulletList: () => {
+      if (hasAncestor(view.state, editorSchema.nodes.bullet_list)) {
+        liftListItem(editorSchema.nodes.list_item)(view.state, view.dispatch);
+      } else {
+        wrapInList(editorSchema.nodes.bullet_list)(view.state, view.dispatch);
+      }
+      view.focus();
+    },
+    toggleOrderedList: () => {
+      if (hasAncestor(view.state, editorSchema.nodes.ordered_list)) {
+        liftListItem(editorSchema.nodes.list_item)(view.state, view.dispatch);
+      } else {
+        wrapInList(editorSchema.nodes.ordered_list)(view.state, view.dispatch);
+      }
+      view.focus();
+    },
+    insertTaskList: () => {
+      const taskItem = editorSchema.nodes.task_item.create(
+        { checked: false },
+        editorSchema.nodes.paragraph.create(),
+      );
+      const taskList = editorSchema.nodes.task_list.create(null, taskItem);
+      view.dispatch(view.state.tr.replaceSelectionWith(taskList).scrollIntoView());
+      view.focus();
+    },
+    insertCodeBlock: () => {
+      if (view.state.selection.$from.parent.type === editorSchema.nodes.code_block) {
+        setBlockType(editorSchema.nodes.paragraph)(view.state, view.dispatch);
+      } else {
+        setBlockType(editorSchema.nodes.code_block, { params: '' })(view.state, view.dispatch);
+      }
+      view.focus();
+    },
+    insertMathBlock: () => {
+      const node = editorSchema.nodes.math_block.create({ content: 'E = mc^2' });
+      view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
+      view.focus();
+    },
+    insertTable: (rows = 3, cols = 3) => {
+      const headerCells = Array.from({ length: cols }, (_, i) =>
+        editorSchema.nodes.table_header.create(null, editorSchema.text(`列 ${i + 1}`)),
+      );
+      const headerRow = editorSchema.nodes.table_row.create(null, headerCells);
+      const bodyRows = Array.from({ length: Math.max(1, rows - 1) }, () => {
+        const cells = Array.from({ length: cols }, () => editorSchema.nodes.table_cell.create());
+        return editorSchema.nodes.table_row.create(null, cells);
+      });
+      const table = editorSchema.nodes.table.create(null, [headerRow, ...bodyRows]);
+      view.dispatch(view.state.tr.replaceSelectionWith(table).scrollIntoView());
+      view.focus();
+    },
+    addTableRow: () => {
+      addRowAfter(view.state, view.dispatch);
+      view.focus();
+    },
+    addTableColumn: () => {
+      addColumnAfter(view.state, view.dispatch);
+      view.focus();
+    },
+    deleteTableRow: () => {
+      deleteRow(view.state, view.dispatch);
+      view.focus();
+    },
+    deleteTableColumn: () => {
+      deleteColumn(view.state, view.dispatch);
+      view.focus();
+    },
+    deleteTable: () => {
+      deleteTable(view.state, view.dispatch);
+      view.focus();
+    },
+    insertHr: () => {
+      const hr = editorSchema.nodes.horizontal_rule.create();
+      const para = editorSchema.nodes.paragraph.create();
+      const tr = view.state.tr.replaceSelectionWith(hr);
+      const posAfter = tr.selection.to;
+      const $after = tr.doc.resolve(posAfter);
+      if ($after.parent.type !== editorSchema.nodes.paragraph) {
+        tr.insert(posAfter, para);
+        tr.setSelection(
+          TextSelection.near(tr.doc.resolve(Math.min(posAfter + 1, tr.doc.content.size))),
+        );
+      }
+      view.dispatch(tr.scrollIntoView());
+      view.focus();
+    },
+
+    destroy() {
+      view.destroy();
+    },
+  };
+}

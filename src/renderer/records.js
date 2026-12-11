@@ -182,13 +182,12 @@
     }
   }
 
-  async function showMemoryBlockMenu(block, event) {
+  async function showMemoryBlockMenu(block, event, hint = null) {
     const root = deps.getRootDirectory();
     const snapshot = deps.getCurrentSnapshot();
     const node = deps.getSelectedFolder();
     if (!root || !snapshot || !node) return;
 
-    const line = Number(block.dataset.line);
     let entries = [];
     try {
       const data = await window.sunset.memoryList(root, snapshot.filePath);
@@ -197,14 +196,19 @@
       return;
     }
 
-    const entry = entries.find(
-      (item) => line >= item.line && line <= item.endLine
-    );
+    let entry = null;
+    if (block) {
+      const line = Number(block.dataset.line);
+      entry = entries.find(
+        (item) => line >= item.line && line <= item.endLine
+      );
+    } else if (hint?.title) {
+      entry = entries.find((item) => item.title === hint.title);
+    }
     if (!entry) return;
 
     hideMenu();
     treeContextMenuEl.append(
-      menuButton('修改', () => openMemoryDialog(node, entry)),
       menuButton('删除', async () => {
         if (!window.confirm(`确认删除记忆「${entry.title}」？`)) return;
         try {
@@ -362,7 +366,7 @@
     window.SunsetDialogs.open(recordModalEl);
   }
 
-  async function openMemoryDialog(node, entry) {
+  async function openMemoryDialog(node) {
     const root = deps.getRootDirectory();
     if (!root) {
       deps.showToast('请先打开目录');
@@ -398,18 +402,12 @@
       node,
       schema,
       target: resolved.target,
-      entry: entry || null,
     };
 
-    recordTitleEl.textContent = entry ? '修改记忆' : '增加记忆';
+    recordTitleEl.textContent = '增加记忆';
     recordHintEl.textContent = `「${node.name}」`;
     hideError();
-    renderForm(
-      schema,
-      entry
-        ? { title: entry.title, ...(entry.fields || {}) }
-        : {}
-    );
+    renderForm(schema, {});
     window.SunsetDialogs.open(recordModalEl);
   }
 
@@ -466,7 +464,7 @@
     if (submitting || !pendingMemory) return;
 
     const root = deps.getRootDirectory();
-    const { node, schema, target, entry } = pendingMemory;
+    const { node, schema, target } = pendingMemory;
     const values = collectValues(schema);
     if (!values) return;
 
@@ -475,19 +473,10 @@
     hideError();
 
     try {
-      if (entry) {
-        await window.sunset.memoryUpdate(
-          root,
-          target.filePath,
-          entry.id,
-          values
-        );
-      } else {
-        await window.sunset.memoryAdd(root, target.filePath, values);
-      }
+      await window.sunset.memoryAdd(root, target.filePath, values);
 
       closeDialog();
-      deps.showToast(entry ? '已修改记忆条目' : '已增加记忆条目');
+      deps.showToast('已增加记忆条目');
       await reloadNode(node);
     } catch (error) {
       showError(deps.errorText(error));

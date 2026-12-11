@@ -4,9 +4,10 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; worker-src 'self' blob:"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; font-src 'self' data:; worker-src 'self' blob:"
     />
     <title>Sunset</title>
+    <link rel="stylesheet" href="vendor/katex/katex.min.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -53,10 +54,6 @@
         <div class="menu">
           <button class="menu-trigger" type="button">设置</button>
           <div class="menu-dropdown">
-            <button class="menu-item" type="button" data-action="mcp-settings">
-              <span>MCP服务</span>
-            </button>
-            <div class="menu-separator"></div>
             <div class="submenu-parent">
               <button
                 class="menu-item submenu-trigger"
@@ -81,25 +78,48 @@
                 </button>
               </div>
             </div>
-            <div class="menu-separator"></div>
             <div class="submenu-parent">
               <button
                 class="menu-item submenu-trigger"
                 type="button"
-                data-submenu="render"
+                data-submenu="editor"
               >
-                <span>渲染</span>
+                <span>编辑器</span>
                 <span class="menu-arrow">›</span>
               </button>
               <div class="submenu">
-                <button class="menu-item render-option" type="button" data-render="breaks">
-                  <span>按源码换行</span>
+                <button
+                  class="menu-item render-option"
+                  type="button"
+                  data-render="showToolbar"
+                  id="menu-toggle-toolbar"
+                  title="显示或隐藏所见即所得排版工具栏"
+                >
+                  <span>格式工具</span>
                 </button>
-                <button class="menu-item render-option" type="button" data-render="wrapCode">
-                  <span>代码块自动换行</span>
+                <div class="menu-separator"></div>
+                <button
+                  class="menu-item render-option"
+                  type="button"
+                  data-render="wrapCode"
+                  title="代码块与源码超宽时自动折行，不出现横向滚动条"
+                >
+                  <span>代码折行</span>
+                </button>
+                <button
+                  class="menu-item render-option"
+                  type="button"
+                  data-render="breaks"
+                  title="单个回车直接换行，避免文档开头引用块或段落挤成一行"
+                >
+                  <span>单行换行</span>
                 </button>
               </div>
             </div>
+            <div class="menu-separator"></div>
+            <button class="menu-item" type="button" data-action="mcp-settings">
+              <span>MCP 服务</span>
+            </button>
           </div>
         </div>
 
@@ -170,7 +190,7 @@
           <header class="doc-toolbar">
             <label class="toolbar-label" id="snapshot-label" for="snapshot-select">快照</label>
             <select class="snapshot-select" id="snapshot-select"></select>
-            <span class="source-dirty" id="source-dirty" hidden>未保存</span>
+            <button class="source-dirty" id="source-dirty" type="button" hidden>未保存</button>
             <div class="toolbar-actions">
               <select class="status-select" id="doc-status" hidden></select>
               <button
@@ -187,6 +207,40 @@
               <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
             </div>
           </header>
+          <div class="wysiwyg-toolbar" id="wysiwyg-toolbar" hidden>
+            <div class="wysiwyg-toolbar-group">
+              <button class="wysiwyg-btn" type="button" data-cmd="h1" title="一级标题">H1</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="h2" title="二级标题">H2</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="h3" title="三级标题">H3</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="paragraph" title="正文段落">P</button>
+            </div>
+            <span class="wysiwyg-sep"></span>
+            <div class="wysiwyg-toolbar-group">
+              <button class="wysiwyg-btn" type="button" data-cmd="bold" title="粗体 (Ctrl+B)"><strong>B</strong></button>
+              <button class="wysiwyg-btn" type="button" data-cmd="italic" title="斜体 (Ctrl+I)"><em>I</em></button>
+              <button class="wysiwyg-btn" type="button" data-cmd="strike" title="删除线 (Alt+Shift+5)"><s>S</s></button>
+              <button class="wysiwyg-btn" type="button" data-cmd="code" title="行内代码 (Ctrl+`)">&lt;/&gt;</button>
+            </div>
+            <span class="wysiwyg-sep"></span>
+            <div class="wysiwyg-toolbar-group">
+              <button class="wysiwyg-btn" type="button" data-cmd="blockquote" title="引用块">引用</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="bullet-list" title="无序列表">列表</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="ordered-list" title="有序列表">编号</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="task-list" title="任务列表">任务</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="code-block" title="代码块">代码</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="math-block" title="数学公式块">公式</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="table" title="插入表格">表格</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="hr" title="分割线">分割线</button>
+            </div>
+            <div class="wysiwyg-toolbar-group wysiwyg-table-group" id="wysiwyg-table-group" hidden>
+              <span class="wysiwyg-sep"></span>
+              <button class="wysiwyg-btn" type="button" data-cmd="table-add-row" title="在下方插入行">+行</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="table-add-col" title="在右侧插入列">+列</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="table-del-row" title="删除当前行">-行</button>
+              <button class="wysiwyg-btn" type="button" data-cmd="table-del-col" title="删除当前列">-列</button>
+              <button class="wysiwyg-btn danger" type="button" data-cmd="table-delete" title="删除表格">删表</button>
+            </div>
+          </div>
           <div class="search-panel" id="search-panel" hidden>
             <div class="search-panel-row">
               <button
@@ -451,12 +505,11 @@
       </div>
     </div>
 
-    <script src="mathjax-config.js"></script>
-    <script src="vendor/mathjax/tex-svg.js"></script>
     <script src="vendor/mermaid/mermaid.min.js"></script>
     <script src="vendor/marked.umd.js"></script>
     <script src="../main/memory.js"></script>
     <script src="vendor/purify.min.js"></script>
+    <script src="vendor/sunset-editor.bundle.js"></script>
     <script src="theme.js"></script>
     <script src="dialogs.js"></script>
     <script src="records.js"></script>

@@ -12,6 +12,8 @@ const docStatusEl = document.getElementById('doc-status');
 const iterateButtonEl = document.getElementById('iterate-button');
 const sourceToggleEl = document.getElementById('source-toggle');
 const sourceDirtyEl = document.getElementById('source-dirty');
+const wysiwygToolbarEl = document.getElementById('wysiwyg-toolbar');
+const wysiwygTableGroupEl = document.getElementById('wysiwyg-table-group');
 const docScrollEl = document.getElementById('doc-scroll');
 const markdownEl = document.getElementById('markdown');
 const menubarEl = document.getElementById('menubar');
@@ -53,8 +55,10 @@ let currentDocStatus = null;
 let currentCapabilities = null;
 let documentVersions = [];
 let currentSource = '';
-let editingSource = false;
-let sourceEditorEl = null;
+let activeEditor = null;
+let draftSource = '';
+let hasDraft = false;
+let editorDirty = false;
 let showSource = false;
 let toastTimer = null;
 let folderLoadToken = 0;
@@ -153,33 +157,51 @@ function finishContentRender() {
 }
 
 function renderMarkdown() {
-  if (editingSource) return;
-
   const renderId = ++renderToken;
-  markdownEl.classList.remove('is-editing');
 
   if (!currentSnapshot) {
+    destroyActiveEditor();
     window.SunsetSearchPanel?.close();
     finishContentRender();
     return;
   }
 
   if (window.SunsetDiffView?.isActive()) {
+    destroyActiveEditor();
     window.SunsetDiffView.render();
     return;
   }
 
+  const desiredEditorKind = showSource
+    ? (canEditSourceNow() ? 'source' : null)
+    : (canEditWysiwygNow() ? 'wysiwyg' : null);
+
+  if (desiredEditorKind) {
+    if (activeEditor && activeEditor.kind === desiredEditorKind) {
+      updateEditControls();
+      return;
+    }
+    if (!activeEditor && !hasDraft) {
+      draftSource = currentSource;
+      editorDirty = false;
+    }
+    hasDraft = true;
+    mountActiveEditor(desiredEditorKind);
+    return;
+  }
+
+  destroyActiveEditor();
+  hasDraft = false;
+  editorDirty = false;
+  draftSource = '';
+  updateSourceDirty();
   docScrollEl.classList.remove('is-message');
-  markdownEl.classList.remove('has-message');
+  markdownEl.classList.remove('has-message', 'is-editing', 'is-wysiwyg', 'is-source-editing');
   markdownEl.replaceChildren();
 
   if (showSource) {
-    if (shouldEnterSourceEditing()) {
-      enterSourceEditing();
-    } else {
-      renderSource(currentSource);
-      finishContentRender();
-    }
+    renderSource(currentSource);
+    finishContentRender();
     return;
   }
 
@@ -248,6 +270,7 @@ function renderMarkdown() {
   finishContentRender();
   const isCurrentRender = () => renderId === renderToken;
   if (window.SunsetMarkdownView) {
+    window.SunsetMarkdownView.highlightCodeBlocks?.(isCurrentRender);
     window.SunsetMarkdownView.renderMermaidBlocks(
       mermaidBlocks,
       isCurrentRender
@@ -256,8 +279,9 @@ function renderMarkdown() {
 }
 
 function showDocMessage(title, hint) {
+  destroyActiveEditor();
   window.SunsetSearchPanel?.close();
-  markdownEl.classList.remove('is-editing');
+  markdownEl.classList.remove('is-editing', 'is-wysiwyg', 'is-source-editing');
   docScrollEl.classList.add('is-message');
   markdownEl.classList.add('has-message');
 
@@ -316,7 +340,7 @@ function canModifyCommentNow() {
   );
 }
 
-function applyCapabilitiesUi() {
+function applyCapabilitiesUi({ syncEditor = true } = {}) {
   renderStatusOptions(currentDocStatus);
 
   const noComments = currentCapabilities?.capabilities?.comment === false;
@@ -331,6 +355,7 @@ function applyCapabilitiesUi() {
   updateWriteAvailability();
   updateEditControls();
   window.SunsetCommentsPanel?.renderComments();
+  if (syncEditor) syncEditorModeWithState();
 }
 
 async function refreshCapabilities() {
@@ -434,9 +459,8 @@ function updateStatusSelect(status) {
     window.SunsetCommentsPanel?.hidePopover();
   }
 
-  // 普通状态（编辑/评审/基线）不再影响源码编辑；
-  // 只有切到旧快照（stale）时强制退出，因为写入只允许最大版本。
-  if (status === 'stale' && editingSource) {
+  // 只有切到旧快照（stale）时强制退出编辑，因为写入只允许最大版本。
+  if (status === 'stale' && isEditing()) {
     if (isSourceDirty()) {
       showToast('已切换到旧版本，未保存的修改已丢弃');
     }
@@ -481,6 +505,18 @@ docStatusEl.addEventListener('change', async () => {
   const status = docStatusEl.value;
   if (!['editable', 'baseline', 'review'].includes(status)) return;
 
+  // 若正在编辑且有未保存修改时切换为非编辑态，先确认保存或放弃
+  if (isSourceDirty() && status !== 'editable') {
+    const ok = await confirmLeaveEditing({
+      detail: '切换状态前需要保存或放弃当前修改。',
+      saveLabel: '保存并切换',
+    });
+    if (!ok) {
+      docStatusEl.value = currentDocStatus || 'editable';
+      return;
+    }
+  }
+
   try {
     const result = await window.sunset.setDocumentState(
       rootDirectory,
@@ -495,10 +531,9 @@ docStatusEl.addEventListener('change', async () => {
   }
 });
 
-// 文档内容本身是否允许编辑（能力 + 最新版本 + 评论限制）。
-// 源码模式不受文档状态限制；结构化表单仍按状态校验。
-function canEditSourceContent() {
-  if (!showSource || !currentSnapshot) return false;
+// 基础编辑能力判断（与源码/预览无关）：类型允许 + 最新版本 + 无评论锁。
+function hasBaseEditPermission() {
+  if (!currentSnapshot) return false;
 
   const caps = currentCapabilities?.capabilities || {};
   // guiSourceEdit 由主进程按文档类型算好：自由文本看 writeSource，
@@ -519,116 +554,222 @@ function canEditSourceContent() {
   );
 }
 
-// 现在是否应该切进源码编辑（内容可编辑，且还没在编辑中）。
-function shouldEnterSourceEditing() {
-  if (editingSource) return false;
-  return canEditSourceContent();
+// 源码模式允许编辑（保留原逻辑：不受编辑/评审/基线状态限制，仅受版本与评论锁限制）
+function canEditSourceNow() {
+  return hasBaseEditPermission();
 }
 
-// 是否允许替换：编辑器已经存在，且内容仍然可编辑。
+// 预览态自动进入 WYSIWYG：所有允许 GUI 编辑且处于 editable 状态的文档（含自由文本与非版本化结构化文档如项目记忆/代码提交/问题跟踪）均自动开启。
+// review / baseline / stale 或存在评论锁、或版本化结构化文档自动保持只读带行号视图。
+function canEditWysiwygNow() {
+  if (!hasBaseEditPermission()) return false;
+  return currentDocStatus === 'editable';
+}
+
+function isEditing() {
+  return Boolean(activeEditor);
+}
+
+// 是否允许替换：编辑器处于激活状态且仍具编辑权限。
 function canReplaceSource() {
-  return Boolean(sourceEditorEl && canEditSourceContent());
+  if (!activeEditor) return false;
+  return activeEditor.kind === 'source' ? canEditSourceNow() : canEditWysiwygNow();
+}
+
+function syncEditorModeWithState() {
+  if (!currentSnapshot || window.SunsetDiffView?.isActive()) return;
+
+  const desiredKind = showSource
+    ? (canEditSourceNow() ? 'source' : null)
+    : (canEditWysiwygNow() ? 'wysiwyg' : null);
+  const currentKind = activeEditor ? activeEditor.kind : null;
+
+  if (desiredKind === currentKind) return;
+
+  // 若因评论锁或状态变更导致不能继续编辑，安全退出并重绘只读视图
+  if (!desiredKind && activeEditor) {
+    leaveSourceEditing();
+    renderMarkdown();
+    return;
+  }
+
+  // 若状态/权限就绪且当前无未保存编辑，自动切换进对应编辑器
+  if (desiredKind && !activeEditor) {
+    renderMarkdown();
+  }
+}
+
+const TOOLBAR_FORMAT_MAP = {
+  h1: (fmt) => fmt.heading === 1,
+  h2: (fmt) => fmt.heading === 2,
+  h3: (fmt) => fmt.heading === 3,
+  paragraph: (fmt) => fmt.paragraph,
+  bold: (fmt) => fmt.bold,
+  italic: (fmt) => fmt.italic,
+  strike: (fmt) => fmt.strike,
+  code: (fmt) => fmt.code,
+  blockquote: (fmt) => fmt.blockquote,
+  'bullet-list': (fmt) => fmt.bulletList,
+  'ordered-list': (fmt) => fmt.orderedList,
+  'task-list': (fmt) => fmt.taskList,
+  'code-block': (fmt) => fmt.codeBlock,
+};
+
+function isStructuredFieldDoc() {
+  return currentCapabilities?.editMode === 'structured';
+}
+
+function updateWysiwygToolbarState(fmt) {
+  if (!wysiwygToolbarEl) return;
+  for (const btn of wysiwygToolbarEl.querySelectorAll('.wysiwyg-btn[data-cmd]')) {
+    const check = TOOLBAR_FORMAT_MAP[btn.dataset.cmd];
+    if (!check) continue;
+    const active = Boolean(fmt && check(fmt));
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+
+  if (wysiwygTableGroupEl) {
+    wysiwygTableGroupEl.hidden = !(fmt && fmt.inTable);
+    const structured = isStructuredFieldDoc();
+    for (const cmd of ['table-add-col', 'table-del-col', 'table-delete']) {
+      const btn = wysiwygTableGroupEl.querySelector(`[data-cmd="${cmd}"]`);
+      if (btn) btn.hidden = structured;
+    }
+  }
+}
+
+function destroyActiveEditor() {
+  if (activeEditor) {
+    activeEditor.destroy();
+    activeEditor = null;
+  }
+  updateWysiwygToolbarState(null);
+  if (wysiwygToolbarEl) wysiwygToolbarEl.hidden = true;
+  if (wysiwygTableGroupEl) wysiwygTableGroupEl.hidden = true;
+  markdownEl.classList.remove('is-editing', 'is-wysiwyg', 'is-source-editing');
 }
 
 function updateEditControls() {
+  const visualLabel = canEditWysiwygNow() ? '编辑' : '预览';
   sourceToggleEl.hidden = false;
-  sourceToggleEl.textContent = showSource ? '预览' : '源码';
+  sourceToggleEl.textContent = showSource ? visualLabel : '源码';
+  sourceToggleEl.title = showSource
+    ? `切换到${visualLabel}视图 (Ctrl+/)`
+    : '切换到源码视图 (Ctrl+/)';
   sourceToggleEl.classList.toggle('active', showSource);
+
+  if (wysiwygToolbarEl) {
+    const showToolbar =
+      window.SunsetMarkdownView?.getSettings?.().showToolbar !== false;
+    wysiwygToolbarEl.hidden = !(
+      showToolbar &&
+      !showSource &&
+      activeEditor?.kind === 'wysiwyg'
+    );
+  }
+
   window.SunsetDiffView?.updateToggle();
   window.SunsetSearchPanel?.updateAvailability();
 }
 
-function renderSourceEditor() {
+function mountActiveEditor(kind) {
+  destroyActiveEditor();
+  if (!window.SunsetEditor) {
+    showToast('编辑器内核未加载，请运行 npm run vendor');
+    updateEditControls();
+    return;
+  }
+
   docScrollEl.classList.remove('is-message');
   markdownEl.classList.remove('has-message');
   markdownEl.classList.add('is-editing');
   markdownEl.replaceChildren();
 
-  const wrap = document.createElement('div');
-  wrap.className = 'source-editor-wrap';
+  const renderSettings = window.SunsetMarkdownView?.getSettings?.() || {};
+  const wrapCode = renderSettings.wrapCode === true;
+  const breaks = renderSettings.breaks === true;
 
-  const gutter = document.createElement('div');
-  gutter.className = 'source-editor-gutter';
+  if (kind === 'source') {
+    markdownEl.classList.add('is-source-editing');
+    const host = document.createElement('div');
+    host.className = 'source-editor-wrap cm-source-wrap';
+    markdownEl.append(host);
 
-  const textarea = document.createElement('textarea');
-  textarea.className = 'source-editor';
-  textarea.wrap = 'off';
-  textarea.spellcheck = false;
-  textarea.value = currentSource;
+    activeEditor = window.SunsetEditor.createSourceEditor({
+      mountEl: host,
+      initialValue: draftSource,
+      wrapCode,
+      onChange: () => {
+        if (!activeEditor) return;
+        draftSource = activeEditor.getValue();
+        editorDirty = draftSource !== currentSource;
+        updateSourceDirty();
+        if (window.SunsetSearchPanel?.isOpen()) window.SunsetSearchPanel.schedule();
+      },
+      onSave: () => {
+        saveSourceEditing();
+      },
+    });
+  } else {
+    markdownEl.classList.add('is-wysiwyg');
+    const host = document.createElement('div');
+    host.className = 'wysiwyg-editor-host';
+    markdownEl.append(host);
 
-  const updateGutter = () => {
-    const count = textarea.value.split('\n').length;
-    const numbers = [];
-    for (let index = 1; index <= count; index += 1) {
-      numbers.push(String(index));
-    }
-    gutter.textContent = numbers.join('\n');
-  };
+    activeEditor = window.SunsetEditor.createWysiwygEditor({
+      mountEl: host,
+      initialMarkdown: draftSource,
+      initialDirty: editorDirty,
+      wrapCode,
+      breaks,
+      onChange: (dirty = true) => {
+        editorDirty = Boolean(dirty);
+        updateSourceDirty();
+        if (window.SunsetSearchPanel?.isOpen()) window.SunsetSearchPanel.schedule();
+      },
+      onSave: () => {
+        saveSourceEditing();
+      },
+      onFormatStateChange: (fmt) => {
+        updateWysiwygToolbarState(fmt);
+      },
+    });
+  }
 
-  textarea.addEventListener('input', () => {
-    updateGutter();
-    updateSourceDirty();
-    if (window.SunsetSearchPanel?.isOpen()) window.SunsetSearchPanel.schedule();
-  });
-  textarea.addEventListener('scroll', () => {
-    gutter.scrollTop = textarea.scrollTop;
-  });
-  textarea.addEventListener('keydown', (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-      event.preventDefault();
-      saveSourceEditing();
-      return;
-    }
-
-    if (event.key === 'Tab' && !event.shiftKey) {
-      event.preventDefault();
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      textarea.setRangeText('\t', start, end, 'end');
-      // setRangeText 不触发 input 事件，脏标记要手动刷新
-      updateGutter();
-      updateSourceDirty();
-    }
-  });
-
-  updateGutter();
-  wrap.append(gutter, textarea);
-  markdownEl.append(wrap);
-
-  sourceEditorEl = textarea;
-  if (!window.SunsetSearchPanel?.isOpen()) textarea.focus();
+  if (!window.SunsetSearchPanel?.isOpen()) activeEditor.focus();
   updateSourceDirty();
   finishContentRender();
-}
-
-function enterSourceEditing() {
-  if (!shouldEnterSourceEditing()) return;
-  editingSource = true;
-  renderSourceEditor();
 }
 
 function updateSourceDirty() {
   const dirty = isSourceDirty();
   sourceDirtyEl.hidden = !dirty;
-  sourceDirtyEl.title = dirty ? '有未保存的修改（Ctrl+S 保存）' : '';
+  sourceDirtyEl.title = dirty ? '点击保存修改 (Ctrl+S)' : '';
 }
 
+sourceDirtyEl?.addEventListener('click', () => {
+  if (isSourceDirty()) {
+    saveSourceEditing();
+  }
+});
+
 function isSourceDirty() {
-  return Boolean(
-    editingSource && sourceEditorEl && sourceEditorEl.value !== currentSource
-  );
+  return Boolean(activeEditor && editorDirty);
 }
 
 function leaveSourceEditing() {
-  editingSource = false;
-  sourceEditorEl = null;
+  hasDraft = false;
+  editorDirty = false;
+  draftSource = '';
+  destroyActiveEditor();
   updateSourceDirty();
 }
 
 async function saveSourceEditing() {
-  if (!editingSource || !sourceEditorEl || !currentSnapshot) return true;
+  if (!isEditing() || !currentSnapshot) return true;
 
-  const content = sourceEditorEl.value;
+  const content = editorDirty ? activeEditor.getValue() : currentSource;
 
   try {
     await window.sunset.writeMarkdown(
@@ -638,6 +779,9 @@ async function saveSourceEditing() {
     );
     // 不重建编辑器：保持光标、滚动位置和撤销历史
     currentSource = content;
+    draftSource = content;
+    editorDirty = false;
+    activeEditor?.markClean?.();
     updateSourceDirty();
     showToast('已保存');
     renderOutline();
@@ -678,7 +822,7 @@ function closeUnsavedDialog(choice) {
 
 // 切换文档 / 快照 / 目录 / 关窗前的守门：返回 false 表示用户取消了这次动作。
 async function confirmLeaveEditing(options) {
-  if (!editingSource || !sourceEditorEl) return true;
+  if (!isEditing()) return true;
 
   if (!isSourceDirty()) {
     leaveSourceEditing();
@@ -695,7 +839,7 @@ async function confirmLeaveEditing(options) {
 
   if (choice === 'cancel') {
     // 弹窗隐藏后焦点会掉到 body，还回编辑区
-    if (sourceEditorEl) sourceEditorEl.focus();
+    if (activeEditor) activeEditor.focus();
     return false;
   }
 
@@ -981,6 +1125,40 @@ async function refreshTree() {
   renderTree();
 }
 
+async function resolveSnapshotStatusAndCapabilities(snapshot) {
+  if (!snapshot || !selectedFolder || documentVersions.length === 0) {
+    return { status: null, caps: null };
+  }
+
+  let status;
+  if (snapshot.version !== documentVersions[0].version) {
+    status = 'stale';
+  } else {
+    try {
+      const state = await window.sunset.getDocumentState(
+        rootDirectory,
+        selectedFolder.path
+      );
+      status = state.status || 'baseline';
+    } catch {
+      status = 'baseline';
+    }
+  }
+
+  let caps = null;
+  try {
+    caps = await window.sunset.getCapabilities(
+      rootDirectory,
+      selectedFolder.path,
+      status
+    );
+  } catch {
+    caps = null;
+  }
+
+  return { status, caps };
+}
+
 async function loadSnapshot(snapshot) {
   if (!window.sunset || !rootDirectory) return;
   if (!(await confirmLeaveEditing())) {
@@ -992,26 +1170,34 @@ async function loadSnapshot(snapshot) {
   rememberReadingPosition();
   const token = ++snapshotLoadToken;
   try {
-    const result = await window.sunset.readMarkdown(
-      rootDirectory,
-      snapshot.filePath
-    );
+    const [result, meta] = await Promise.all([
+      window.sunset.readMarkdown(rootDirectory, snapshot.filePath),
+      resolveSnapshotStatusAndCapabilities(snapshot),
+    ]);
     if (token !== snapshotLoadToken) return;
 
     currentSnapshot = snapshot;
     currentSource =
       typeof result?.content === 'string' ? result.content : '';
+    hasDraft = false;
+    draftSource = '';
+    editorDirty = false;
+    destroyActiveEditor();
+    currentDocStatus = meta.status || null;
+    currentCapabilities = meta.caps;
+    ++capabilitiesLoadToken;
+    if (currentDocStatus !== 'review') {
+      window.SunsetCommentsPanel?.hidePopover();
+    }
     const comments = Array.isArray(result?.comments) ? result.comments : [];
     window.SunsetCommentsPanel?.setComments(snapshot.filePath, comments);
-    window.SunsetCommentsPanel?.hidePopover();
+    applyCapabilitiesUi({ syncEditor: false });
     renderMarkdown();
     if (!showSource && !window.SunsetDiffView?.isActive()) {
       docScrollEl.scrollTop = readingPositions.get(snapshot.filePath) || 0;
     }
-    window.SunsetCommentsPanel?.renderComments();
     renderOutline();
     reportViewContext();
-    await refreshVersionStatus();
   } catch (error) {
     if (token !== snapshotLoadToken) return;
     currentSnapshot = null;
@@ -1114,7 +1300,7 @@ function resetPreview(title, hint) {
 
 async function refreshAfterFilesystemChange() {
   if (!rootDirectory || !selectedFolder) return;
-  if (editingSource) return;
+  if (isSourceDirty()) return;
 
   const node = findNodeByPath(folderNodes, selectedFolder.path);
   if (!node) {
@@ -1205,6 +1391,30 @@ async function handleWorkspaceChanged(payload) {
       currentSnapshot &&
       (!payload.version || currentSnapshot.version === payload.version)
     ) {
+      if (isSourceDirty()) {
+        if (payload.kind === 'comments') {
+          try {
+            const result = await window.sunset.readMarkdown(
+              rootDirectory,
+              currentSnapshot.filePath
+            );
+            const comments = Array.isArray(result?.comments)
+              ? result.comments
+              : [];
+            window.SunsetCommentsPanel?.setComments(
+              currentSnapshot.filePath,
+              comments
+            );
+            window.SunsetCommentsPanel?.renderComments();
+          } catch {
+            // ignore transient read errors while editing
+          }
+          await refreshVersionStatus();
+        } else {
+          showToast('外部已更新当前文档，请先保存或放弃本地修改后刷新');
+        }
+        return;
+      }
       await loadSnapshot(currentSnapshot);
     } else {
       await refreshVersionStatus();
@@ -1219,24 +1429,75 @@ iterateButtonEl.addEventListener('click', () => {
   iterateDocument();
 });
 
+wysiwygToolbarEl?.addEventListener('click', (event) => {
+  const btn = event.target.closest('.wysiwyg-btn');
+  if (!btn || !activeEditor || activeEditor.kind !== 'wysiwyg') return;
+  const cmd = btn.dataset.cmd;
+  switch (cmd) {
+    case 'h1': activeEditor.setHeading(1); break;
+    case 'h2': activeEditor.setHeading(2); break;
+    case 'h3': activeEditor.setHeading(3); break;
+    case 'paragraph': activeEditor.setParagraph(); break;
+    case 'bold': activeEditor.toggleBold(); break;
+    case 'italic': activeEditor.toggleItalic(); break;
+    case 'strike': activeEditor.toggleStrike(); break;
+    case 'code': activeEditor.toggleInlineCode(); break;
+    case 'blockquote': activeEditor.toggleBlockquote(); break;
+    case 'bullet-list': activeEditor.toggleBulletList(); break;
+    case 'ordered-list': activeEditor.toggleOrderedList(); break;
+    case 'task-list': activeEditor.insertTaskList(); break;
+    case 'code-block': activeEditor.insertCodeBlock(); break;
+    case 'math-block': activeEditor.insertMathBlock(); break;
+    case 'table': activeEditor.insertTable(3, 3); break;
+    case 'hr': activeEditor.insertHr(); break;
+    case 'table-add-row': activeEditor.addTableRow(); break;
+    case 'table-add-col': activeEditor.addTableColumn(); break;
+    case 'table-del-row': activeEditor.deleteTableRow(); break;
+    case 'table-del-col': activeEditor.deleteTableColumn(); break;
+    case 'table-delete': activeEditor.deleteTable(); break;
+  }
+});
+
 sourceToggleEl.addEventListener('click', async () => {
   window.SunsetDiffView?.setActive(false);
 
   if (showSource) {
-    const wasEditing = editingSource;
-    showSource = false;
-
-    if (wasEditing) {
-      const saved = await saveSourceEditing();
-      if (!saved) {
-        showSource = true;
-        updateEditControls();
-        return;
+    // 源码 → 预览：如果预览态也支持 WYSIWYG，直接同步草稿无缝互切；
+    // 否则（如基线/评审/结构化文档的只读预览）先保存源码再退出编辑。
+    if (activeEditor?.kind === 'source') {
+      if (canEditWysiwygNow()) {
+        draftSource = editorDirty ? activeEditor.getValue() : currentSource;
+        hasDraft = true;
+        showSource = false;
+        destroyActiveEditor();
+      } else {
+        if (editorDirty) {
+          const ok = await confirmLeaveEditing({
+            detail: '当前文档为只读预览态，切回预览前请选择保存或放弃本次源码修改。',
+            saveLabel: '保存并切回',
+          });
+          if (!ok) {
+            updateEditControls();
+            return;
+          }
+        } else {
+          leaveSourceEditing();
+        }
+        showSource = false;
       }
-      leaveSourceEditing();
+    } else {
+      showSource = false;
     }
   } else {
-    showSource = true;
+    // 预览/WYSIWYG → 源码：若当前在 WYSIWYG 编辑中，同步草稿到 CodeMirror 6
+    if (activeEditor?.kind === 'wysiwyg' && canEditSourceNow()) {
+      draftSource = editorDirty ? activeEditor.getValue() : currentSource;
+      hasDraft = true;
+      showSource = true;
+      destroyActiveEditor();
+    } else {
+      showSource = true;
+    }
   }
 
   window.SunsetCommentsPanel?.hidePopover();
@@ -1264,6 +1525,33 @@ snapshotSelect.addEventListener('change', () => {
 });
 
 markdownEl.addEventListener('contextmenu', (event) => {
+  if (
+    currentCapabilities?.typeId === 'project-memory' &&
+    activeEditor?.kind === 'wysiwyg'
+  ) {
+    if (isSourceDirty()) {
+      event.preventDefault();
+      showToast('当前有未保存修改，请先保存后再删除记忆条目');
+      return;
+    }
+    const pmRoot = markdownEl.querySelector('.ProseMirror');
+    let el = event.target instanceof Element ? event.target : event.target?.parentElement;
+    while (el && el.parentElement !== pmRoot) {
+      el = el.parentElement;
+    }
+    let headingEl = el;
+    while (headingEl && headingEl.tagName !== 'H2') {
+      headingEl = headingEl.previousElementSibling;
+    }
+    if (headingEl && headingEl.tagName === 'H2') {
+      event.preventDefault();
+      window.SunsetRecords.showMemoryBlockMenu(null, event, {
+        title: headingEl.textContent.trim(),
+      });
+    }
+    return;
+  }
+
   const block = event.target.closest('.md-block');
   if (!block) return;
   event.preventDefault();
@@ -1797,6 +2085,20 @@ document.addEventListener('keydown', (event) => {
   }
   const withModifier = event.ctrlKey || event.metaKey;
 
+  if (withModifier && !event.altKey && event.key.toLowerCase() === 's') {
+    if (isEditing()) {
+      event.preventDefault();
+      saveSourceEditing();
+      return;
+    }
+  }
+  if (withModifier && !event.altKey && !event.shiftKey && event.key === '/') {
+    if (currentSnapshot) {
+      event.preventDefault();
+      sourceToggleEl.click();
+      return;
+    }
+  }
   if (withModifier && !event.altKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
     window.SunsetSearchPanel?.open();
@@ -2002,6 +2304,17 @@ if (window.SunsetMarkdownView) {
     markdownEl,
     docScrollEl,
     isShowingSource: () => showSource,
+    isEditing,
+    onRenderSettingsChanged: (settings) => {
+      activeEditor?.setWrapCode?.(settings.wrapCode);
+      if (activeEditor?.kind === 'wysiwyg') {
+        activeEditor.setBreaks?.(
+          settings.breaks,
+          editorDirty ? undefined : currentSource
+        );
+      }
+      updateEditControls();
+    },
     renderMarkdown,
     errorText,
   });
@@ -2012,8 +2325,7 @@ if (window.SunsetSearchPanel) {
     markdownEl,
     docScrollEl,
     getCurrentSnapshot: () => currentSnapshot,
-    getSourceEditor: () => sourceEditorEl,
-    isEditingSource: () => editingSource,
+    getActiveEditor: () => activeEditor,
     canReplaceSource,
     showToast,
   });
@@ -2034,7 +2346,7 @@ if (window.SunsetDiffView) {
     getCurrentSnapshot: () => currentSnapshot,
     getDocumentVersions: () => documentVersions,
     isShowingSource: () => showSource,
-    isEditingSource: () => editingSource,
+    isEditing,
     setShowSource: (value) => {
       showSource = Boolean(value);
     },
@@ -2052,7 +2364,8 @@ if (window.SunsetCommentsPanel) {
     getRootDirectory: () => rootDirectory,
     getCurrentSnapshot: () => currentSnapshot,
     getCurrentCapabilities: () => currentCapabilities,
-    getSourceEditor: () => sourceEditorEl,
+    getActiveEditor: () => activeEditor,
+    getCurrentSource: () => (activeEditor && editorDirty ? activeEditor.getValue() : currentSource),
     canAddCommentNow,
     canModifyCommentNow,
     commentBlockedMessage,
@@ -2076,7 +2389,7 @@ if (window.SunsetRecords) {
 }
 
 document.addEventListener('sunset-theme-changed', () => {
-  if (editingSource || !currentSnapshot) return;
+  if (isEditing() || !currentSnapshot) return;
   renderMarkdown();
 });
 

@@ -1,10 +1,13 @@
 (function () {
   const RENDER_SETTINGS_KEY = 'sunset-render-settings';
-  const DEFAULT_RENDER_SETTINGS = { breaks: false, wrapCode: false };
+  const DEFAULT_RENDER_SETTINGS = {
+    breaks: false,
+    wrapCode: false,
+    showToolbar: true,
+  };
 
   let deps = null;
   let renderSettings = loadRenderSettings();
-  let mathJaxReadyPromise = null;
 
   function loadRenderSettings() {
     try {
@@ -14,6 +17,7 @@
       return {
         breaks: stored.breaks === true,
         wrapCode: stored.wrapCode === true,
+        showToolbar: stored.showToolbar !== false,
       };
     } catch {
       return { ...DEFAULT_RENDER_SETTINGS };
@@ -45,9 +49,10 @@
     if (deps?.markdownEl) {
       deps.markdownEl.classList.toggle('wrap-code', renderSettings.wrapCode);
     }
+    deps?.onRenderSettingsChanged?.({ ...renderSettings });
     syncRenderSettingsMenu();
 
-    if (!rerender || !deps || deps.isShowingSource()) return;
+    if (!rerender || !deps || deps.isShowingSource() || deps.isEditing?.()) return;
     const scrollTop = deps.docScrollEl.scrollTop;
     deps.renderMarkdown();
     deps.docScrollEl.scrollTop = scrollTop;
@@ -56,7 +61,7 @@
   function toggleRenderSetting(key) {
     renderSettings = { ...renderSettings, [key]: !renderSettings[key] };
     saveRenderSettings();
-    applyRenderSettings({ rerender: true });
+    applyRenderSettings({ rerender: key === 'breaks' });
   }
 
   function getSettings() {
@@ -159,46 +164,28 @@
     }
   }
 
-  function waitForMathJax() {
-    if (mathJaxReadyPromise) return mathJaxReadyPromise;
-
-    mathJaxReadyPromise = new Promise((resolve) => {
-      let attempts = 0;
-
-      const check = () => {
-        if (
-          window.MathJax &&
-          typeof window.MathJax.typesetPromise === 'function'
-        ) {
-          resolve(true);
-          return;
-        }
-
-        attempts += 1;
-        if (attempts > 200) {
-          resolve(false);
-          return;
-        }
-
-        setTimeout(check, 50);
-      };
-
-      check();
-    });
-
-    return mathJaxReadyPromise;
+  function typesetMath(isCurrentRender) {
+    if (!deps?.markdownEl || !isCurrentRender()) return;
+    try {
+      window.SunsetEditor?.renderPreviewMath?.(deps.markdownEl);
+    } catch {
+      // keep the original text when KaTeX fails
+    }
   }
 
-  async function typesetMath(isCurrentRender) {
-    if (!window.MathJax || !deps?.markdownEl) return;
-
-    const ready = await waitForMathJax();
-    if (!ready || !isCurrentRender()) return;
-
-    try {
-      await window.MathJax.typesetPromise([deps.markdownEl]);
-    } catch {
-      // keep the original text when MathJax fails
+  async function highlightCodeBlocks(isCurrentRender) {
+    if (!deps?.markdownEl || !window.SunsetEditor?.highlightPreviewCode) return;
+    const codeNodes = deps.markdownEl.querySelectorAll('pre > code');
+    const tasks = [];
+    for (const codeEl of codeNodes) {
+      const match = String(codeEl.className || '').match(/\blanguage-([^\s]+)/);
+      if (!match) continue;
+      const lang = match[1];
+      if (/^(mermaid|mmd)$/i.test(lang)) continue;
+      tasks.push(window.SunsetEditor.highlightPreviewCode(codeEl, lang, isCurrentRender));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
   }
 
@@ -213,7 +200,9 @@
     toggleRenderSetting,
     getSettings,
     isMermaidToken,
+    configureMermaid,
     renderMermaidBlocks,
+    highlightCodeBlocks,
     typesetMath,
   };
 })();

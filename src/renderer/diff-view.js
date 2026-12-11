@@ -162,7 +162,7 @@
     if (!diffToggleEl) return;
     diffToggleEl.addEventListener('click', async () => {
       if (!isAvailable()) return;
-      if (!active && deps.isEditingSource()) {
+      if (!active && deps.isEditing()) {
         if (!(await deps.confirmLeaveEditing())) return;
         deps.setShowSource(false);
       } else if (!active && deps.isShowingSource()) {

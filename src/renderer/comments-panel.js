@@ -70,25 +70,10 @@
     return previous;
   }
 
-  function scrollEditorToOffset(editor, offset) {
-    const lineIndex = editor.value.slice(0, offset).split('\n').length - 1;
-    const style = getComputedStyle(editor);
-    const lineHeight = parseFloat(style.lineHeight) || 24;
-    const target = lineIndex * lineHeight - editor.clientHeight / 2 + lineHeight;
-    editor.scrollTop = Math.max(0, target);
-  }
-
   function focusLine(line) {
-    const editor = deps?.getSourceEditor();
-    if (editor) {
-      const lines = editor.value.split('\n');
-      const index = Math.min(Math.max(Number(line) - 1, 0), lines.length - 1);
-      const start = lines
-        .slice(0, index)
-        .reduce((offset, text) => offset + text.length + 1, 0);
-      editor.focus({ preventScroll: true });
-      editor.setSelectionRange(start, start);
-      scrollEditorToOffset(editor, start);
+    const editor = deps?.getActiveEditor?.();
+    if (editor && typeof editor.focusLine === 'function') {
+      editor.focusLine(line, deps?.getCurrentSource?.() || '');
       return;
     }
 
