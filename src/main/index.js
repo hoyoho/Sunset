@@ -12,7 +12,7 @@ const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
 const { createMcpService } = require('./mcp');
 const { createDocumentService } = require('./document-service');
-const { closeAllDatabases } = require('./database');
+const { closeDatabase, closeAllDatabases } = require('./database');
 const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
 const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
 const { cleanupTempFiles } = require('./storage/atomic');
@@ -199,7 +199,19 @@ function createWindow() {
   return win;
 }
 
-app.whenReady().then(async () => {
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
 
   if (process.platform === 'darwin' && app.dock) {
@@ -273,7 +285,6 @@ app.whenReady().then(async () => {
 
   mcpService = createMcpService({
     workspace: documents.workspace,
-    audit: (event) => documents.audit(event),
     rootDir: viewContext?.rootDir,
   });
   await mcpService.startFromSettings().catch(() => {});
@@ -281,12 +292,32 @@ app.whenReady().then(async () => {
   ipcMain.handle('app:last-view-context', () => viewContext);
 
   ipcMain.on('app:update-view-context', (_event, context) => {
+    const prevRoot = viewContext?.rootDir;
     viewContext = normalizeViewContext(context);
-    mcpService
-      .switchWorkspace(viewContext?.rootDir)
-      .catch(() => {});
-    startWorkspaceWatcher(viewContext?.rootDir);
-    workspaceCleanup.schedule(viewContext?.rootDir);
+    const nextRoot = viewContext?.rootDir;
+    const switched = mcpService.switchWorkspace(nextRoot).catch(() => {});
+
+    if (
+      prevRoot &&
+      (!nextRoot || path.resolve(prevRoot) !== path.resolve(nextRoot))
+    ) {
+      const prevResolved = path.resolve(prevRoot);
+      switched
+        .then(() =>
+          enqueueWrite(prevResolved, () => {
+            const currentResolved = viewContext?.rootDir
+              ? path.resolve(viewContext.rootDir)
+              : null;
+            if (currentResolved !== prevResolved) {
+              closeDatabase(prevResolved);
+            }
+          })
+        )
+        .catch(() => {});
+    }
+
+    startWorkspaceWatcher(nextRoot);
+    workspaceCleanup.schedule(nextRoot);
     const data = JSON.stringify(viewContext, null, 2);
     viewContextWrite = viewContextWrite
       .catch(() => {})
@@ -295,8 +326,8 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('mcp:get-settings', () => mcpService.getStatus());
-  ipcMain.handle('mcp:save-settings', (_event, ip, port, enabled) =>
-    mcpService.updateSettings(ip, port, enabled)
+  ipcMain.handle('mcp:save-settings', (_event, ip, port, enabled, options) =>
+    mcpService.updateSettings(ip, port, enabled, options)
   );
 
   ipcMain.handle('dialog:open-directory', async (event) => {
@@ -345,6 +376,10 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('fs:read-markdown', (_event, rootDir, filePath) =>
     documents.readMarkdown(rootDir, filePath)
+  );
+
+  ipcMain.handle('fs:diff-markdown', (_event, rootDir, fromFilePath, toFilePath) =>
+    documents.diffMarkdown(rootDir, fromFilePath, toFilePath)
   );
 
   ipcMain.handle('fs:create-markdown', (_event, rootDir, folderPath, baseName) =>
@@ -482,7 +517,8 @@ app.whenReady().then(async () => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
-});
+  });
+}
 
 app.on('before-quit', (event) => {
   if (quitting || !mcpService) return;

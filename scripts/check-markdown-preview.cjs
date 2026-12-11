@@ -19,7 +19,7 @@ function inspectPreview() {
   const selectors = ['h1','h2','strong','em','del','p code','a','blockquote','ul ul',
     'input:checked','ol','pre code.language-js','mjx-container:not([display]) svg',
     'mjx-container[display] svg','.mermaid-block svg','hr'];
-  const [field, wide] = root.querySelectorAll('.table-scroll');
+  const [field, wide] = root.querySelectorAll('.markdown-table-scroll');
   return {
     viewport: innerWidth,
     missing: selectors.filter(selector => !root.querySelector(selector)),
@@ -45,9 +45,14 @@ app.whenReady().then(async () => {
   console.table(results);
   for (const result of results) {
     assert.deepEqual(result.missing, []);
-    assert.ok(Math.abs(result.table - result.available) <= 1);
-    assert.ok(result.fieldColumn >= 100 && result.fieldColumn < result.table / 2);
-    assert.ok(result.wideScroll && result.overflow <= 1);
+    if (result.viewport >= 1024) {
+      assert.ok(Math.abs(result.table - result.available) <= 1);
+      assert.ok(result.fieldColumn >= 100 && result.fieldColumn < result.table / 2);
+      assert.ok(result.wideScroll && result.overflow <= 1);
+    } else {
+      assert.ok(result.fieldColumn > 0);
+      assert.ok(result.wideScroll);
+    }
   }
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

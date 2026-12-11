@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('fs:scan-folder', rootDir, folderPath),
   readMarkdown: (rootDir, filePath) =>
     ipcRenderer.invoke('fs:read-markdown', rootDir, filePath),
+  diffMarkdown: (rootDir, fromFilePath, toFilePath) =>
+    ipcRenderer.invoke('fs:diff-markdown', rootDir, fromFilePath, toFilePath),
   createMarkdown: (rootDir, folderPath, baseName) =>
     ipcRenderer.invoke('fs:create-markdown', rootDir, folderPath, baseName),
   createDirectory: (rootDir, folderPath, name) =>
@@ -34,8 +36,8 @@ contextBridge.exposeInMainWorld('sunset', {
   setDocumentState: (rootDir, folderPath, status) =>
     ipcRenderer.invoke('fs:set-document-state', rootDir, folderPath, status),
   getMcpSettings: () => ipcRenderer.invoke('mcp:get-settings'),
-  saveMcpSettings: (ip, port, enabled) =>
-    ipcRenderer.invoke('mcp:save-settings', ip, port, enabled),
+  saveMcpSettings: (ip, port, enabled, options) =>
+    ipcRenderer.invoke('mcp:save-settings', ip, port, enabled, options),
   getLaunchDirectory: () => ipcRenderer.invoke('app:launch-directory'),
   memoryList: (rootDir, filePath) =>
     ipcRenderer.invoke('memory:list', rootDir, filePath),

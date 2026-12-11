@@ -386,3 +386,115 @@ test('写队列超时与源文件读取视图', async () => {
     ctx.cleanup();
   }
 });
+
+test('结构化条目更新与追加保留表格外的正文、子标题与代码块', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const created = await service.createMarkdown(
+      ctx.root,
+      path.join(ctx.root, '10_项目记忆'),
+      '保留附加块'
+    );
+    const category = '10_项目记忆';
+    const document = '保留附加块';
+
+    const added = await workspace.patchEntry(category, document, {
+      operation: 'insert',
+      title: '架构约定',
+      fields: {
+        type: '架构',
+        content: '初始结论',
+        tags: 'arch',
+      },
+    });
+
+    const extraSection = [
+      '',
+      '### 补充说明',
+      '',
+      '这里有一段人工补充的背景。',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '## 假标题',
+      '  A --> B',
+      '```',
+      '',
+    ].join('\n');
+    fs.appendFileSync(created.filePath, extraSection, 'utf8');
+
+    await workspace.patchEntry(category, document, {
+      operation: 'update',
+      entryId: added.entry.id,
+      fields: { tags: 'arch,core' },
+    });
+    await workspace.patchEntry(category, document, {
+      operation: 'append',
+      entryId: added.entry.id,
+      text: '追加结论',
+    });
+
+    const raw = fs.readFileSync(created.filePath, 'utf8');
+    assert.match(raw, /### 补充说明/);
+    assert.match(raw, /这里有一段人工补充的背景。/);
+    assert.match(raw, /```mermaid\nflowchart LR\n## 假标题\n  A --> B\n```/);
+
+    const list = await workspace.getEntries(category, document, {
+      includeContent: true,
+    });
+    assert.equal(list.total, 1);
+    assert.equal(list.entries[0].fields.content, '初始结论\n追加结论');
+    assert.deepEqual(list.entries[0].tags, ['arch', 'core']);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('closeDatabase 释放单个工作区句柄', async () => {
+  const root1 = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-db-1-'));
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-db-2-'));
+  try {
+    await files.initializeFolders(root1);
+    await files.initializeFolders(root2);
+    await database.setDocumentStatus(root1, path.join(root1, '01_原始需求', 'A'), 'editable');
+    await database.setDocumentStatus(root2, path.join(root2, '01_原始需求', 'B'), 'review');
+
+    database.closeDatabase(root1);
+    fs.rmSync(root1, { recursive: true, force: true });
+    assert.equal(fs.existsSync(root1), false);
+
+    assert.equal(
+      await database.getDocumentStatus(root2, path.join(root2, '01_原始需求', 'B')),
+      'review'
+    );
+  } finally {
+    database.closeAllDatabases();
+    fs.rmSync(root1, { recursive: true, force: true });
+    fs.rmSync(root2, { recursive: true, force: true });
+  }
+});
+
+test('documentService.diffMarkdown 返回版本间行级差异', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+    const document = '对比测试';
+    const v1 = await service.createMarkdown(
+      ctx.root,
+      path.join(ctx.root, category),
+      document
+    );
+    await service.writeMarkdown(ctx.root, v1.filePath, '# 标题\n旧行\n');
+    await workspace.setStatus(category, document, 'review');
+    const v2 = await service.iterateFolder(ctx.root, path.dirname(v1.filePath));
+    await service.writeMarkdown(ctx.root, v2.filePath, '# 标题\n新行\n');
+
+    const diff = await service.diffMarkdown(ctx.root, v1.filePath, v2.filePath);
+    assert.deepEqual(diff.stats, { added: 1, removed: 1, unchanged: 2 });
+    assert.match(diff.unified, /-旧行\n\+新行/);
+  } finally {
+    ctx.cleanup();
+  }
+});

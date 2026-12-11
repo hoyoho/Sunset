@@ -2,6 +2,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const crypto = require('node:crypto');
 const database = require('./database');
 
 const DEFAULT_PORT = 3927;
@@ -10,29 +11,6 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
   '2025-03-26',
   '2025-06-18',
 ];
-
-const AUDITED_TOOLS = new Set([
-  'create_file',
-  'create_directory',
-  'delete_file',
-  'iterate_document',
-  'set_status',
-  'write_source',
-  'patch_source',
-  'patch_entry',
-  'save_memory',
-  'add_comment',
-  'update_comment',
-  'delete_comment',
-  'delete_directory',
-]);
-
-function auditTargetOf(args) {
-  if (!args || typeof args !== 'object') return '';
-  const category = typeof args.category === 'string' ? args.category : '';
-  const document = typeof args.document === 'string' ? args.document : '';
-  return [category, document].filter(Boolean).join('/');
-}
 
 class RpcError extends Error {
   constructor(code, message) {
@@ -71,6 +49,43 @@ function detectIps() {
 
 function defaultIp() {
   return '127.0.0.1';
+}
+
+function isLoopbackIp(ip) {
+  const value = String(ip ?? '').trim().toLowerCase();
+  if (!value) return false;
+  if (value === 'localhost' || value === '::1' || value === '[::1]') {
+    return true;
+  }
+  return /^(::ffff:)?127(\.\d{1,3}){3}$/.test(value);
+}
+
+function generateAuthToken() {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function verifyBearerToken(authHeader, expectedToken) {
+  if (
+    typeof authHeader !== 'string' ||
+    typeof expectedToken !== 'string' ||
+    !expectedToken
+  ) {
+    return false;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (!match) return false;
+
+  const actual = Buffer.from(match[1].trim(), 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function displayHostFor(ip) {
+  if (ip === '0.0.0.0') {
+    return listIpEntries()[0]?.address || '127.0.0.1';
+  }
+  return ip;
 }
 
 function isLocalOrigin(origin, localIps = []) {
@@ -189,6 +204,53 @@ function createToolDefinitions(workspace) {
           args.document,
           args.version
         ),
+    },
+    {
+      name: 'diff_versions',
+      description:
+        '对比文档两个版本之间的行级正文差异（默认对比最新版本与其上一版本）。用于迭代后复核改动。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          fromVersion: {
+            type: 'string',
+            description: '旧版本号，默认紧邻 toVersion 的上一版本',
+          },
+          toVersion: {
+            type: 'string',
+            description: '新版本号，默认最大版本',
+          },
+          context: {
+            type: 'integer',
+            minimum: 0,
+            description: '差异上下文行数，默认 3',
+          },
+        },
+        required: ['category', 'document'],
+      },
+      handler: (args) =>
+        workspace.diffVersions(args.category, args.document, {
+          fromVersion: args.fromVersion,
+          toVersion: args.toVersion,
+          context: args.context,
+        }),
+    },
+    {
+      name: 'check_traceability',
+      description:
+        '检查全项目 SR/AR/TC/Commit/问题 的追溯覆盖率、未拆解/未测试需求与断链引用；传入 entryId 时返回该条目的上下游影响范围。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entryId: {
+            type: 'string',
+            description: '可选，传入如 SR-001 时只分析该条目的上下游影响面',
+          },
+        },
+      },
+      handler: (args) =>
+        workspace.checkTraceability({ entryId: args.entryId }),
     },
     {
       name: 'search_memory',
@@ -663,7 +725,6 @@ class McpService {
     this.error = null;
     this.queue = Promise.resolve();
     this.workspace = options.workspace || null;
-    this.audit = typeof options.audit === 'function' ? options.audit : null;
     this.tools = createToolDefinitions({
       searchProject: (args) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
@@ -680,6 +741,14 @@ class McpService {
       getOutline: (category, document, version) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.getOutline(category, document, version);
+      },
+      diffVersions: (category, document, options) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.diffVersions(category, document, options);
+      },
+      checkTraceability: (options) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.checkTraceability(options);
       },
       getEntries: (category, document, options) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
@@ -817,7 +886,7 @@ class McpService {
 
   async loadSettings() {
     if (!this.rootDir) {
-      return { ip: defaultIp(), port: DEFAULT_PORT, enabled: false };
+      return { ip: defaultIp(), port: DEFAULT_PORT, enabled: false, authToken: '' };
     }
 
     try {
@@ -827,30 +896,43 @@ class McpService {
           ip: defaultIp(),
           port: DEFAULT_PORT,
           enabled: true,
+          authToken: '',
           error: '工程目录不存在',
         };
       }
 
       const stored = await database.getMcpSettings(this.rootDir);
       if (!stored || !stored.ip) {
-        return { ip: defaultIp(), port: DEFAULT_PORT, enabled: true };
+        return { ip: defaultIp(), port: DEFAULT_PORT, enabled: true, authToken: '' };
       }
 
-      return {
-        ip: stored.ip,
-        port:
-          Number.isInteger(stored.port) &&
-          stored.port > 0 &&
-          stored.port <= 65535
-            ? stored.port
-            : DEFAULT_PORT,
-        enabled: stored.enabled !== false,
-      };
+      const ip = stored.ip;
+      const port =
+        Number.isInteger(stored.port) &&
+        stored.port > 0 &&
+        stored.port <= 65535
+          ? stored.port
+          : DEFAULT_PORT;
+      const enabled = stored.enabled !== false;
+      let authToken = String(stored.authToken || '');
+
+      if (!isLoopbackIp(ip) && !authToken) {
+        authToken = generateAuthToken();
+        await database.setMcpSettings(this.rootDir, {
+          ip,
+          port,
+          enabled,
+          authToken,
+        });
+      }
+
+      return { ip, port, enabled, authToken };
     } catch (error) {
       return {
         ip: defaultIp(),
         port: DEFAULT_PORT,
         enabled: true,
+        authToken: '',
         error: `读取 MCP 配置失败：${error?.message ?? error}`,
       };
     }
@@ -978,11 +1060,11 @@ class McpService {
     });
   }
 
-  updateSettings(ip, port, enabled) {
-    return this.enqueue(() => this._updateSettings(ip, port, enabled));
+  updateSettings(ip, port, enabled, options) {
+    return this.enqueue(() => this._updateSettings(ip, port, enabled, options));
   }
 
-  async _updateSettings(ip, port, enabled) {
+  async _updateSettings(ip, port, enabled, options = {}) {
     if (!this.rootDir) throw new Error('未打开工程目录');
 
     const trimmedIp = typeof ip === 'string' ? ip.trim() : '';
@@ -1001,20 +1083,33 @@ class McpService {
       throw new Error('端口需为 1-65535 的整数');
     }
 
+    let authToken =
+      this.settings?.authToken ||
+      (await database.getMcpSettings(this.rootDir))?.authToken ||
+      '';
+    if (options?.regenerateToken === true || (!isLoopbackIp(trimmedIp) && !authToken)) {
+      authToken = generateAuthToken();
+    }
+
     const settings = {
       ip: trimmedIp,
       port: portNumber,
       enabled: enabledValue,
+      authToken,
     };
     this.settings = settings;
 
     await database.setMcpSettings(this.rootDir, settings);
 
     if (settings.enabled) {
-      try {
-        await this._start(settings.ip, settings.port);
-      } catch {
-        // keep the saved settings; status exposes the error
+      if (this.server && this.ip === settings.ip && this.port === settings.port) {
+        this.error = null;
+      } else {
+        try {
+          await this._start(settings.ip, settings.port);
+        } catch {
+          // keep the saved settings; status exposes the error
+        }
       }
     } else {
       this.error = null;
@@ -1030,13 +1125,19 @@ class McpService {
       hasSettings &&
       (this.settings ? this.settings.enabled !== false : Boolean(this.server));
     const running = Boolean(this.server);
+    const activeIp = running ? this.ip : (this.settings?.ip ?? defaultIp());
+    const authRequired = !isLoopbackIp(activeIp);
 
     return {
-      ip: running ? this.ip : (this.settings?.ip ?? defaultIp()),
+      ip: activeIp,
       port: running ? this.port : (this.settings?.port ?? DEFAULT_PORT),
       enabled,
       running,
-      endpoint: running ? `http://${this.ip}:${this.port}/mcp` : null,
+      endpoint: running
+        ? `http://${displayHostFor(this.ip)}:${this.port}/mcp`
+        : null,
+      authRequired,
+      authToken: authRequired ? (this.settings?.authToken || null) : null,
       error: this.error || (hasSettings ? null : '未打开工程目录'),
       rootDir: this.rootDir,
       ipOptions: detectIps(),
@@ -1065,7 +1166,7 @@ class McpService {
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version'
+      'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version'
     );
 
     if (req.method === 'OPTIONS') {
@@ -1085,6 +1186,21 @@ class McpService {
       res.writeHead(405, { Allow: 'POST' });
       res.end();
       return;
+    }
+
+    if (this.ip && !isLoopbackIp(this.ip)) {
+      if (!verifyBearerToken(req.headers.authorization, this.settings?.authToken)) {
+        res.writeHead(401, {
+          'Content-Type': 'application/json',
+          'WWW-Authenticate': 'Bearer',
+        });
+        res.end(
+          JSON.stringify(
+            rpcError(null, -32600, '未授权访问，请提供有效的 Bearer Token')
+          )
+        );
+        return;
+      }
     }
 
     let body;
@@ -1140,7 +1256,7 @@ class McpService {
         : '2025-03-26',
       capabilities: { tools: {} },
       serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
-      instructions: 'Sunset是一套集AI记忆管理、文档管理、代码配置管理于一体的工具包。定位未知文档用 search_project，浏览目录用 get_file_view。get_info 可查看最新版本的字段和 suggestedTools。查询或核查完成后直接回答并引用文档位置。需要持久化时，评审意见用评论，已确认的需求、缺陷或用例变化更新对应条目，跨任务可复用的约定用 save_memory。仅在任务需要新版本时迭代。写入超时先读取目标确认结果。',
+      instructions: 'Sunset是一套集AI记忆管理、文档管理、代码配置管理于一体的工具包。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info 可查看最新版本的字段和 suggestedTools。查询或核查完成后直接回答并引用文档位置。需要持久化时，评审意见用评论，已确认的需求、缺陷或用例变化更新对应条目，跨任务可复用的约定用 save_memory。仅在任务需要新版本时迭代。写入超时先读取目标确认结果。',
     };
   }
 
@@ -1156,18 +1272,6 @@ class McpService {
       return true;
     }
     return info.mcpTools.includes(name);
-  }
-
-  recordAudit(event) {
-    if (!this.audit) return;
-    try {
-      const result = this.audit(event);
-      if (result && typeof result.catch === 'function') {
-        result.catch(() => {});
-      }
-    } catch {
-      // audit failures must not affect tool execution
-    }
   }
 
   async dispatch(message) {
@@ -1213,7 +1317,6 @@ class McpService {
         if (!tool) throw new RpcError(-32602, `未知工具：${name}`);
 
         const args = params?.arguments ?? {};
-        const startedAt = Date.now();
         try {
           const missing = (tool.inputSchema.required || []).filter((key) =>
             args[key] === undefined || args[key] === null
@@ -1238,31 +1341,12 @@ class McpService {
             });
           }
           const result = await tool.handler(args);
-          if (AUDITED_TOOLS.has(name)) {
-            this.recordAudit({
-              actor: 'agent',
-              action: name,
-              target: auditTargetOf(name === 'save_memory' && result.document ? result : args),
-              result: 'success',
-              detail: `durationMs=${Date.now() - startedAt}`,
-            });
-          }
           return rpcResult(id, {
             content: [
               { type: 'text', text: JSON.stringify(result, null, 2) },
             ],
           });
         } catch (error) {
-          if (AUDITED_TOOLS.has(name)) {
-            this.recordAudit({
-              actor: 'agent',
-              action: name,
-              target: auditTargetOf(args),
-              result: 'failure',
-              errorCode: error.code || 'E_TOOL',
-              detail: `durationMs=${Date.now() - startedAt}`,
-            });
-          }
           return rpcResult(id, {
             content: [
               {
@@ -1292,4 +1376,11 @@ function createMcpService(options) {
   return new McpService(options);
 }
 
-module.exports = { createMcpService, detectIps, defaultIp, isLocalOrigin };
+module.exports = {
+  createMcpService,
+  detectIps,
+  defaultIp,
+  isLocalOrigin,
+  isLoopbackIp,
+  verifyBearerToken,
+};

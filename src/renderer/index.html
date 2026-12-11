@@ -183,6 +183,7 @@
               >
                 迭代
               </button>
+              <button class="toolbar-toggle" id="diff-toggle" type="button" hidden>对比</button>
               <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
             </div>
           </header>
@@ -349,6 +350,21 @@
             <span class="switch-text" id="mcp-enabled-text">已启动</span>
           </label>
         </div>
+        <div class="modal-field" id="mcp-token-field" hidden>
+          <label class="modal-label" for="mcp-token">访问令牌（Bearer Token）</label>
+          <div class="token-row">
+            <input
+              class="modal-input"
+              id="mcp-token"
+              type="text"
+              readonly
+              spellcheck="false"
+            />
+            <button class="btn" id="mcp-token-copy" type="button">复制</button>
+            <button class="btn" id="mcp-token-regenerate" type="button">重置</button>
+          </div>
+          <p class="token-hint">非本机监听时请求需携带 Authorization: Bearer &lt;token&gt;</p>
+        </div>
         <p class="modal-error" id="mcp-error" hidden></p>
         <div class="modal-actions">
           <button class="btn" id="mcp-cancel" type="button">取消</button>
@@ -393,7 +409,7 @@
             </div>
             <div class="about-rule"></div>
             <div class="about-made">
-              MADE WITH <span class="about-heart">♥</span> BY H00523291
+              MADE WITH <span class="about-heart">♥</span> BY HOYOHO
             </div>
           </div>
         </div>
@@ -446,6 +462,11 @@
     <script src="records.js"></script>
     <script src="search.js"></script>
     <script src="zoom.js"></script>
+    <script src="markdown-view.js"></script>
+    <script src="search-panel.js"></script>
+    <script src="mcp-modal.js"></script>
+    <script src="diff-view.js"></script>
+    <script src="comments-panel.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

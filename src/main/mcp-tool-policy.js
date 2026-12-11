@@ -2,6 +2,7 @@ const BASE_MCP_TOOLS = [
   'get_file_view',
   'get_info',
   'get_outline',
+  'diff_versions',
   'create_file',
   'create_directory',
   'iterate_document',

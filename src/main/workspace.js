@@ -13,6 +13,8 @@ const {
 } = require('./policy');
 const memory = require('./memory');
 const { normalizeLines, readSourceView, searchSourceView } = require('./source-view');
+const { diffLines } = require('./diff');
+const { analyzeTraceability } = require('./traceability');
 const { replaceExact } = require('./markdown-edit');
 const {
   entriesView,
@@ -172,7 +174,9 @@ function toolChoices(info) {
     get_entries: true, get_comments: true, write_source: writeSource, patch_source: writeSource,
     patch_entry: writeEntries, save_memory: writeEntries, add_comment: capabilities.comment && state.canAddComment,
     update_comment: modifyComment, delete_comment: modifyComment,
-    iterate_document: capabilities.iterate && state.canIterate, set_status: statusTargets.length > 0,
+    iterate_document: capabilities.iterate && state.canIterate,
+    diff_versions: Boolean(info.versioned),
+    set_status: statusTargets.length > 0,
     delete_file: capabilities.delete && state.canDeleteDocument,
   };
   const availableTools = mcpTools.filter((name) => allowed[name]);
@@ -613,6 +617,91 @@ function createWorkspaceService(getRootDir, options = {}) {
         version: target.version,
         items: memory.parseOutline(data.content),
       };
+    },
+
+    async diffVersions(category, document, options = {}) {
+      const { root, versions, target: toTarget } = await versionState(
+        category,
+        document,
+        options.toVersion
+      );
+
+      let fromTarget = null;
+      if (options.fromVersion) {
+        fromTarget = versions.find(
+          (item) => item.version === String(options.fromVersion)
+        );
+        if (!fromTarget) {
+          throw Object.assign(
+            new Error(`版本不存在：${options.fromVersion}`),
+            {
+              code: 'VERSION_NOT_FOUND',
+              recovery: { tool: 'get_info', verbose: true },
+            }
+          );
+        }
+      } else {
+        const index = versions.findIndex(
+          (item) => item.version === toTarget.version
+        );
+        fromTarget = index >= 0 ? versions[index + 1] || null : null;
+        if (!fromTarget) {
+          throw Object.assign(new Error('没有可用于对比的上一版本'), {
+            code: 'NO_PREVIOUS_VERSION',
+            recovery: { tool: 'get_info', verbose: true },
+          });
+        }
+      }
+
+      const [fromContent, toContent] = await Promise.all([
+        files.readMarkdownText(root, fromTarget.filePath),
+        files.readMarkdownText(root, toTarget.filePath),
+      ]);
+
+      const diff = diffLines(fromContent, toContent, {
+        context: options.context,
+      });
+
+      return {
+        category: categoryKey(category),
+        document: safeName(document, '文档'),
+        fromVersion: fromTarget.version,
+        toVersion: toTarget.version,
+        ...diff,
+      };
+    },
+
+    async checkTraceability(options = {}) {
+      const root = getRoot();
+      const records = [];
+
+      for await (const {
+        category,
+        document,
+        typeId,
+        latest,
+      } of projectDocuments(root)) {
+        if (typeId === 'project-memory') continue;
+        const config = getEntryConfig(typeId);
+        if (!config) continue;
+
+        const content = await files.readMarkdownText(root, latest.filePath);
+        const entries = entriesView(content, config);
+        for (const entry of entries) {
+          records.push({
+            id: entry.id,
+            typeId,
+            category,
+            document,
+            version: latest.version,
+            title: entry.title,
+            line: entry.line,
+            fields: entry.fields,
+          });
+        }
+      }
+
+      return analyzeTraceability(records, { entryId: options.entryId });
     },
 
     async getEntries(category, document, options = {}) {

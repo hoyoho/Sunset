@@ -12,11 +12,12 @@ const {
   getFolderStatus,
   requireStateCapability,
 } = require('./access-policy');
-const { enqueueWrite, isWriteTimedOut } = require('./storage/write-queue');
+const { enqueueWrite } = require('./storage/write-queue');
 const { isOutsideRoot } = require('./storage/paths');
 const deleteProtection = require('./storage/delete-protection');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
+const { diffLines } = require('./diff');
 
 function createDocumentService(getRootDir, options = {}) {
   const workspace = createWorkspaceService(getRootDir, options);
@@ -58,24 +59,8 @@ function createDocumentService(getRootDir, options = {}) {
     };
   }
 
-  function auditTarget(root, value) {
-    if (typeof value !== 'string' || !value) return '';
-    const target = path.isAbsolute(value)
-      ? value
-      : path.resolve(root, value);
-    const relative = path.relative(root, target);
-
-    if (relative && !isOutsideRoot(relative)) {
-      return relative.split(path.sep).join('/');
-    }
-    return value.split(path.sep).join('/');
-  }
-
   const service = {
     workspace,
-
-    audit: async (event = {}) =>
-      database.appendAuditLog(event.rootDir || rootOf(), event),
 
     getInitialFolders,
 
@@ -92,6 +77,15 @@ function createDocumentService(getRootDir, options = {}) {
 
     readMarkdown: (rootDir, filePath) =>
       files.readMarkdown(rootOf(rootDir), filePath),
+
+    diffMarkdown: async (rootDir, fromFilePath, toFilePath) => {
+      const root = rootOf(rootDir);
+      const [oldText, newText] = await Promise.all([
+        files.readMarkdownText(root, fromFilePath),
+        files.readMarkdownText(root, toFilePath),
+      ]);
+      return diffLines(oldText, newText, { context: 3 });
+    },
 
     createMarkdown: async (rootDir, folderPath, baseName) => {
       const root = rootOf(rootDir);
@@ -224,44 +218,23 @@ function createDocumentService(getRootDir, options = {}) {
 
     deleteDirectory: async (rootDir, folderPath) => {
       const root = rootOf(rootDir);
-      const startedAt = Date.now();
-      const audit = (result, errorCode) =>
-        service
-          .audit({
-            rootDir: root,
-            actor: 'ui',
-            action: 'deleteDirectory',
-            target: auditTarget(root, folderPath),
-            result,
-            errorCode,
-            detail: `durationMs=${Date.now() - startedAt}`,
-          })
-          .catch(() => {});
+      const target = path.isAbsolute(folderPath)
+        ? folderPath
+        : path.resolve(root, folderPath);
+      const relative = path.relative(root, target);
 
-      try {
-        const target = path.isAbsolute(folderPath)
-          ? folderPath
-          : path.resolve(root, folderPath);
-        const relative = path.relative(root, target);
-
-        if (!relative || isOutsideRoot(relative)) {
-          throw new Error('路径不在当前目录内');
-        }
-
-        const segments = relative.split(path.sep).filter(Boolean);
-        if (segments.length < 2) {
-          throw new Error('一级目录不支持删除目录');
-        }
-
-        const document = segments[segments.length - 1];
-        const category = segments.slice(0, -1).join('/');
-        const result = await workspace.deleteDirectory(category, document);
-        await audit('success');
-        return result;
-      } catch (error) {
-        await audit('failure', error.code || 'E_IO');
-        throw error;
+      if (!relative || isOutsideRoot(relative)) {
+        throw new Error('路径不在当前目录内');
       }
+
+      const segments = relative.split(path.sep).filter(Boolean);
+      if (segments.length < 2) {
+        throw new Error('一级目录不支持删除目录');
+      }
+
+      const document = segments[segments.length - 1];
+      const category = segments.slice(0, -1).join('/');
+      return workspace.deleteDirectory(category, document);
     },
 
     retryDelete: (rootDir, taskId) =>
@@ -307,45 +280,8 @@ function createDocumentService(getRootDir, options = {}) {
     'cleanupTrash',
   ]) {
     const original = service[name];
-    service[name] = (...args) => {
-      const root = rootOf(args[0]);
-      return enqueueWrite(root, async () => {
-        const startedAt = Date.now();
-        const target = auditTarget(root, args[1]);
-
-        try {
-          const result = await original.apply(service, args);
-          if (!isWriteTimedOut()) {
-            await service
-              .audit({
-                rootDir: root,
-                actor: 'ui',
-                action: name,
-                target,
-                result: 'success',
-                detail: `durationMs=${Date.now() - startedAt}`,
-              })
-              .catch(() => {});
-          }
-          return result;
-        } catch (error) {
-          if (!isWriteTimedOut()) {
-            await service
-              .audit({
-                rootDir: root,
-                actor: 'ui',
-                action: name,
-                target,
-                result: 'failure',
-                errorCode: error.code || 'E_IO',
-                detail: `durationMs=${Date.now() - startedAt}`,
-              })
-              .catch(() => {});
-          }
-          throw error;
-        }
-      });
-    };
+    service[name] = (...args) =>
+      enqueueWrite(rootOf(args[0]), () => original.apply(service, args));
   }
 
   return service;

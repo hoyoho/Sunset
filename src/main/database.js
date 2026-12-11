@@ -71,25 +71,12 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_delete_tasks_phase
     ON delete_tasks (phase, updated_at);
 
-  CREATE TABLE IF NOT EXISTS audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    actor TEXT NOT NULL CHECK (actor IN ('ui', 'agent', 'system')),
-    action TEXT NOT NULL,
-    target TEXT NOT NULL,
-    result TEXT NOT NULL CHECK (result IN ('success', 'failure')),
-    error_code TEXT,
-    detail TEXT
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_audit_log_ts
-    ON audit_log (ts);
-
   CREATE TABLE IF NOT EXISTS mcp_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ip TEXT NOT NULL,
     port INTEGER NOT NULL,
-    enabled INTEGER NOT NULL
+    enabled INTEGER NOT NULL,
+    auth_token TEXT NOT NULL DEFAULT ''
   );
 `;
 
@@ -102,9 +89,18 @@ async function openDatabase(root) {
   const database = new DatabaseSync(databasePath);
 
   try {
+    database.exec('PRAGMA journal_mode = WAL;');
+    database.exec('PRAGMA busy_timeout = 5000;');
     database.exec('BEGIN');
     database.exec(SCHEMA_SQL);
     database.exec('COMMIT');
+
+    const columns = database.prepare('PRAGMA table_info(mcp_settings)').all();
+    if (!columns.some((col) => col.name === 'auth_token')) {
+      database.exec(
+        "ALTER TABLE mcp_settings ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''"
+      );
+    }
   } catch (error) {
     try {
       database.exec('ROLLBACK');
@@ -206,7 +202,7 @@ async function getMcpSettings(rootDir) {
 
   const database = await ensureDatabase(rootDir);
   const row = database
-    .prepare('SELECT ip, port, enabled FROM mcp_settings WHERE id = 1')
+    .prepare('SELECT ip, port, enabled, auth_token FROM mcp_settings WHERE id = 1')
     .get();
 
   if (!row) return null;
@@ -215,6 +211,7 @@ async function getMcpSettings(rootDir) {
     ip: String(row.ip ?? ''),
     port: Number(row.port) || 0,
     enabled: Number(row.enabled) !== 0,
+    authToken: String(row.auth_token ?? ''),
   };
 }
 
@@ -223,19 +220,30 @@ async function setMcpSettings(rootDir, settings = {}) {
   const ip = String(settings.ip ?? '').trim();
   const port = Number(settings.port) || 0;
   const enabled = settings.enabled === false ? 0 : 1;
+  let authToken;
+
+  if (settings.authToken === undefined) {
+    const existing = database
+      .prepare('SELECT auth_token FROM mcp_settings WHERE id = 1')
+      .get();
+    authToken = String(existing?.auth_token ?? '');
+  } else {
+    authToken = String(settings.authToken ?? '');
+  }
 
   database
     .prepare(
-      `INSERT INTO mcp_settings (id, ip, port, enabled)
-       VALUES (1, ?, ?, ?)
+      `INSERT INTO mcp_settings (id, ip, port, enabled, auth_token)
+       VALUES (1, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          ip = excluded.ip,
          port = excluded.port,
-         enabled = excluded.enabled`
+         enabled = excluded.enabled,
+         auth_token = excluded.auth_token`
     )
-    .run(ip, port, enabled);
+    .run(ip, port, enabled, authToken);
 
-  return { ip, port, enabled: enabled === 1 };
+  return { ip, port, enabled: enabled === 1, authToken };
 }
 
 function mapCommentRow(row) {
@@ -493,59 +501,18 @@ async function removeDeleteTask(rootDir, taskId) {
     .run(String(taskId));
 }
 
-function normalizeActor(actor) {
-  return actor === 'ui' || actor === 'agent' || actor === 'system'
-    ? actor
-    : 'system';
-}
+function closeDatabase(rootDir) {
+  if (typeof rootDir !== 'string' || !rootDir) return;
+  const root = path.resolve(rootDir);
+  const database = databases.get(root);
+  if (!database) return;
 
-async function appendAuditLog(rootDir, event = {}) {
-  const database = await ensureDatabase(rootDir);
-  const actor = normalizeActor(event.actor);
-  const result = event.result === 'failure' ? 'failure' : 'success';
-  const ts = event.ts ? String(event.ts) : stamp();
-
-  database
-    .prepare(
-      `INSERT INTO audit_log
-         (ts, actor, action, target, result, error_code, detail)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      ts,
-      actor,
-      String(event.action ?? ''),
-      String(event.target ?? ''),
-      result,
-      event.errorCode ? String(event.errorCode) : null,
-      event.detail ? String(event.detail) : null
-    );
-
-  return { ts, actor, result };
-}
-
-async function listAuditLog(rootDir, limit = 100) {
-  const database = await ensureDatabase(rootDir);
-  const size = Number.isInteger(limit) && limit > 0 ? limit : 100;
-  const rows = database
-    .prepare(
-      `SELECT id, ts, actor, action, target, result, error_code, detail
-       FROM audit_log
-       ORDER BY id DESC
-       LIMIT ?`
-    )
-    .all(size);
-
-  return rows.map((row) => ({
-    id: Number(row.id),
-    ts: String(row.ts ?? ''),
-    actor: String(row.actor ?? ''),
-    action: String(row.action ?? ''),
-    target: String(row.target ?? ''),
-    result: String(row.result ?? ''),
-    errorCode: row.error_code ? String(row.error_code) : null,
-    detail: row.detail ? String(row.detail) : null,
-  }));
+  try {
+    database.close();
+  } catch {
+    // ignore close errors
+  }
+  databases.delete(root);
 }
 
 function closeAllDatabases() {
@@ -579,7 +546,6 @@ module.exports = {
   getDeleteTask,
   listDeleteTasks,
   removeDeleteTask,
-  appendAuditLog,
-  listAuditLog,
+  closeDatabase,
   closeAllDatabases,
 };

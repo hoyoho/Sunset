@@ -10,6 +10,19 @@ const HEADING_PATTERN = /^##\s+(.+?)\s*$/;
 // 0.6 能过滤掉「记忆A / 记忆B」这类只差一个字的短标题。
 const SIMILAR_TITLE_THRESHOLD = 0.6;
 
+function trimBlankEdges(lines) {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start].trim()) start += 1;
+  while (end > start && !lines[end - 1].trim()) end -= 1;
+  return lines.slice(start, end);
+}
+
+function finalizeEntry(entry) {
+  entry.extraLines = trimBlankEdges(entry.extraLines);
+  delete entry.inFieldTable;
+}
+
 function parseEntryList(lines) {
   const entries = [];
   let current = null;
@@ -20,14 +33,22 @@ function parseEntryList(lines) {
 
     if (/^\s*(```|~~~)/.test(line)) {
       inFence = !inFence;
+      if (current) {
+        current.inFieldTable = false;
+        current.extraLines.push(line);
+      }
       continue;
     }
-    if (inFence) continue;
+    if (inFence) {
+      if (current) current.extraLines.push(line);
+      continue;
+    }
 
     const match = HEADING_PATTERN.exec(line);
     if (match) {
       if (current) {
         current.endIndex = index;
+        finalizeEntry(current);
         entries.push(current);
       }
       current = {
@@ -37,24 +58,36 @@ function parseEntryList(lines) {
         endIndex: lines.length,
         fields: [],
         fieldMap: {},
+        extraLines: [],
+        inFieldTable: true,
       };
       continue;
     }
 
-    if (!current || !isTableLine(line)) continue;
+    if (!current) continue;
 
-    const cells = splitCells(line);
-    if (cells.length < 2) continue;
+    if (current.inFieldTable) {
+      if (isTableLine(line)) {
+        const cells = splitCells(line);
+        if (cells.length < 2) continue;
 
-    const label = cells[0].trim();
-    if (!label || label === '字段' || /^-+$/.test(label)) continue;
+        const label = cells[0].trim();
+        if (!label || label === '字段' || /^-+$/.test(label)) continue;
 
-    current.fields.push({ label, value: cells[1].trim() });
-    current.fieldMap[label] = cells[1].trim();
+        current.fields.push({ label, value: cells[1].trim() });
+        current.fieldMap[label] = cells[1].trim();
+        continue;
+      }
+      if (!line.trim()) continue;
+      current.inFieldTable = false;
+    }
+
+    current.extraLines.push(line);
   }
 
   if (current) {
     current.endIndex = lines.length;
+    finalizeEntry(current);
     entries.push(current);
   }
 
@@ -248,6 +281,10 @@ function renderEntry(entry, config) {
     );
   }
 
+  if (Array.isArray(entry.extraLines) && entry.extraLines.length > 0) {
+    lines.push('', ...entry.extraLines);
+  }
+
   return lines;
 }
 
@@ -336,6 +373,7 @@ function updateEntry(content, entryId, patch, config) {
       title,
       values,
       unknownFields: unknownFieldsOf(entry, config),
+      extraLines: entry.extraLines,
     },
     config
   );

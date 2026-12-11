@@ -1211,6 +1211,24 @@ mark.search-hit-current {
   margin: 0;
 }
 
+.markdown .field-table {
+  table-layout: fixed;
+}
+
+.markdown .field-table th:first-child {
+  width: 30%;
+}
+
+@media (max-width: 1160px) and (min-width: 900px) {
+  .markdown .field-table th:first-child {
+    width: 104px;
+  }
+}
+
+.markdown .field-table td {
+  overflow-wrap: anywhere;
+}
+
 .markdown img {
   max-width: 100%;
   height: auto;
@@ -1537,6 +1555,30 @@ mark.search-hit-current {
   margin-bottom: 6px;
 }
 
+.token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.token-row .modal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: 'Cascadia Mono', 'Consolas', monospace;
+  font-size: 12px;
+}
+
+.token-row .btn {
+  flex: 0 0 auto;
+}
+
+.token-hint {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .modal-error {
   margin: 8px 0 0;
   color: var(--danger);
@@ -1860,4 +1902,109 @@ body.no-comments .comment-splitter {
 .markdown mjx-container svg {
   max-width: 100%;
   height: auto;
+}
+
+/* ---------- 版本对比视图 ---------- */
+
+.diff-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diff-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.diff-range {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.diff-stats {
+  display: flex;
+  gap: 10px;
+  font-family: 'Cascadia Mono', 'Consolas', monospace;
+  font-size: 12px;
+}
+
+.diff-stat.add {
+  color: #3fb950;
+}
+
+.diff-stat.remove {
+  color: var(--danger);
+}
+
+.diff-empty {
+  margin: 16px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.diff-hunk {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  font-family: 'Cascadia Mono', 'Consolas', monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.diff-hunk-header {
+  padding: 5px 12px;
+  background: var(--overlay-strong);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 44px 44px 20px minmax(0, 1fr);
+  align-items: start;
+}
+
+.diff-line.add {
+  background: rgba(63, 185, 80, 0.14);
+}
+
+.diff-line.remove {
+  background: rgba(224, 108, 108, 0.14);
+}
+
+.diff-num {
+  padding: 1px 6px;
+  color: var(--line-number);
+  text-align: right;
+  user-select: none;
+  border-right: 1px solid var(--border);
+}
+
+.diff-sign {
+  text-align: center;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.diff-line.add .diff-sign {
+  color: #3fb950;
+}
+
+.diff-line.remove .diff-sign {
+  color: var(--danger);
+}
+
+.diff-text {
+  padding: 1px 10px 1px 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

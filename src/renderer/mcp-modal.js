@@ -1,0 +1,202 @@
+(function () {
+  const mcpModalEl = document.getElementById('mcp-modal');
+  const mcpStatusEl = document.getElementById('mcp-status');
+  const mcpIpEl = document.getElementById('mcp-ip');
+  const mcpPortEl = document.getElementById('mcp-port');
+  const mcpEnabledEl = document.getElementById('mcp-enabled');
+  const mcpEnabledTextEl = document.getElementById('mcp-enabled-text');
+  const mcpTokenFieldEl = document.getElementById('mcp-token-field');
+  const mcpTokenEl = document.getElementById('mcp-token');
+  const mcpTokenCopyEl = document.getElementById('mcp-token-copy');
+  const mcpTokenRegenerateEl = document.getElementById('mcp-token-regenerate');
+  const mcpErrorEl = document.getElementById('mcp-error');
+  const mcpSaveEl = document.getElementById('mcp-save');
+  const mcpCancelEl = document.getElementById('mcp-cancel');
+
+  let deps = null;
+  let savingMcp = false;
+  let currentToken = '';
+
+  function showMcpError(message) {
+    mcpErrorEl.textContent = message;
+    mcpErrorEl.hidden = false;
+  }
+
+  function close() {
+    window.SunsetDialogs.close(mcpModalEl);
+    mcpErrorEl.hidden = true;
+    mcpErrorEl.textContent = '';
+  }
+
+  function updateMcpEnabledText() {
+    mcpEnabledTextEl.textContent = mcpEnabledEl.checked ? '已启动' : '已停止';
+  }
+
+  function isLoopbackSelection(ip) {
+    return ip === '127.0.0.1' || ip === 'localhost' || ip === '::1';
+  }
+
+  function syncTokenField() {
+    const ip = mcpIpEl.value.trim();
+    const show = Boolean(ip) && !isLoopbackSelection(ip);
+    mcpTokenFieldEl.hidden = !show;
+    if (!show) return;
+
+    mcpTokenEl.value = currentToken || '';
+    mcpTokenEl.placeholder = currentToken ? '' : '保存后自动生成';
+    mcpTokenCopyEl.disabled = !currentToken;
+    mcpTokenRegenerateEl.disabled = savingMcp;
+  }
+
+  function renderStatus(status) {
+    if (status.running) {
+      mcpStatusEl.textContent = `运行中 · ${status.endpoint}`;
+    } else if (status.enabled === false) {
+      mcpStatusEl.textContent = '已停止';
+    } else {
+      mcpStatusEl.textContent = `未运行${status.error ? ` · ${status.error}` : ''}`;
+    }
+  }
+
+  async function open() {
+    mcpErrorEl.hidden = true;
+    mcpErrorEl.textContent = '';
+    mcpStatusEl.textContent = '正在读取服务状态…';
+    mcpIpEl.replaceChildren();
+    mcpPortEl.value = '';
+    mcpEnabledEl.checked = false;
+    currentToken = '';
+    updateMcpEnabledText();
+    syncTokenField();
+    window.SunsetDialogs.open(mcpModalEl);
+
+    try {
+      const status = await window.sunset.getMcpSettings();
+      const labels = new Map([
+        ['0.0.0.0', '0.0.0.0（全部网卡）'],
+        ['127.0.0.1', '127.0.0.1（本机）'],
+      ]);
+      const ips = status.ipOptions || [];
+
+      for (const ip of ips) {
+        const option = document.createElement('option');
+        option.value = ip;
+        option.textContent = labels.get(ip) ?? ip;
+        mcpIpEl.append(option);
+      }
+
+      mcpIpEl.value = ips.includes(status.ip) ? status.ip : '127.0.0.1';
+      mcpPortEl.value = String(status.port ?? '');
+      // 开关表示「服务是否真的在运行」：自动启动失败（如端口冲突）时
+      // 主进程会保留启用意图，但 UI 必须显示为关闭，避免假开启。
+      mcpEnabledEl.checked = status.running === true;
+      currentToken = status.authToken || '';
+      updateMcpEnabledText();
+      syncTokenField();
+      renderStatus(status);
+    } catch (error) {
+      mcpStatusEl.textContent = '读取服务状态失败';
+      showMcpError(deps.errorText(error));
+    }
+
+    mcpIpEl.focus();
+  }
+
+  async function save(options = {}) {
+    if (savingMcp) return;
+
+    const ip = mcpIpEl.value.trim();
+    const port = Number(mcpPortEl.value);
+    const enabled = mcpEnabledEl.checked;
+
+    if (!ip) {
+      showMcpError('请选择监听 IP');
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      showMcpError('端口需为 1-65535 的整数');
+      return;
+    }
+
+    savingMcp = true;
+    mcpSaveEl.disabled = true;
+    mcpTokenRegenerateEl.disabled = true;
+
+    try {
+      const status = await window.sunset.saveMcpSettings(ip, port, enabled, options);
+      currentToken = status.authToken || '';
+      syncTokenField();
+
+      if (status.error) {
+        // 启动失败时同步开关到真实状态，避免错误提示下方仍显示「已启动」。
+        mcpEnabledEl.checked = status.running === true;
+        updateMcpEnabledText();
+        mcpStatusEl.textContent = `未运行 · ${status.error}`;
+        showMcpError(status.error);
+        return;
+      }
+
+      if (options.regenerateToken) {
+        mcpErrorEl.hidden = true;
+        renderStatus(status);
+        deps.showToast('已重置 MCP 访问令牌');
+        return;
+      }
+
+      close();
+      deps.showToast(
+        status.running
+          ? `MCP 服务已启动：${status.endpoint}`
+          : 'MCP 服务已停止'
+      );
+    } catch (error) {
+      showMcpError(deps.errorText(error));
+    } finally {
+      savingMcp = false;
+      mcpSaveEl.disabled = false;
+      syncTokenField();
+    }
+  }
+
+  async function copyToken() {
+    if (!currentToken) return;
+    try {
+      await window.sunset.copyText(currentToken);
+      deps.showToast('已复制 MCP 访问令牌');
+    } catch (error) {
+      showMcpError(deps.errorText(error));
+    }
+  }
+
+  function bindEvents() {
+    mcpCancelEl.addEventListener('click', close);
+    mcpSaveEl.addEventListener('click', () => save());
+    mcpEnabledEl.addEventListener('change', updateMcpEnabledText);
+    mcpIpEl.addEventListener('change', syncTokenField);
+    mcpTokenCopyEl.addEventListener('click', copyToken);
+    mcpTokenRegenerateEl.addEventListener('click', () =>
+      save({ regenerateToken: true })
+    );
+    mcpPortEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        save();
+      }
+    });
+    mcpModalEl.addEventListener('pointerdown', (event) => {
+      if (event.target === mcpModalEl) close();
+    });
+  }
+
+  function init(options) {
+    deps = options;
+    bindEvents();
+  }
+
+  window.SunsetMcpModal = {
+    init,
+    open,
+    close,
+    getElement: () => mcpModalEl,
+  };
+})();

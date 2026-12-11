@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
 const http = require('node:http');
+const { DatabaseSync } = require('node:sqlite');
 
 const files = require('../src/main/files');
 const { closeAllDatabases } = require('../src/main/database');
@@ -16,7 +17,7 @@ async function createContext(offset) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-'));
   await files.initializeFolders(root);
   const workspace = createWorkspaceService(() => root);
-  const service = createMcpService({ rootDir: root, workspace, audit: () => {} });
+  const service = createMcpService({ rootDir: root, workspace });
   const port = 42000 + (offset || 0) * 1000 + (process.pid % 1000);
   return {
     root,
@@ -349,4 +350,206 @@ test('MCP HTTP 错误语义', async (t) => {
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
   });
   assert.equal(notification.status, 202);
+});
+
+test('MCP 非本机监听要求 Bearer Token 鉴权并支持重置', async (t) => {
+  const ctx = await createContext(2);
+  t.after(async () => {
+    await ctx.service.stop();
+    ctx.cleanup();
+  });
+
+  const status = await ctx.service.updateSettings('0.0.0.0', ctx.port, true);
+  assert.equal(status.running, true);
+  assert.equal(status.authRequired, true);
+  assert.ok(typeof status.authToken === 'string' && status.authToken.length >= 32);
+  assert.ok(!status.endpoint.includes('0.0.0.0'));
+
+  const noAuth = await request(ctx.port, {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  assert.equal(noAuth.status, 401);
+  assert.equal(noAuth.headers['www-authenticate'], 'Bearer');
+
+  const wrongAuth = await request(ctx.port, {
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer invalid-token',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  assert.equal(wrongAuth.status, 401);
+
+  const preflight = await request(ctx.port, {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://127.0.0.1' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers['access-control-allow-headers'], /Authorization/i);
+
+  const ok = await request(ctx.port, {
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${status.authToken}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json.result, {});
+
+  const rotated = await ctx.service.updateSettings('0.0.0.0', ctx.port, true, {
+    regenerateToken: true,
+  });
+  assert.notEqual(rotated.authToken, status.authToken);
+
+  const staleAuth = await request(ctx.port, {
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${status.authToken}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+  });
+  assert.equal(staleAuth.status, 401);
+
+  const freshAuth = await request(ctx.port, {
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${rotated.authToken}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }),
+  });
+  assert.equal(freshAuth.status, 200);
+});
+
+test('旧版 mcp_settings 表自动迁移 auth_token', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-migrate-'));
+  const metaDir = path.join(root, '.sunset');
+  fs.mkdirSync(metaDir, { recursive: true });
+  const dbPath = path.join(metaDir, 'sunset.db');
+  const legacyDb = new DatabaseSync(dbPath);
+  const port = 45000 + (process.pid % 1000);
+  legacyDb.exec(`
+    CREATE TABLE mcp_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      ip TEXT NOT NULL,
+      port INTEGER NOT NULL,
+      enabled INTEGER NOT NULL
+    );
+    INSERT INTO mcp_settings (id, ip, port, enabled)
+    VALUES (1, '0.0.0.0', ${port}, 1);
+  `);
+  legacyDb.close();
+
+  const workspace = createWorkspaceService(() => root);
+  const service = createMcpService({ rootDir: root, workspace });
+  t.after(async () => {
+    await service.stop();
+    closeAllDatabases();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const status = await service.startFromSettings();
+  assert.equal(status.running, true);
+  assert.equal(status.authRequired, true);
+  assert.ok(typeof status.authToken === 'string' && status.authToken.length >= 32);
+
+  const denied = await request(port, {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  assert.equal(denied.status, 401);
+});
+
+test('MCP diff_versions 版本对比与 check_traceability 追溯分析', async (t) => {
+  const ctx = await createContext(3);
+  t.after(() => ctx.cleanup());
+
+  async function call(name, args, expectedCode) {
+    const reply = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const data = JSON.parse(reply.result.content[0].text);
+    assert.equal(reply.result.isError, expectedCode ? true : undefined, data.message);
+    if (expectedCode) assert.equal(data.code, expectedCode, data.message);
+    return data;
+  }
+
+  await call('create_file', { category: '04_架构设计', name: '架构说明' });
+  await call('write_source', {
+    category: '04_架构设计',
+    document: '架构说明',
+    content: '# 架构\n第一版方案\n结尾\n',
+  });
+  await call('diff_versions', { category: '04_架构设计', document: '架构说明' }, 'NO_PREVIOUS_VERSION');
+
+  await call('set_status', { category: '04_架构设计', document: '架构说明', status: 'review' });
+  await call('iterate_document', { category: '04_架构设计', document: '架构说明' });
+  await call('patch_source', {
+    category: '04_架构设计',
+    document: '架构说明',
+    oldString: '第一版方案',
+    newString: '第二版方案\n补充细节',
+  });
+
+  const diff = await call('diff_versions', { category: '04_架构设计', document: '架构说明' });
+  assert.equal(diff.fromVersion, '0.1');
+  assert.equal(diff.toVersion, '0.2');
+  assert.deepEqual(diff.stats, { added: 2, removed: 1, unchanged: 3 });
+  assert.match(diff.unified, /-第一版方案\n\+第二版方案\n\+补充细节/);
+
+  await call('create_file', { category: '03_系统需求', name: '系统需求' });
+  await call('patch_entry', {
+    category: '03_系统需求',
+    document: '系统需求',
+    operation: 'insert',
+    title: '需求一',
+    fields: { source: 'IR-001', description: '支持导出', acceptance: '导出成功' },
+  });
+  await call('patch_entry', {
+    category: '03_系统需求',
+    document: '系统需求',
+    operation: 'insert',
+    title: '需求二',
+    fields: { source: 'IR-002', description: '支持导入', acceptance: '导入成功' },
+  });
+
+  await call('create_file', { category: '05_分配需求', name: '分配需求' });
+  await call('patch_entry', {
+    category: '05_分配需求',
+    document: '分配需求',
+    operation: 'insert',
+    title: '导出模块',
+    fields: {
+      parentSr: 'SR-001',
+      allocationTarget: 'exporter',
+      description: '实现导出',
+      acceptance: '生成文件',
+    },
+  });
+
+  await call('create_file', { category: '08_测试用例', name: '测试用例' });
+  await call('patch_entry', {
+    category: '08_测试用例',
+    document: '测试用例',
+    operation: 'insert',
+    title: '导出用例',
+    fields: {
+      source: 'AR-001',
+      steps: '点击导出',
+      expected: '下载文件',
+    },
+  });
+
+  const trace = await call('check_traceability', {});
+  assert.equal(trace.summary.srTotal, 2);
+  assert.equal(trace.summary.srWithAr, 1);
+  assert.equal(trace.summary.srWithTc, 1);
+  assert.deepEqual(trace.orphans.srWithoutAr.map((x) => x.id), ['SR-002']);
+
+  const impact = await call('check_traceability', { entryId: 'SR-001' });
+  assert.equal(impact.entry.id, 'SR-001');
+  assert.deepEqual(impact.downstream.map((x) => x.id), ['AR-001', 'TC-001']);
 });

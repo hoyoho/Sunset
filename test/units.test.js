@@ -21,6 +21,9 @@ const {
 const { stamp } = require('../src/main/time');
 const { parseOutline } = require('../src/main/memory');
 const { normalizeLines, readSourceView, searchSourceView } = require('../src/main/source-view');
+const { isLoopbackIp, verifyBearerToken } = require('../src/main/mcp');
+const { diffLines } = require('../src/main/diff');
+const { analyzeTraceability } = require('../src/main/traceability');
 const zoom = require('../src/renderer/zoom');
 const search = require('../src/renderer/search');
 
@@ -146,4 +149,116 @@ test('查找工具纯正则 API', () => {
   assert.equal(search.replaceAll('a', search.buildRegExp('a'), '$1', { literal: true }), '$1');
   assert.equal(search.buildRegExp('', {}), null);
   assert.throws(() => search.buildRegExp('(', { regex: true }), SyntaxError);
+});
+
+test('MCP 环回地址判定与 Bearer Token 校验', () => {
+  assert.equal(isLoopbackIp('127.0.0.1'), true);
+  assert.equal(isLoopbackIp('127.0.1.1'), true);
+  assert.equal(isLoopbackIp('localhost'), true);
+  assert.equal(isLoopbackIp('::1'), true);
+  assert.equal(isLoopbackIp('::ffff:127.0.0.1'), true);
+  assert.equal(isLoopbackIp('0.0.0.0'), false);
+  assert.equal(isLoopbackIp('192.168.1.10'), false);
+  assert.equal(isLoopbackIp(''), false);
+
+  assert.equal(verifyBearerToken('Bearer secret-123', 'secret-123'), true);
+  assert.equal(verifyBearerToken('bearer   secret-123 ', 'secret-123'), true);
+  assert.equal(verifyBearerToken('Basic secret-123', 'secret-123'), false);
+  assert.equal(verifyBearerToken('Bearer wrong', 'secret-123'), false);
+  assert.equal(verifyBearerToken('Bearer secret-124', 'secret-123'), false);
+  assert.equal(verifyBearerToken(undefined, 'secret-123'), false);
+  assert.equal(verifyBearerToken('Bearer any', ''), false);
+});
+
+test('行级 Diff 引擎：无差异、增删改与多 hunk 切分', () => {
+  const same = diffLines('a\r\nb\nc', 'a\nb\nc');
+  assert.deepEqual(same.stats, { added: 0, removed: 0, unchanged: 3 });
+  assert.deepEqual(same.hunks, []);
+  assert.equal(same.unified, '');
+
+  const oldText = Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join('\n');
+  const newLines = Array.from({ length: 12 }, (_, i) => `L${i + 1}`);
+  newLines[1] = 'L2-edited';
+  newLines.splice(10, 0, 'L10.5');
+  const changed = diffLines(oldText, newLines.join('\n'), { context: 1 });
+
+  assert.equal(changed.stats.added, 2);
+  assert.equal(changed.stats.removed, 1);
+  assert.equal(changed.hunks.length, 2);
+  assert.match(changed.unified, /^@@ -1,3 \+1,3 @@/m);
+  assert.match(changed.unified, /-L2\n\+L2-edited/);
+  assert.match(changed.unified, /\+L10\.5/);
+});
+
+test('追溯分析：覆盖率、孤儿需求、断链与环引用防护', () => {
+  const records = [
+    {
+      id: 'SR-001',
+      typeId: 'system-requirement',
+      category: '03_系统需求',
+      document: '鉴权',
+      version: '0.1',
+      title: '登录校验',
+      line: 1,
+      fields: { source: 'IR-001', trace: 'AR-001' },
+    },
+    {
+      id: 'SR-002',
+      typeId: 'system-requirement',
+      category: '03_系统需求',
+      document: '鉴权',
+      version: '0.1',
+      title: '审计导出',
+      line: 20,
+      fields: { source: 'RR-002' },
+    },
+    {
+      id: 'AR-001',
+      typeId: 'allocated-requirement',
+      category: '05_分配需求',
+      document: '后端',
+      version: '0.1',
+      title: 'Token 签发',
+      line: 1,
+      fields: { parentSr: 'SR-001', dependency: 'AR-002' },
+    },
+    {
+      id: 'AR-002',
+      typeId: 'allocated-requirement',
+      category: '05_分配需求',
+      document: '后端',
+      version: '0.1',
+      title: '密钥轮换',
+      line: 15,
+      fields: { parentSr: 'SR-001', dependency: 'AR-001, SR-999' },
+    },
+    {
+      id: 'TC-001',
+      typeId: 'test-case',
+      category: '08_测试用例',
+      document: '鉴权用例',
+      version: '0.1',
+      title: 'Token 验证',
+      line: 1,
+      fields: { source: 'AR-001' },
+    },
+  ];
+
+  const report = analyzeTraceability(records);
+  assert.equal(report.summary.srTotal, 2);
+  assert.equal(report.summary.srWithAr, 1);
+  assert.equal(report.summary.srWithTc, 1);
+  assert.deepEqual(report.orphans.srWithoutAr.map((x) => x.id), ['SR-002']);
+  assert.deepEqual(report.orphans.srWithoutTc.map((x) => x.id), ['SR-002']);
+  assert.equal(report.brokenReferences.length, 1);
+  assert.equal(report.brokenReferences[0].targetId, 'SR-999');
+
+  const impact = analyzeTraceability(records, { entryId: 'sr-001' });
+  assert.equal(impact.entry.id, 'SR-001');
+  assert.deepEqual(impact.upstream.map((x) => x.id), ['IR-001', 'AR-001']);
+  assert.deepEqual(
+    impact.downstream.map((x) => x.id).sort(),
+    ['AR-001', 'AR-002', 'TC-001']
+  );
+  assert.throws(() => analyzeTraceability(records, { entryId: 'SR-404' }), /不存在/);
 });

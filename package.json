@@ -2,7 +2,7 @@
   "name": "sunset",
   "version": "1.0.0",
   "private": true,
-  "description": "Sunset desktop app - tabbed file preview",
+  "description": "Sunset - local-first engineering document workbench with MCP",
   "main": "src/main/index.js",
   "scripts": {
     "vendor": "node scripts/vendor-renderer.js",
@@ -24,7 +24,7 @@
       "package.json"
     ],
     "win": {
-      "icon": "assets/app-icon.png",
+      "icon": "assets/app-icon.ico",
       "target": [
         {
           "target": "nsis",
