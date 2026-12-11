@@ -43,6 +43,7 @@ export function createSourceEditor({
   wrapCode = false,
   onChange,
   onSave,
+  onToggleSource,
 }) {
   const wrapCompartment = new Compartment();
   let suppressChange = false;
@@ -68,9 +69,19 @@ export function createSourceEditor({
               return false;
             },
           },
+          {
+            key: 'Mod-/',
+            run: () => {
+              if (onToggleSource) {
+                onToggleSource();
+                return true;
+              }
+              return false;
+            },
+          },
           indentWithTab,
           ...historyKeymap,
-          ...defaultKeymap,
+          ...defaultKeymap.filter((binding) => binding.key !== 'Mod-/'),
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !suppressChange) {

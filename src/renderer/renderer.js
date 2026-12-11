@@ -710,6 +710,9 @@ function mountActiveEditor(kind) {
       onSave: () => {
         saveSourceEditing();
       },
+      onToggleSource: () => {
+        if (currentSnapshot) sourceToggleEl.click();
+      },
     });
   } else {
     markdownEl.classList.add('is-wysiwyg');
@@ -2092,7 +2095,7 @@ document.addEventListener('keydown', (event) => {
       return;
     }
   }
-  if (withModifier && !event.altKey && !event.shiftKey && event.key === '/') {
+  if (withModifier && !event.altKey && !event.shiftKey && (event.key === '/' || event.code === 'Slash')) {
     if (currentSnapshot) {
       event.preventDefault();
       sourceToggleEl.click();
