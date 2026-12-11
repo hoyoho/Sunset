@@ -4,13 +4,19 @@
   "private": true,
   "description": "Sunset - local-first engineering document workbench with MCP",
   "main": "src/main/index.js",
+  "author": {
+    "name": "Sunset",
+    "email": "sunset@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/hoyoho/Sunset",
   "scripts": {
     "vendor": "node scripts/vendor-renderer.js",
     "test": "node --test",
     "start": "npm run vendor && electron .",
     "dev": "npm run vendor && electron .",
     "pack": "npm run vendor && electron-builder --dir --config.electronDist=node_modules/electron/dist",
-    "build": "npm run vendor && electron-builder --win --config.electronDist=node_modules/electron/dist"
+    "build": "npm run vendor && electron-builder --win --config.electronDist=node_modules/electron/dist",
+    "build:rpm": "npm run vendor && electron-builder --linux rpm --publish never --config.electronDist=node_modules/electron/dist"
   },
   "build": {
     "appId": "com.sunset.app",
@@ -50,6 +56,19 @@
     },
     "portable": {
       "artifactName": "Sunset-${version}.${ext}"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "rpm",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/app-icon.png",
+      "category": "Utility",
+      "synopsis": "Sunset 本地优先工程文档工作台"
     }
   },
   "devDependencies": {
