@@ -1,0 +1,590 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const files = require('../src/main/files');
+const database = require('../src/main/database');
+const { createWorkspaceService } = require('../src/main/workspace');
+const { createMcpService } = require('../src/main/mcp');
+const {
+  tokenizeQuery,
+  normalizeMemoryType,
+  extractRoleFromCategory,
+} = require('../src/main/memory-engine');
+
+async function createContext() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-memv2-'));
+  await files.initializeFolders(root);
+  const workspace = createWorkspaceService(() => root);
+  const service = createMcpService({ workspace });
+
+  async function call(name, args = {}) {
+    const response = await service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const rawText = response.result.content[0].text;
+    assert.equal(response.result.isError, undefined, rawText);
+    return { data: JSON.parse(rawText), rawText };
+  }
+
+  return {
+    root,
+    workspace,
+    service,
+    call,
+    cleanup() {
+      database.closeAllDatabases();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    },
+  };
+}
+
+test('memory-engine 纯函数：中英文分词、大类归一化与角色路径解析', () => {
+  const tokens = tokenizeQuery('SM8850P 双屏刷新率闪烁 usb_bus_dxe');
+  assert.ok(tokens.includes('sm8850p'));
+  assert.ok(tokens.includes('usb_bus_dxe'));
+  assert.ok(tokens.includes('usb'));
+  assert.ok(tokens.includes('刷新'));
+  assert.ok(tokens.includes('闪烁'));
+
+  assert.equal(normalizeMemoryType('红线'), 'constraint');
+  assert.equal(normalizeMemoryType('踩坑'), 'pitfall');
+  assert.equal(normalizeMemoryType('架构决策'), 'decision');
+  assert.equal(normalizeMemoryType('环境'), 'fact');
+  assert.equal(normalizeMemoryType('SOP'), 'workflow');
+
+  assert.equal(extractRoleFromCategory('10_项目记忆'), 'shared');
+  assert.equal(extractRoleFromCategory('10_项目记忆/共享'), 'shared');
+  assert.equal(extractRoleFromCategory('10_项目记忆/DEV'), 'DEV');
+  assert.equal(extractRoleFromCategory('10_项目记忆/ARCH/子目录'), 'ARCH');
+});
+
+test('初始化工程自动创建 10_项目记忆/共享 目录', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  const sharedDir = path.join(ctx.root, '10_项目记忆', '共享');
+  assert.equal(fs.existsSync(sharedDir), true);
+  assert.equal(fs.statSync(sharedDir).isDirectory(), true);
+});
+
+test('多角色大类自动建档、并发安全、跨文档更新与 supersedes 淘汰', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  // 1. 省略 role 传 constraint -> 自动创建 10_项目记忆/共享/红线与约束
+  const { data: sharedConstraint, rawText } = await ctx.call('save_memory', {
+    type: 'constraint',
+    pinned: true,
+    scope: 'global',
+    title: '禁止破坏安卓内部文件系统',
+    content: '所有高风险刷写和分区操作前必须征求用户确认，严禁改动 Android userdata/super。',
+    tags: '安全,红线',
+  });
+  assert.equal(sharedConstraint.status, 'inserted');
+  assert.equal(sharedConstraint.role, 'shared');
+  assert.equal(sharedConstraint.category, '10_项目记忆/共享');
+  assert.equal(sharedConstraint.document, '红线与约束');
+  // 验证 MCP 输出为紧凑 JSON（无 pretty-print 缩进）
+  assert.equal(rawText.includes('\n  '), false);
+
+  // 2. 角色 DEV 并发写 pitfall -> 自动创建 10_项目记忆/DEV/踩坑与避雷，且不产生竞态错误
+  const [devFirst, devSecond] = await Promise.all([
+    ctx.call('save_memory', {
+      role: 'DEV',
+      type: '踩坑',
+      scope: 'kernel/dsi',
+      title: 'UsbStopController 导致双屏白屏',
+      content: 'USB 与 DSI 共用 vreg_l1d_1p2 电源轨，切模式时不可调用 UsbStopController。',
+      tags: 'usb,dsi,电源轨',
+    }),
+    ctx.call('save_memory', {
+      role: 'DEV',
+      type: 'pitfall',
+      scope: 'kernel/dsi',
+      title: 'UsbStopController 导致双屏白屏',
+      content: 'USB 与 DSI 共用 vreg_l1d_1p2 电源轨，切模式时不可调用 UsbStopController。',
+      tags: 'usb,dsi,电源轨',
+    }),
+  ]);
+  const statuses = [devFirst.data.status, devSecond.data.status].sort();
+  assert.deepEqual(statuses, ['inserted', 'similar_entries']);
+  const devInserted = devFirst.data.status === 'inserted' ? devFirst.data : devSecond.data;
+  assert.equal(devInserted.role, 'DEV');
+  assert.equal(devInserted.category, '10_项目记忆/DEV');
+  assert.equal(devInserted.document, '踩坑与避雷');
+
+  // 3. 角色 ARCH 写决策 -> 自动归一化并创建 10_项目记忆/ARCH/关键决策
+  const { data: archDecision } = await ctx.call('save_memory', {
+    role: 'ARCH',
+    type: '架构决策',
+    scope: 'kernel/dsi',
+    title: '采用标准 DRM VRR 协议',
+    content: '硬件 DSI AVR 刷新率调节通过标准 DRM VRR_ENABLED 暴露给 Mutter。',
+    tags: 'vrr,drm,刷新率',
+  });
+  assert.equal(archDecision.status, 'inserted');
+  assert.equal(archDecision.role, 'ARCH');
+  assert.equal(archDecision.document, '关键决策');
+
+  // 4. 多文档场景下仅凭 entryId 自动跨文档定位更新
+  const { data: updated } = await ctx.call('save_memory', {
+    entryId: archDecision.entry.id,
+    content: '硬件 DSI AVR 刷新率调节通过标准 DRM VRR_ENABLED 暴露给 GNOME Mutter 51。',
+  });
+  assert.equal(updated.status, 'updated');
+  assert.equal(updated.document, '关键决策');
+
+  // 5. 新结论通过 supersedes 自动淘汰旧条目
+  const { data: oldFact } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'uefi/usb',
+    title: 'UEFI 使用闭源 UsbBusDxe',
+    content: '早期 v41 使用高通闭源 UsbBusDxe，外接 Hub 无法枚举子端口。',
+    tags: 'uefi,usb',
+  });
+  const { data: newFact } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'uefi/usb',
+    title: 'UEFI 改用开源 MU_BASECORE UsbBusDxe',
+    content: 'v42 起切换为开源 UsbBusDxe + 同步端口扫描，兼容复合 Type-C Hub。',
+    tags: 'uefi,usb,hub',
+    supersedes: oldFact.entry.id,
+  });
+  assert.equal(newFact.status, 'inserted');
+  assert.equal(newFact.superseded.length, 1);
+  assert.equal(newFact.superseded[0].entryId, oldFact.entry.id);
+  assert.equal(newFact.superseded[0].status, 'superseded');
+
+  // 默认检索过滤掉 superseded，status='all' 可见
+  const { data: activeSearch } = await ctx.call('search_memory', { query: 'UsbBusDxe' });
+  assert.equal(activeSearch.total, 1);
+  assert.equal(activeSearch.entries[0].id, newFact.entry.id);
+
+  const { data: allSearch } = await ctx.call('search_memory', {
+    query: 'UsbBusDxe',
+    status: 'all',
+  });
+  assert.equal(allSearch.total, 2);
+});
+
+test('多角色共享检索加权、Checkpoint 隔离与 get_context_brief 压缩恢复', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  await ctx.call('save_memory', {
+    type: 'constraint',
+    pinned: true,
+    scope: 'global',
+    title: '可复用工具放在 tools 目录',
+    content: '不要把可复用脚本放 /tmp，统一放 tools 下并用 README 记录。',
+    tags: '规范,tools',
+  });
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'kernel/dsi',
+    title: '刷新率切换步长未对齐导致花屏',
+    content: 'DSI AVR step 必须按 363 行量化对齐，否则 144Hz 切 48Hz 会出现黑影竖线。',
+    tags: '刷新率,vrr,dsi',
+  });
+  await ctx.call('save_memory', {
+    role: 'ARCH',
+    type: 'decision',
+    scope: 'kernel/dsi',
+    title: '双屏刷新率架构方案',
+    content: '双 DSI 主从接口同步配置 VRR 寄存器，由上游 DRM 属性触发。',
+    tags: '刷新率,架构,dsi',
+  });
+  await ctx.call('save_memory', {
+    role: 'TEST',
+    type: 'workflow',
+    scope: 'kernel/dsi',
+    title: 'VRR 动态刷新率验收手法',
+    content: '全屏打开原生 GTK4 窗口观测 VBLANK 周期并在滚动时检查阶梯拉升。',
+    tags: '测试,vrr,刷新率',
+  });
+
+  // DEV 与 TEST 各自保存独立 checkpoint
+  const { data: devCp } = await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 'vrr-v2',
+    goal: '合入 SM8850P DSI VRR 到正式内核',
+    completed: '已验证 144->48Hz 和 90->30Hz 无闪烁',
+    currentState: 'RPM 编译完成，待安装验证',
+    nextSteps: '安装 7.3.0-10.ylp RPM 并确认 dmesg 无报错',
+    openFiles: 'kernel_work/linux/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c',
+  });
+  assert.equal(devCp.status, 'saved');
+  assert.equal(devCp.checkpoint.role, 'DEV');
+
+  await ctx.call('save_checkpoint', {
+    role: 'TEST',
+    taskKey: 'vrr-verify',
+    goal: '执行全屏 VRR 与省电功耗回归',
+    currentState: '等待 DEV 完成内核安装',
+    blockers: '待新内核重启就绪',
+  });
+
+  // 跨角色检索：DEV 查「刷新率」，同时能搜到 ARCH 和 TEST，且 DEV 排在更靠前
+  const { data: searchRes } = await ctx.call('search_memory', {
+    query: '刷新率 dsi',
+    role: 'DEV',
+    scope: 'kernel/dsi',
+  });
+  assert.equal(searchRes.total, 3);
+  assert.equal(searchRes.entries[0].role, 'DEV');
+  const foundRoles = new Set(searchRes.entries.map((e) => e.role));
+  assert.ok(foundRoles.has('ARCH'));
+  assert.ok(foundRoles.has('TEST'));
+
+  // 仅看本角色 + 共享
+  const { data: scopedSearch } = await ctx.call('search_memory', {
+    query: '刷新率',
+    role: 'DEV',
+    includeOtherRoles: false,
+  });
+  assert.equal(scopedSearch.total, 1);
+  assert.equal(scopedSearch.entries[0].role, 'DEV');
+
+  // 压缩恢复单次调用 get_context_brief
+  const { data: brief } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    task: '完成 VRR 内核刷新率验证',
+    scope: 'kernel/dsi',
+    includePeerCheckpoints: true,
+  });
+  assert.equal(brief.role, 'DEV');
+  assert.equal(brief.checkpoint.taskKey, 'vrr-v2');
+  assert.equal(brief.peerCheckpoints.length, 1);
+  assert.equal(brief.peerCheckpoints[0].role, 'TEST');
+  assert.equal(brief.constraints.length, 1);
+  assert.equal(brief.constraints[0].role, 'shared');
+  assert.equal(brief.pitfalls.length, 1);
+  assert.equal(brief.pitfalls[0].role, 'DEV');
+  assert.ok(brief.relevant.some((item) => item.role === 'ARCH'));
+  assert.ok(brief.rolesAvailable.includes('shared'));
+  assert.ok(brief.rolesAvailable.includes('DEV'));
+  assert.ok(brief.rolesAvailable.includes('ARCH'));
+  assert.ok(brief.rolesAvailable.includes('TEST'));
+
+  // 严控预算时触发 overflowIndex 折叠
+  const { data: tightBrief } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    task: '刷新率',
+    scope: 'kernel/dsi',
+    budgetChars: 800,
+  });
+  assert.ok(tightBrief.stats.usedChars <= 1200);
+  assert.ok(Array.isArray(tightBrief.overflowIndex) && tightBrief.overflowIndex.length >= 1);
+
+  // get_checkpoint & clear
+  const { data: gotCp } = await ctx.call('get_checkpoint', {
+    role: 'DEV',
+    includePeers: true,
+  });
+  assert.equal(gotCp.checkpoint.taskKey, 'vrr-v2');
+  assert.equal(gotCp.peerCheckpoints.length, 1);
+
+  const { data: cleared } = await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 'vrr-v2',
+    clear: true,
+  });
+  assert.equal(cleared.status, 'cleared');
+  const { data: afterClear } = await ctx.call('get_checkpoint', { role: 'DEV' });
+  assert.equal(afterClear.checkpoint, null);
+});
+
+test('audit_memory 确定性记忆体检：重复、陈旧与缺元数据检测', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'build',
+    title: 'Podman 挂载加 Z 选项极慢',
+    content: 'Fedora 下大型内核树挂载不要用 :Z，应使用 --security-opt label=disable。',
+    tags: 'podman,编译',
+  });
+  // 跨角色近似重复条目（且缺 scope 与 tags；显式 allowSimilar=true 模拟历史遗留重复）
+  await ctx.call('save_memory', {
+    role: 'TEST',
+    type: 'pitfall',
+    title: 'Podman 挂载加 Z 选项非常慢',
+    content: '容器内构建不要加 :Z，会导致 SELinux 长时间重打标签。',
+    allowSimilar: true,
+  });
+
+  // 触发一次 DEV 条目的检索命中，使其不再是 never_used
+  await ctx.call('search_memory', { query: 'label=disable' });
+
+  const { data: audit } = await ctx.call('audit_memory', {});
+  assert.equal(audit.summary.total, 2);
+  assert.equal(audit.summary.byRole.DEV, 1);
+  assert.equal(audit.summary.byRole.TEST, 1);
+  assert.equal(audit.possibleDuplicates.length, 1);
+  assert.equal(audit.possibleDuplicates[0].sameRole, false);
+  // TEST 条目未被检索过，应进 staleEntries；且缺 scope/tags 进 incompleteMetadata
+  assert.equal(audit.staleEntries.length, 1);
+  assert.equal(audit.staleEntries[0].role, 'TEST');
+  assert.equal(audit.incompleteMetadata.length, 1);
+  assert.deepEqual(audit.incompleteMetadata[0].missing, ['scope', 'tags']);
+});
+
+
+test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  // 共享层写入一条红线
+  const { data: shared } = await ctx.call('save_memory', {
+    type: 'constraint',
+    pinned: true,
+    scope: 'payment/gateway',
+    title: '支付网关超时阈值不得高于3000ms',
+    content: '所有支付网关调用超时必须 <= 3000ms，严禁调大。',
+    tags: '支付,超时,红线',
+  });
+  assert.equal(shared.status, 'inserted');
+  assert.equal(shared.warnings, undefined);
+
+  // DEV 尝试跨角色写入高度相似条目 -> 被全局查重拦截（不再放行重复）
+  const { data: dupAttempt } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'payment/gateway',
+    title: '支付网关超时阈值不能高于3000ms',
+    content: '支付网关调用超时必须控制在 3000ms 以内。',
+    tags: '支付,超时',
+  });
+  assert.equal(dupAttempt.status, 'similar_entries');
+  assert.equal(dupAttempt.similar[0].id, shared.entry.id);
+  assert.equal(dupAttempt.similar[0].role, 'shared');
+
+  // 写入带日期/进度标题且缺 tags -> 仍写入但返回质量护栏 warnings
+  const { data: noisy } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'workflow',
+    title: '2026-12-13 今日进度记录',
+    content: '调试了接口。',
+  });
+  assert.equal(noisy.status, 'inserted');
+  assert.ok(Array.isArray(noisy.warnings) && noisy.warnings.length >= 2);
+});
+
+test('证据来源 source 锚定与 audit_memory 失效路径检测', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  const realFile = path.join(ctx.root, 'src-demo.js');
+  fs.writeFileSync(realFile, 'module.exports = 1;\n', 'utf8');
+  const goneFile = path.join(ctx.root, 'deleted-driver.c');
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'demo',
+    source: `${realFile}#L1-L5, BUG-012`,
+    title: '有效证据文件记忆',
+    content: '指向存在的源码文件与 BUG 编号。',
+    tags: '证据,demo',
+  });
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'demo',
+    source: `${goneFile}:42`,
+    title: '已删除源码文件的过期踩坑',
+    content: '旧驱动文件已被重构移除。',
+    tags: '驱动,过期',
+  });
+
+  const { data: audit } = await ctx.call('audit_memory', {});
+  assert.equal(audit.summary.sourceMissingCount, 1);
+  assert.equal(audit.sourceMissing.length, 1);
+  assert.equal(audit.sourceMissing[0].title, '已删除源码文件的过期踩坑');
+  assert.ok(audit.sourceMissing[0].missingPaths[0].includes('deleted-driver.c'));
+});
+
+test('本地语义概念向量 + RRF 混合检索：零字面重叠同义词召回与自定义词表', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'kernel/dsi',
+    title: 'SM8850P 硬件 DSI AVR VRR 刷新率步长对齐',
+    content: '双屏 DPU 13.x 必须按 363 行对齐 AVR 寄存器，否则出现黑影竖线。',
+    tags: 'vrr,dsi,dpu',
+  });
+  await ctx.call('save_memory', {
+    role: 'ARCH',
+    type: 'decision',
+    scope: 'storage/db',
+    title: 'SQLite WAL 并发锁超时配置',
+    content: '开启 journal_mode=WAL 并设置 busy_timeout=5000 防止多进程写冲突。',
+    tags: 'sqlite,wal,锁超时',
+  });
+
+  // 1. 零字面重叠查询：「画面卡顿掉帧」vs 记忆里只有「DSI AVR VRR 刷新率」
+  const { data: semSearch } = await ctx.call('search_memory', {
+    query: '画面卡顿掉帧',
+    role: 'DEV',
+  });
+  assert.equal(semSearch.retrievalMode, 'local-hybrid');
+  assert.ok(semSearch.total >= 1);
+  assert.ok(semSearch.entries[0].title.includes('VRR 刷新率'));
+  assert.equal(semSearch.entries[0].matchMode, 'semantic');
+
+  // 2. get_context_brief 同样具备零字面重叠语义召回能力
+  const { data: semBrief } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    task: '屏幕画面卡顿掉帧怎么排查',
+  });
+  assert.equal(semBrief.retrievalMode, 'local-hybrid');
+  assert.ok(semBrief.pitfalls.some((item) => item.title.includes('VRR 刷新率')));
+
+  // 3. 验证向量已缓存进 SQLite memory_vectors 表
+  const cachedVectors = await database.getMemoryVectors(ctx.root, 'local-hybrid');
+  assert.equal(cachedVectors.size, 2);
+
+  // 4. 验证自定义项目同义词表 .sunset/synonyms.json 生效
+  fs.writeFileSync(
+    path.join(ctx.root, '.sunset', 'synonyms.json'),
+    JSON.stringify([['凤凰模块', 'phoenix_engine', '热启动加速器']]),
+    'utf8'
+  );
+  await ctx.call('save_memory', {
+    role: 'ARCH',
+    type: 'fact',
+    scope: 'core',
+    title: 'phoenix_engine 内存占用上限为 64MB',
+    content: '启动期常驻缓冲区禁止超过 64MB。',
+    tags: 'phoenix_engine',
+  });
+  const { data: customSem } = await ctx.call('search_memory', {
+    query: '凤凰模块',
+  });
+  assert.ok(customSem.total >= 1);
+  assert.ok(customSem.entries[0].title.includes('phoenix_engine'));
+});
+
+
+test('Embedding 设置持久化、Mock HTTP 稠密向量缓存与离线自动降级', async (t) => {
+  const http = require('node:http');
+  const { testEmbeddingConnection } = require('../src/main/memory-semantic');
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'alpha',
+    title: '量子引擎冷却泵参数',
+    content: '特殊内部代号 Q-PUMP-99 需保持 24V 供电。',
+    tags: 'qpump',
+  });
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'beta',
+    title: '普通日志轮转策略',
+    content: '按天切分日志并保留 7 天。',
+    tags: 'log',
+  });
+
+  // 启动本地 Mock OpenAI-compatible /v1/embeddings 服务
+  const receivedBatches = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
+      receivedBatches.push(inputs);
+      const data = inputs.map((text, index) => {
+        const str = String(text);
+        // 让「极低温散热故障」与「量子引擎冷却泵」在稠密向量空间强对齐，完全零字面重叠
+        const isQuantum = str.includes('量子引擎') || str.includes('极低温散热故障');
+        return {
+          object: 'embedding',
+          index,
+          embedding: isQuantum ? [0.99, 0.1, 0.05] : [0.05, 0.99, 0.1],
+        };
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const endpoint = `http://127.0.0.1:${port}/v1/embeddings`;
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  // 1. 测试连接探针
+  const ping = await testEmbeddingConnection({
+    endpoint,
+    model: 'mock-bge',
+    timeoutMs: 2000,
+  });
+  assert.equal(ping.ok, true);
+  assert.equal(ping.dims, 3);
+
+  // 2. 写入 SQLite embedding_settings 并验证读取
+  await database.setEmbeddingSettings(ctx.root, {
+    enabled: true,
+    endpoint,
+    model: 'mock-bge',
+    apiKey: 'secret-test',
+    timeoutMs: 2000,
+  });
+  const savedSettings = await database.getEmbeddingSettings(ctx.root);
+  assert.equal(savedSettings.enabled, true);
+  assert.equal(savedSettings.model, 'mock-bge');
+  assert.equal(savedSettings.endpoint, endpoint);
+
+  // 3. 首次混合检索：1 query + 2 entries = 3 条文本送入 Embedding，并缓存进 memory_vectors
+  receivedBatches.length = 0;
+  const { data: firstSearch } = await ctx.call('search_memory', {
+    query: '极低温散热故障',
+  });
+  assert.equal(firstSearch.retrievalMode, 'embedding:mock-bge');
+  assert.ok(firstSearch.total >= 1);
+  assert.equal(firstSearch.entries[0].title, '量子引擎冷却泵参数');
+  assert.equal(receivedBatches.length, 1);
+  assert.equal(receivedBatches[0].length, 3);
+
+  const denseCached = await database.getMemoryVectors(ctx.root, 'embedding:mock-bge');
+  assert.equal(denseCached.size, 2);
+
+  // 4. 第二次检索命中缓存：只需向 Embedding 服务发送 1 条 query（不重复计算记忆条目）
+  receivedBatches.length = 0;
+  const { data: secondSearch } = await ctx.call('search_memory', {
+    query: '极低温散热故障',
+  });
+  assert.equal(secondSearch.retrievalMode, 'embedding:mock-bge');
+  assert.equal(receivedBatches.length, 1);
+  assert.equal(receivedBatches[0].length, 1);
+
+  // 5. 关闭 Mock 服务模拟离线 -> 自动无感降级回 local-hybrid，不报错
+  await new Promise((resolve) => server.close(resolve));
+  const { data: fallbackSearch } = await ctx.call('search_memory', {
+    query: '日志轮转',
+  });
+  assert.equal(fallbackSearch.retrievalMode, 'local-hybrid');
+  assert.equal(fallbackSearch.total, 1);
+  assert.equal(fallbackSearch.entries[0].title, '普通日志轮转策略');
+});

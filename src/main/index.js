@@ -12,7 +12,16 @@ const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
 const { createMcpService } = require('./mcp');
 const { createDocumentService } = require('./document-service');
-const { closeDatabase, closeAllDatabases } = require('./database');
+const {
+  closeDatabase,
+  closeAllDatabases,
+  setEmbeddingSettings,
+} = require('./database');
+const {
+  resolveEmbeddingConfig,
+  testEmbeddingConnection,
+} = require('./memory-semantic');
+const database = require('./database');
 const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
 const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
 const { cleanupTempFiles } = require('./storage/atomic');
@@ -330,6 +339,60 @@ if (!gotSingleInstanceLock) {
     mcpService.updateSettings(ip, port, enabled, options)
   );
 
+  ipcMain.handle('embedding:get-settings', async () => {
+    const rootDir = viewContext?.rootDir || null;
+    const config = await resolveEmbeddingConfig(rootDir, database);
+    return {
+      hasWorkspace: Boolean(rootDir),
+      enabled: config.enabled === true,
+      endpoint: config.endpoint || 'http://127.0.0.1:11434/v1/embeddings',
+      model: config.model || 'bge-m3',
+      apiKey: config.apiKey || '',
+      timeoutMs: config.timeoutMs || 4000,
+      provider: config.provider,
+      source: config.source,
+    };
+  });
+
+  ipcMain.handle('embedding:save-settings', async (_event, settings = {}) => {
+    const rootDir = viewContext?.rootDir;
+    if (!rootDir) {
+      throw new Error('请先打开工程目录，Embedding 设置会保存在当前工程的 .sunset/sunset.db 中');
+    }
+    const endpoint = String(settings.endpoint ?? '').trim();
+    const model = String(settings.model ?? '').trim();
+    const enabled = settings.enabled === true;
+    const timeoutMs = Number(settings.timeoutMs ?? 4000);
+    if (enabled) {
+      if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+        throw new Error('接口地址需以 http:// 或 https:// 开头');
+      }
+      if (!model) {
+        throw new Error('启用时模型名称不能为空');
+      }
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 500 || timeoutMs > 30000) {
+      throw new Error('超时时间需在 500 到 30000 毫秒之间');
+    }
+    const saved = await setEmbeddingSettings(rootDir, {
+      enabled,
+      endpoint,
+      model,
+      apiKey: String(settings.apiKey ?? ''),
+      timeoutMs,
+    });
+    return {
+      hasWorkspace: true,
+      ...saved,
+      provider: saved.enabled ? `embedding:${saved.model}` : 'local-hybrid',
+      source: 'database',
+    };
+  });
+
+  ipcMain.handle('embedding:test', async (_event, settings = {}) =>
+    testEmbeddingConnection(settings)
+  );
+
   ipcMain.handle('dialog:open-directory', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const result = await dialog.showOpenDialog(win, {
@@ -459,6 +522,30 @@ if (!gotSingleInstanceLock) {
 
   ipcMain.handle('memory:delete', (_event, rootDir, filePath, entryId) =>
     documents.deleteMemoryEntryByFile(rootDir, filePath, entryId)
+  );
+
+  ipcMain.handle('memory:search', (_event, args) =>
+    documents.workspace.searchMemory(args)
+  );
+
+  ipcMain.handle('memory:save', (_event, args) =>
+    documents.workspace.saveMemory(args)
+  );
+
+  ipcMain.handle('memory:brief', (_event, args) =>
+    documents.workspace.getContextBrief(args)
+  );
+
+  ipcMain.handle('memory:checkpoints', (_event, args) =>
+    documents.workspace.getCheckpoint(args)
+  );
+
+  ipcMain.handle('memory:save-checkpoint', (_event, args) =>
+    documents.workspace.saveCheckpoint(args)
+  );
+
+  ipcMain.handle('memory:audit', (_event, args) =>
+    documents.workspace.auditMemory(args)
   );
 
   ipcMain.handle(

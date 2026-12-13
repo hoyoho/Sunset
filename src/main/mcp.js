@@ -253,12 +253,95 @@ function createToolDefinitions(workspace) {
         workspace.checkTraceability({ entryId: args.entryId }),
     },
     {
-      name: 'search_memory',
-      description: '查找项目记忆文档与条目。query 匹配标题、标签或正文，省略则列出条目。结果包含文档位置、条目 ID、hash 和正文预览。读取全文请用 get_entries 和 entryId。',
+      name: 'get_context_brief',
+      description:
+        '冷启动或上下文压缩恢复首选：单次调用按优先级与预算拉取当前角色的 Active Checkpoint、公共层及本角色硬约束（constraint/pinned）、相关踩坑记录（pitfall）与关键决策/事实。多角色记忆默认共享可读，并按本角色 > 公共层 > 其他角色加权排序且标明来源 role。',
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string' },
+          role: {
+            type: 'string',
+            description: '当前 Agent 角色名（如 SE/ARCH/DEV/TEST/QA），省略默认 shared（公共层）',
+          },
+          task: {
+            type: 'string',
+            description: '当前任务描述或关键词，用于检索相关踩坑、决策与事实',
+          },
+          scope: {
+            type: 'string',
+            description: '当前涉及的模块/目录作用域（如 kernel/dsi、src/main/mcp）',
+          },
+          roles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选，限定仅从指定角色列表读取记忆（如 ["shared", "DEV", "ARCH"]）',
+          },
+          includeOtherRoles: {
+            type: 'boolean',
+            default: true,
+            description: '是否共享读取其他角色的记忆（默认 true）',
+          },
+          includePeerCheckpoints: {
+            type: 'boolean',
+            default: false,
+            description: '是否附带其他角色当前的活跃 checkpoint 摘要（用于多角色协作交接）',
+          },
+          includeSuperseded: {
+            type: 'boolean',
+            default: false,
+            description: '是否包含已替代（superseded）的历史条目，默认 false',
+          },
+          budgetChars: {
+            type: 'integer',
+            minimum: 800,
+            maximum: 30000,
+            default: 4000,
+            description: '上下文简报字符预算，默认 4000；超出预算的关联条目会折叠进 overflowIndex',
+          },
+        },
+      },
+      handler: (args) => workspace.getContextBrief(args),
+    },
+    {
+      name: 'search_memory',
+      description:
+        '多角色多词加权检索项目记忆。支持中英文分词加权、按 role/roles/type/scope/status 过滤；默认共享读取所有角色并按本角色 > 公共层 > 其他角色排序，仅返回 active 条目（传 status="all" 可看历史）。读取全文请用 get_entries + entryId。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索关键词或短语，省略则按优先级列出条目' },
+          role: { type: 'string', description: '当前角色名，用于亲疏加权排序（默认不偏向特定角色）' },
+          roles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选，限定只检索这些角色的记忆目录',
+          },
+          includeOtherRoles: {
+            type: 'boolean',
+            default: true,
+            description: '当传了 role 时是否同时包含其他角色记忆，默认 true',
+          },
+          type: {
+            type: 'string',
+            description: '按大类过滤：constraint / pitfall / decision / fact / workflow（或中文别名）',
+          },
+          scope: { type: 'string', description: '按作用域加权匹配（如 src/main/mcp）' },
+          status: {
+            type: 'string',
+            enum: ['active', 'superseded', 'archived', 'all'],
+            default: 'active',
+            description: '按条目状态过滤，默认 active',
+          },
+          pinnedOnly: {
+            type: 'boolean',
+            default: false,
+            description: '仅返回置顶（pinned）记忆',
+          },
+          hybrid: {
+            type: 'boolean',
+            default: true,
+            description: '启用本地语义概念向量 + 词法 RRF 混合检索（默认 true，支持零字面重叠同义词召回）',
+          },
           limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
         },
       },
@@ -266,22 +349,98 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'save_memory',
-      description: '保存能指导后续任务的项目约定、已确认的设计决策或可复用的经验。先判断下次遇到什么情况会用到它；只有本轮进度、尝试过程或一次性结果时跳过写入。按主题用 search_memory 检索。同一决策有变化时读取原文，用 entryId 更新为完整的当前结论，可传 expectHash。新主题传 title 和 content。同时省略 category 和 document 时，唯一文档自动选中，多份返回候选，没有则返回 no_document。指定目标需同时提供两个字段。similar_entries 表示尚未写入，确认属于不同主题后才传 allowSimilar=true。超时先查询结果。',
+      description:
+        '保存可指导后续任务的长期记忆（红线约束 constraint、踩坑避雷 pitfall、关键决策 decision、环境事实 fact、流程经验 workflow）。传 role + type 时自动路由到对应角色目录及大类文档，不存在则自动创建（省略 role 写入共享目录）；一次性进度请用 save_checkpoint。更新旧条目传 entryId（无需记住原文档位置，可传 expectHash）。取代旧结论时传 supersedes 自动将旧条目置为 superseded。similar_entries 表示尚未写入，确认非重复后才传 allowSimilar=true。',
       inputSchema: {
         type: 'object',
         properties: {
+          role: {
+            type: 'string',
+            description: '写入的目标角色目录（如 DEV/ARCH/TEST/QA；省略或传 shared 写入「共享」目录，不存在自动创建）',
+          },
           category: VIEW_KEY_SCHEMA.category,
           document: VIEW_KEY_SCHEMA.document,
           title: { type: 'string', description: '使用后续任务能搜到的主题，如「记忆写入超时后的重试」，避免用日期或任务进度命名。' },
-          content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外。示例：记忆写入超时后，先查询目标条目；确认缺失后再重试，以免重复写入。' },
-          type: { type: 'string' },
-          tags: { type: 'string' },
-          entryId: { type: 'string' },
-          expectHash: { type: 'string' },
+          content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外。' },
+          type: {
+            type: 'string',
+            description: '记忆大类：constraint（红线与约束）/ pitfall（踩坑与避雷）/ decision（关键决策）/ fact（环境与事实）/ workflow（流程与经验）',
+          },
+          scope: { type: 'string', description: '适用模块/路径作用域，如 global、kernel/dsi、src/main/mcp' },
+          source: { type: 'string', description: '证据来源（关联代码路径、文档路径、Commit 或 BUG/SR ID，如 src/main/mcp.js#L1501, BUG-012）；audit_memory 会自动校验文件是否存在' },
+          status: {
+            type: 'string',
+            enum: ['active', 'superseded', 'archived'],
+            description: '条目状态，新建默认 active',
+          },
+          pinned: {
+            type: 'boolean',
+            description: '是否置顶为高优红线（常驻 get_context_brief）',
+          },
+          tags: { type: 'string', description: '逗号分隔标签（建议填 2-5 个同义词或症状关键词提升召回）' },
+          entryId: { type: 'string', description: '更新已有条目时传入，支持自动跨文档定位' },
+          expectHash: { type: 'string', description: '乐观锁 hash，更新时推荐传入' },
+          supersedes: {
+            oneOf: [
+              { type: 'string' },
+              { type: 'array', items: { type: 'string' } },
+            ],
+            description: '可选，本次新结论取代的旧条目 ID（单个或数组），写入成功后自动将旧条目标为 superseded',
+          },
           allowSimilar: { type: 'boolean', default: false },
         },
       },
       handler: (args) => workspace.saveMemory(args),
+    },
+    {
+      name: 'save_checkpoint',
+      description:
+        '保存或覆盖当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储；任务彻底结束可传 clear=true 清理。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: { type: 'string', description: '角色名（省略默认 shared）' },
+          taskKey: { type: 'string', default: 'default', description: '任务标识，默认 default' },
+          goal: { type: 'string', description: '当前任务目标' },
+          completed: { type: 'string', description: '已完成的关键步骤或验证结论' },
+          currentState: { type: 'string', description: '当前所处状态/环境现场' },
+          nextSteps: { type: 'string', description: '接下来要做的具体步骤' },
+          blockers: { type: 'string', description: '当前阻塞点、待用户确认事项或风险' },
+          openFiles: { type: 'string', description: '正在处理的关键文件路径' },
+          clear: { type: 'boolean', default: false, description: '为 true 时删除该 checkpoint' },
+        },
+      },
+      handler: (args) => workspace.saveCheckpoint(args),
+    },
+    {
+      name: 'get_checkpoint',
+      description: '读取指定角色的工作现场 checkpoint；传 includePeers=true 可同时查看其他角色的协作进度，传 all=true 列出全部 checkpoint。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: { type: 'string', description: '角色名（省略默认 shared）' },
+          taskKey: { type: 'string', description: '可选，指定任务 key；省略返回该角色最近更新的一条' },
+          includePeers: { type: 'boolean', default: false, description: '是否同时返回其他角色的 checkpoint' },
+          all: { type: 'boolean', default: false, description: '是否列出全部 checkpoint' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+        },
+      },
+      handler: (args) => workspace.getCheckpoint(args),
+    },
+    {
+      name: 'audit_memory',
+      description:
+        '确定性记忆体检（零 LLM 依赖）：按角色/大类/状态汇总记忆分布，扫出疑似重复条目、长期未命中（stale）条目、缺少 type/scope/tags 的不完整条目，以及已取代条目校验结果。适合作为记忆整理与 GUI 健康看板的数据源。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          role: { type: 'string', description: '可选，仅体检指定角色目录；省略体检全部角色' },
+          staleDays: { type: 'integer', minimum: 1, default: 30, description: '超过多少天未命中判定为 stale，默认 30' },
+          duplicateThreshold: { type: 'number', minimum: 0.3, maximum: 1, default: 0.65, description: '疑似重复标题相似度阈值，默认 0.65' },
+          codeRoot: { type: 'string', description: '可选，代码仓库根目录；传入后用于校验相对路径 source 证据文件是否仍存在' },
+        },
+      },
+      handler: (args) => workspace.auditMemory(args),
     },
     {
       name: 'get_entries',
@@ -754,6 +913,10 @@ class McpService {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.getEntries(category, document, options);
       },
+      getContextBrief: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.getContextBrief(args);
+      },
       searchMemory: (args) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.searchMemory(args);
@@ -761,6 +924,18 @@ class McpService {
       saveMemory: (args) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.saveMemory(args);
+      },
+      saveCheckpoint: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.saveCheckpoint(args);
+      },
+      getCheckpoint: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.getCheckpoint(args);
+      },
+      auditMemory: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.auditMemory(args);
       },
       createFile: (category, name) => {
         if (!this.workspace) throw new Error('工作区服务未连接');
@@ -1256,7 +1431,7 @@ class McpService {
         : '2025-03-26',
       capabilities: { tools: {} },
       serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
-      instructions: 'Sunset是一套集AI记忆管理、文档管理、代码配置管理于一体的工具包。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info 可查看最新版本的字段和 suggestedTools。查询或核查完成后直接回答并引用文档位置。需要持久化时，评审意见用评论，已确认的需求、缺陷或用例变化更新对应条目，跨任务可复用的约定用 save_memory。仅在任务需要新版本时迭代。写入超时先读取目标确认结果。',
+      instructions: 'Sunset是一套集多角色AI记忆管理、文档管理、代码配置管理于一体的工具包。新会话冷启动或收到上下文压缩恢复提示（如 [SUNSET_MEMORY_RECOVERY]）时，先以当前角色调用 get_context_brief 恢复红线约束、踩坑记录与工作现场 checkpoint；阶段里程碑或阻塞时用 save_checkpoint 更新进度；跨任务可复用的约束/踩坑/决策/事实/流程用 save_memory（传 role 与 type 自动分目录建档）。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info 可查看最新版本的字段和 suggestedTools。写入超时先读取目标确认结果。',
     };
   }
 
@@ -1343,7 +1518,7 @@ class McpService {
           const result = await tool.handler(args);
           return rpcResult(id, {
             content: [
-              { type: 'text', text: JSON.stringify(result, null, 2) },
+              { type: 'text', text: JSON.stringify(result) },
             ],
           });
         } catch (error) {

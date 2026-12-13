@@ -1,0 +1,19 @@
+{
+  "name": "opencode-sunset-memory-compaction",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 plugin: inject Sunset memory recovery directive during session compaction.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

@@ -6,6 +6,8 @@ const { assertRealPathWithinRoot } = require('./paths');
 
 const ISSUE_FOLDER_NAME = '问题跟踪';
 const ISSUE_DOCUMENTS = ['需求变更', '缺陷记录', '综合问题'];
+const MEMORY_FOLDER_NAME = '项目记忆';
+const SHARED_MEMORY_DIR = '共享';
 
 async function initializeIssueDocuments(rootDir, categoryDir) {
   for (const name of ISSUE_DOCUMENTS) {
@@ -20,6 +22,12 @@ async function initializeIssueDocuments(rootDir, categoryDir) {
       if (error.code !== 'EEXIST') throw error;
     }
   }
+}
+
+async function initializeMemoryDirectories(rootDir, categoryDir) {
+  const sharedDir = path.join(categoryDir, SHARED_MEMORY_DIR);
+  await fs.mkdir(sharedDir, { recursive: true });
+  await assertRealPathWithinRoot(rootDir, sharedDir);
 }
 
 async function initializeFolders(rootDir, folderNames = DEFAULT_FOLDERS) {
@@ -58,6 +66,8 @@ async function initializeFolders(rootDir, folderNames = DEFAULT_FOLDERS) {
 
     if (trimmed === ISSUE_FOLDER_NAME) {
       await initializeIssueDocuments(baseDir, target);
+    } else if (trimmed === MEMORY_FOLDER_NAME) {
+      await initializeMemoryDirectories(baseDir, target);
     }
   }
 
@@ -68,5 +78,6 @@ async function initializeFolders(rootDir, folderNames = DEFAULT_FOLDERS) {
 
 module.exports = {
   ISSUE_DOCUMENTS,
+  SHARED_MEMORY_DIR,
   initializeFolders,
 };

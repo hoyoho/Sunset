@@ -34,8 +34,14 @@ const CASE_FIELDS = [
 
 const MEMORY_FIELDS = [
   { key: 'type', label: '类型' },
+  { key: 'scope', label: '作用域' },
+  { key: 'status', label: '状态' },
+  { key: 'pinned', label: '置顶' },
+  { key: 'source', label: '证据来源' },
   { key: 'content', label: '内容' },
   { key: 'tags', label: '标签' },
+  { key: 'supersededBy', label: '替代条目' },
+  { key: 'updatedAt', label: '更新时间' },
 ];
 
 const COMMIT_FIELDS = [
@@ -153,8 +159,27 @@ const MEMORY_FORM = {
   title: '增加记忆',
   fields: [
     { key: 'title', label: '标题', required: true, full: true },
-    { key: 'type', label: '类型' },
+    {
+      key: 'type',
+      label: '类型',
+      description: '推荐大类：constraint（红线与约束）/ pitfall（踩坑与避雷）/ decision（关键决策）/ fact（环境与事实）/ workflow（流程与经验）',
+    },
+    {
+      key: 'scope',
+      label: '作用域',
+      description: '模块或目录范围，默认 global',
+    },
     { key: 'tags', label: '标签' },
+    {
+      key: 'source',
+      label: '证据来源',
+      description: '关联的代码路径、文档路径、Commit 或 BUG/SR ID（如 src/main/mcp.js#L1501, BUG-012）',
+    },
+    {
+      key: 'pinned',
+      label: '置顶',
+      description: '填写 true 表示核心红线常驻上下文简报',
+    },
     {
       key: 'content',
       label: '内容',

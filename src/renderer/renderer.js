@@ -1,6 +1,7 @@
 const folderTreeEl = document.getElementById('folder-tree');
 const directoryStatusEl = document.getElementById('directory-status');
 const outlineEl = document.getElementById('outline');
+const memoryPanelEl = document.getElementById('memory-panel');
 const sidebarTabEls = document.querySelectorAll('.sidebar-tab');
 const splitterEl = document.getElementById('splitter');
 const commentSplitterEl = document.getElementById('comment-splitter');
@@ -1064,9 +1065,12 @@ function setSidebarView(view) {
 
   folderTreeEl.hidden = view !== 'files';
   outlineEl.hidden = view !== 'outline';
+  if (memoryPanelEl) memoryPanelEl.hidden = view !== 'memory';
 
   if (view === 'outline') {
     renderOutline();
+  } else if (view === 'memory') {
+    window.SunsetMemoryPanel?.refresh();
   } else {
     renderTree();
   }
@@ -1353,7 +1357,13 @@ async function refreshAfterFilesystemChange() {
 async function handleWorkspaceChanged(payload) {
   if (!payload) return;
 
+  if (payload.kind === 'checkpoint') {
+    window.SunsetMemoryPanel?.refreshIfVisible();
+    return;
+  }
+
   await refreshTree();
+  window.SunsetMemoryPanel?.refreshIfVisible();
 
   if (payload.kind === 'fs') {
     await refreshAfterFilesystemChange();
@@ -1895,6 +1905,7 @@ async function openDirectory() {
   selectedFolder = null;
   expandedPaths = new Set();
   await refreshTree();
+  window.SunsetMemoryPanel?.refreshIfVisible();
   resetPreview('请选择左侧文件夹');
   updateDirectoryStatus();
   reportViewContext();
@@ -1916,6 +1927,7 @@ async function closeDirectory() {
   resetPreview('未打开目录', '请通过「文件 → 打开目录」选择根目录');
   updateEditControls();
   await refreshTree();
+  window.SunsetMemoryPanel?.refreshIfVisible();
   updateDirectoryStatus();
   reportViewContext();
   showToast('已关闭目录');
@@ -2061,6 +2073,8 @@ menubarEl.addEventListener('click', (event) => {
     window.SunsetSearchPanel?.open({ replace: true });
   } else if (item.dataset.action === 'mcp-settings') {
     window.SunsetMcpModal?.open();
+  } else if (item.dataset.action === 'embedding-settings') {
+    window.SunsetEmbeddingModal?.open();
   } else if (item.dataset.action === 'about') {
     openAbout();
   } else if (item.dataset.action === 'quit') {
@@ -2081,6 +2095,8 @@ document.addEventListener('keydown', (event) => {
       else if (modal === newFileModalEl) hideNewFileDialog();
       else if (modal === window.SunsetMcpModal?.getElement()) {
         window.SunsetMcpModal.close();
+      } else if (modal === window.SunsetEmbeddingModal?.getElement()) {
+        window.SunsetEmbeddingModal.close();
       } else if (modal === aboutModalEl) hideAboutModal();
       else window.SunsetRecords.closeDialog();
     }
@@ -2341,6 +2357,13 @@ if (window.SunsetMcpModal) {
   });
 }
 
+if (window.SunsetEmbeddingModal) {
+  window.SunsetEmbeddingModal.init({
+    showToast,
+    errorText,
+  });
+}
+
 if (window.SunsetDiffView) {
   window.SunsetDiffView.init({
     markdownEl,
@@ -2386,6 +2409,34 @@ if (window.SunsetRecords) {
     loadFolder,
     selectFolderNode,
     showNewFileDialog,
+    showToast,
+    errorText,
+  });
+}
+
+if (window.SunsetMemoryPanel && memoryPanelEl) {
+  window.SunsetMemoryPanel.init({
+    panelEl: memoryPanelEl,
+    getRootDirectory: () => rootDirectory,
+    openMemoryDocument: async (category, documentName) => {
+      if (!rootDirectory) return;
+      const normalized = `${category}/${documentName}`.replace(/\\/g, '/');
+      const match = (function findByRel(nodes) {
+        for (const node of nodes || []) {
+          const rel = pathSegmentsUnderRoot(node.path).join('/');
+          if (rel === normalized) return node;
+          const nested = findByRel(node.children);
+          if (nested) return nested;
+        }
+        return null;
+      })(folderNodes);
+      if (match) {
+        expandPathTo(folderNodes, match.path);
+        await selectFolderNode(match);
+      } else {
+        await refreshTree();
+      }
+    },
     showToast,
     errorText,
   });

@@ -38,6 +38,11 @@ contextBridge.exposeInMainWorld('sunset', {
   getMcpSettings: () => ipcRenderer.invoke('mcp:get-settings'),
   saveMcpSettings: (ip, port, enabled, options) =>
     ipcRenderer.invoke('mcp:save-settings', ip, port, enabled, options),
+  getEmbeddingSettings: () => ipcRenderer.invoke('embedding:get-settings'),
+  saveEmbeddingSettings: (settings) =>
+    ipcRenderer.invoke('embedding:save-settings', settings),
+  testEmbeddingSettings: (settings) =>
+    ipcRenderer.invoke('embedding:test', settings),
   getLaunchDirectory: () => ipcRenderer.invoke('app:launch-directory'),
   memoryList: (rootDir, filePath) =>
     ipcRenderer.invoke('memory:list', rootDir, filePath),
@@ -47,6 +52,13 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('memory:update', rootDir, filePath, entryId, fields),
   memoryDelete: (rootDir, filePath, entryId) =>
     ipcRenderer.invoke('memory:delete', rootDir, filePath, entryId),
+  memorySearch: (args) => ipcRenderer.invoke('memory:search', args),
+  memorySave: (args) => ipcRenderer.invoke('memory:save', args),
+  memoryBrief: (args) => ipcRenderer.invoke('memory:brief', args),
+  memoryCheckpoints: (args) => ipcRenderer.invoke('memory:checkpoints', args),
+  memorySaveCheckpoint: (args) =>
+    ipcRenderer.invoke('memory:save-checkpoint', args),
+  memoryAudit: (args) => ipcRenderer.invoke('memory:audit', args),
   recordAdd: (rootDir, filePath, typeId, fields) =>
     ipcRenderer.invoke('record:add', rootDir, filePath, typeId, fields),
   getInitialFolders: () => ipcRenderer.invoke('app:initial-folders'),

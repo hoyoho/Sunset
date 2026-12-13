@@ -185,6 +185,9 @@ function summarizeEntry(
   // valuesOf 只会产出配置里声明过的字段，按 key 是否存在判断即可。
   if ('type' in values) summary.type = values.type ?? '';
   if ('tags' in values) summary.tags = tagsOf(values);
+  if ('scope' in values && values.scope) summary.scope = values.scope;
+  if ('status' in values && values.status) summary.status = values.status;
+  if ('pinned' in values && values.pinned) summary.pinned = values.pinned;
 
   return summary;
 }

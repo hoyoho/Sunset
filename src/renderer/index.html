@@ -120,6 +120,9 @@
             <button class="menu-item" type="button" data-action="mcp-settings">
               <span>MCP 服务</span>
             </button>
+            <button class="menu-item" type="button" data-action="embedding-settings">
+              <span>Embedding 服务</span>
+            </button>
           </div>
         </div>
 
@@ -178,9 +181,19 @@
             >
               大纲
             </button>
+            <button
+              class="sidebar-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-view="memory"
+            >
+              记忆
+            </button>
           </div>
           <nav class="folder-tree" id="folder-tree" aria-label="文件"></nav>
           <nav class="outline" id="outline" aria-label="大纲" hidden></nav>
+          <section class="memory-panel" id="memory-panel" aria-label="记忆" hidden></section>
         </aside>
 
       <div class="splitter" id="splitter" role="separator" aria-orientation="vertical"></div>
@@ -427,6 +440,72 @@
       </div>
     </div>
 
+    <div class="modal-backdrop" id="embedding-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="embedding-title">
+        <h2 class="modal-title" id="embedding-title">Embedding 服务设置</h2>
+        <p class="modal-hint" id="embedding-status"></p>
+        <div class="modal-field">
+          <span class="modal-label">启用外部向量模型</span>
+          <label class="switch">
+            <input type="checkbox" id="embedding-enabled" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text" id="embedding-enabled-text">已关闭（使用内置 local-hybrid）</span>
+          </label>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="embedding-endpoint">接口地址（OpenAI 兼容 /v1/embeddings）</label>
+          <input
+            class="modal-input"
+            id="embedding-endpoint"
+            type="text"
+            placeholder="http://127.0.0.1:11434/v1/embeddings"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="embedding-model">模型名称</label>
+          <input
+            class="modal-input"
+            id="embedding-model"
+            type="text"
+            placeholder="bge-m3 / nomic-embed-text / qwen3-embedding:0.6b"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="embedding-apikey">API Key（可选）</label>
+          <input
+            class="modal-input"
+            id="embedding-apikey"
+            type="password"
+            placeholder="本机 Ollama / llama-server 留空即可"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="embedding-timeout">请求超时（毫秒）</label>
+          <input
+            class="modal-input"
+            id="embedding-timeout"
+            type="number"
+            min="500"
+            max="30000"
+            step="100"
+          />
+          <p class="token-hint">服务不可用或超时会自动降级回内置 local-hybrid 语义检索，不影响记忆读取。</p>
+        </div>
+        <p class="modal-error" id="embedding-error" hidden></p>
+        <div class="modal-actions">
+          <button class="btn" id="embedding-test" type="button">测试连接</button>
+          <button class="btn" id="embedding-cancel" type="button">取消</button>
+          <button class="btn primary" id="embedding-save" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+
     <div class="modal-backdrop confirm-backdrop" id="confirm-modal" hidden>
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <h2 class="modal-title" id="confirm-title">确认删除</h2>
@@ -518,8 +597,10 @@
     <script src="markdown-view.js"></script>
     <script src="search-panel.js"></script>
     <script src="mcp-modal.js"></script>
+    <script src="embedding-modal.js"></script>
     <script src="diff-view.js"></script>
     <script src="comments-panel.js"></script>
+    <script src="memory-panel.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>
