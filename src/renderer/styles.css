@@ -2788,6 +2788,26 @@ html[data-theme='warm'] {
   color: var(--danger);
 }
 
+.memory-cp-archive-row {
+  margin-top: 2px;
+}
+
+.memory-cp-archive-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+  text-align: left;
+  word-break: break-all;
+  line-height: 1.4;
+}
+
+.memory-cp-archive-link:hover {
+  text-decoration: underline;
+}
+
 .memory-card-foot {
   font-size: 10px;
   color: var(--text-muted);

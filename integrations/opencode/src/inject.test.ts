@@ -19,6 +19,18 @@ import {
   DEFAULT_SUNSET_MCP_URL,
   resolveSunsetEndpoint,
 } from "./endpoint.ts";
+import {
+  ARCHIVED_OUTPUT_MARKER,
+  FOLDED_TURN_MARKER,
+  collectTrailingAssistantTurn,
+  collectUnarchivedTurns,
+  createArchiveState,
+  foldOldToolOutputs,
+  formatContextBriefNotice,
+  normalizeContextMessages,
+  pruneOversizedToolOutputs,
+  redactSecrets,
+} from "./archive.ts";
 
 const SAMPLE_SUMMARY = `## Objective
 - Fix payment gateway retry backoff and verify sandbox v2.
@@ -232,17 +244,19 @@ test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离
     assert.equal(fromSub.url, "http://127.0.0.1:3928/mcp");
     assert.equal(fromSub.authToken, "");
 
-    // 2. .opencode/opencode.jsonc 中的 Bearer Token 被正确提取，且禁用项被忽略
+    // 2. .opencode/opencode.jsonc 中的 Bearer Token 被正确提取，且禁用项被忽略；同时支持 OpenCode V2 mcp.servers 写法
     const repoB = path.join(tmpRoot, "project-b");
     fs.mkdirSync(path.join(repoB, ".opencode"), { recursive: true });
     fs.writeFileSync(
       path.join(repoB, ".opencode", "opencode.jsonc"),
       JSON.stringify({
         mcp: {
-          sunset_disabled: { url: "http://127.0.0.1:5000/mcp", enabled: false },
-          sunset: {
-            url: "http://10.0.0.5:3930/mcp",
-            headers: { authorization: "Bearer proj-b-token" },
+          servers: {
+            sunset_disabled: { url: "http://127.0.0.1:5000/mcp", enabled: false },
+            sunset: {
+              url: "http://10.0.0.5:3930/mcp",
+              headers: { authorization: "Bearer proj-b-token" },
+            },
           },
         },
       }),
@@ -252,38 +266,801 @@ test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离
       projectDir: repoB,
       globalConfigDir: globalDir,
     });
+    assert.equal(fromRepoB.active, true);
     assert.equal(fromRepoB.source, "project");
     assert.equal(fromRepoB.url, "http://10.0.0.5:3930/mcp");
     assert.equal(fromRepoB.authToken, "proj-b-token");
 
-    // 3. 无工程配置时按 环境变量 -> options -> 全局配置 -> 默认 顺序回退
+    // 2b. 当工程显式将 sunset MCP 设为 enabled: false 时，不再回退全局/options，直接判定为停用
+    const repoDisabled = path.join(tmpRoot, "project-disabled");
+    fs.mkdirSync(repoDisabled, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDisabled, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          servers: {
+            sunset: {
+              type: "remote",
+              url: "http://127.0.0.1:3927/mcp",
+              enabled: false,
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const fromDisabled = resolveSunsetEndpoint({
+      projectDir: repoDisabled,
+      options: { sunsetUrl: "http://127.0.0.1:3999/mcp" },
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromDisabled.active, false);
+    assert.equal(fromDisabled.reason, "mcp_disabled");
+
+    // 3. 无工程配置时按 环境变量 -> options -> 全局配置 -> 未配置静默 顺序回退
     const fromEnv = resolveSunsetEndpoint({
       projectDir: outsideDir,
       options: { sunsetUrl: "http://127.0.0.1:3999/mcp" },
       env: { SUNSET_MCP_URL: "http://127.0.0.1:4001/mcp", SUNSET_MCP_TOKEN: "env-tok" },
       globalConfigDir: globalDir,
     });
+    assert.equal(fromEnv.active, true);
     assert.equal(fromEnv.source, "env");
     assert.equal(fromEnv.url, "http://127.0.0.1:4001/mcp");
     assert.equal(fromEnv.authToken, "env-tok");
+
+    const fromOptions = resolveSunsetEndpoint({
+      projectDir: outsideDir,
+      options: { sunsetUrl: "http://127.0.0.1:3999/mcp", authToken: "opt-tok" },
+      env: {},
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromOptions.active, true);
+    assert.equal(fromOptions.source, "options");
+    assert.equal(fromOptions.url, "http://127.0.0.1:3999/mcp");
 
     const fromGlobal = resolveSunsetEndpoint({
       projectDir: outsideDir,
       env: {},
       globalConfigDir: globalDir,
     });
+    assert.equal(fromGlobal.active, true);
     assert.equal(fromGlobal.source, "global");
     assert.equal(fromGlobal.url, "http://192.168.1.10:3927/mcp");
     assert.equal(fromGlobal.authToken, "global-secret");
 
-    const fromDefault = resolveSunsetEndpoint({
+    const fromUnconfigured = resolveSunsetEndpoint({
       projectDir: outsideDir,
       env: {},
       globalConfigDir: path.join(tmpRoot, "empty-global"),
     });
-    assert.equal(fromDefault.source, "default");
-    assert.equal(fromDefault.url, DEFAULT_SUNSET_MCP_URL);
+    assert.equal(fromUnconfigured.active, false);
+    assert.equal(fromUnconfigured.reason, "unconfigured");
+
+    // 4. 运行时事件中已检测到 Sunset MCP 且未显式禁用时，允许回退到默认本地端口
+    const fromEventFallback = resolveSunsetEndpoint({
+      projectDir: outsideDir,
+      env: {},
+      globalConfigDir: path.join(tmpRoot, "empty-global"),
+      allowDefaultFallback: true,
+    });
+    assert.equal(fromEventFallback.active, true);
+    assert.equal(fromEventFallback.source, "default");
+    assert.equal(fromEventFallback.url, DEFAULT_SUNSET_MCP_URL);
+
+    // 即使 allowDefaultFallback=true，显式 enabled: false 仍必须保持静默
+    const disabledOverridesFallback = resolveSunsetEndpoint({
+      projectDir: repoDisabled,
+      globalConfigDir: globalDir,
+      allowDefaultFallback: true,
+    });
+    assert.equal(disabledOverridesFallback.active, false);
+    assert.equal(disabledOverridesFallback.reason, "mcp_disabled");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("OpenCode 插件：持续归档增量去重、脱敏、超长输出截断确定性与固定块折叠", () => {
+  const dirty =
+    "curl -H 'Authorization: Bearer my-super-secret-token-12345' sk-proj-abc12345678901234 api_key=\"secret_99887766\"";
+  const clean = redactSecrets(dirty);
+  assert.ok(!clean.includes("my-super-secret-token-12345"));
+  assert.ok(!clean.includes("sk-proj-abc12345678901234"));
+  assert.ok(!clean.includes("secret_99887766"));
+  assert.ok(clean.includes("[REDACTED]"));
+
+  const bigOutput = Array.from({ length: 240 }, (_, i) => `line-${i}: payload value`).join("\n");
+  const messages: Array<Record<string, unknown>> = [
+    { role: "user", content: [{ type: "text", text: "开始排查" }] },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", name: "bash", content: bigOutput },
+      ],
+    },
+    { role: "assistant", content: [{ type: "text", text: "收到，看下一条" }] },
+  ];
+
+  const state = createArchiveState();
+  // 先归档原文
+  const firstCollect = collectUnarchivedTurns(messages, state);
+  assert.equal(firstCollect.newTurns, 3);
+  assert.ok(firstCollect.fullChunk.includes("line-120: payload value"));
+  assert.equal(
+    firstCollect.compactChunk.split("\n").length,
+    firstCollect.fullChunk.split("\n").length
+  );
+  const compactStep1 = JSON.parse(firstCollect.compactChunk.split("\n")[1]);
+  const fullStep1 = JSON.parse(firstCollect.fullChunk.split("\n")[1]);
+  assert.equal(compactStep1.step_index, 1);
+  assert.equal(fullStep1.step_index, 1);
+  assert.deepEqual(compactStep1.truncated_fields, ["content"]);
+  assert.ok(compactStep1.content.includes("<truncated "));
+  assert.equal(fullStep1.truncated_fields, undefined);
+  assert.ok(fullStep1.content.includes("line-120: payload value"));
+
+  // 再做超长输出确定性截断（传入 messageLines 直指 transcript_full 精确行号，不额外产生 output-* 文件）
+  const firstPrune = pruneOversizedToolOutputs(messages, {
+    sessionId: "sess/01",
+    thresholdChars: 1200,
+    headChars: 250,
+    tailChars: 200,
+    messageLines: firstCollect.messageLines,
+  });
+  assert.equal(firstPrune.prunedCount, 1);
+  assert.equal(firstPrune.outputsToArchive.length, 0);
+  const prunedText = (messages[1].content as Array<Record<string, unknown>>)[0].content as string;
+  assert.ok(prunedText.includes(ARCHIVED_OUTPUT_MARKER));
+  assert.ok(prunedText.includes("line:2"));
+  assert.ok(prunedText.includes('document="transcript_full"'));
+  assert.ok(prunedText.includes("offset=2, limit=1"));
+  assert.ok(prunedText.includes("13_会话历史/sess_01"));
+
+  // 验证对同一原文重复截断产出逐字节一致（保护 Prompt Cache），且不会把存根重复归档
+  const freshCopy = [
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", name: "bash", content: bigOutput },
+      ],
+    },
+  ];
+  pruneOversizedToolOutputs(freshCopy, {
+    sessionId: "sess/01",
+    thresholdChars: 1200,
+    headChars: 250,
+    tailChars: 200,
+    messageLines: new Map([[freshCopy[0], 2]]),
+  });
+  assert.equal(
+    (freshCopy[0].content as Array<Record<string, unknown>>)[0].content,
+    prunedText
+  );
+
+  const reCollectAfterPrune = collectUnarchivedTurns(messages, state);
+  assert.equal(reCollectAfterPrune.newTurns, 0);
+
+  // 追加足够多消息跨过 chunk 边界，验证固定区块折叠只折叠旧轮次而保留最近窗口
+  const manyMsgs: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < 18; i += 1) {
+    manyMsgs.push({
+      role: "tool",
+      name: "bash",
+      content: `step-${i} ` + "x".repeat(650),
+    });
+  }
+  const folded = foldOldToolOutputs(manyMsgs, {
+    sessionId: "sess-fold",
+    keepRecentMessages: 8,
+    chunkSize: 8,
+    minFoldChars: 600,
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  // (18 - 8) = 10 -> floor(10/8)*8 = 8
+  assert.equal(folded, 8);
+  assert.ok(String(manyMsgs[0].content).includes(FOLDED_TURN_MARKER));
+  assert.ok(String(manyMsgs[7].content).includes(FOLDED_TURN_MARKER));
+  assert.ok(!String(manyMsgs[8].content).includes(FOLDED_TURN_MARKER));
+  assert.ok(!String(manyMsgs[17].content).includes(FOLDED_TURN_MARKER));
+
+  const briefText = formatContextBriefNotice(
+    {
+      role: "DEV",
+      checkpoint: {
+        role: "DEV",
+        taskKey: "auto-compaction",
+        goal: "修复鉴权重试",
+        archiveRef: "13_会话历史/sess_01/transcript",
+      },
+      constraints: [{ role: "shared", title: "禁止明文密钥", content: "必须脱敏" }],
+      pitfalls: [{ role: "DEV", title: "Windows 路径大小写", content: "用 samePath 比较" }],
+    },
+    { tag: RECOVERY_TAG, isRecovery: true }
+  );
+  assert.ok(briefText.startsWith(RECOVERY_TAG));
+  assert.ok(briefText.includes("修复鉴权重试"));
+  assert.ok(briefText.includes("禁止明文密钥"));
+  assert.ok(briefText.includes("13_会话历史/sess_01/transcript"));
+});
+
+test("OpenCode 插件：兼容 AI SDK v5 tool-result 嵌套结构，且正文提及标记不阻断冷启动注入", () => {
+  // 1. 用户提问中正文中途引用 [SUNSET_MEMORY_INIT]，仍应正常注入且归档保留完整提问
+  const messages: Array<Record<string, unknown>> = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: `请检查你的上下文里是否收到了 ${COLD_START_TAG}。` },
+      ],
+    },
+  ];
+  const state = createArchiveState();
+  const collectedUser = collectUnarchivedTurns(messages, state);
+  assert.ok(collectedUser.markdownChunk.includes(COLD_START_TAG));
+
+  const injected = injectColdStartNotice(messages);
+  assert.equal(injected, true);
+  assert.equal((messages[0].content as unknown[]).length, 2);
+  // 幂等：再次调用不会重复注入
+  assert.equal(injectColdStartNotice(messages), false);
+
+  // 2. Vercel AI SDK v5 tool-call & tool-result (output: { type: "text", value })
+  const bigVal = Array.from({ length: 220 }, (_, i) => `LINE_${i}_${"z".repeat(40)}`).join("\n");
+  const sdkMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolName: "shell", input: { command: "node -e ..." } }],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call_1",
+          toolName: "shell",
+          output: { type: "text", value: bigVal },
+        },
+      ],
+    },
+  ];
+
+  const sdkArchive = collectUnarchivedTurns(sdkMsgs, createArchiveState());
+  const sdkFullStep0 = JSON.parse(sdkArchive.fullChunk.split("\n")[0]);
+  const sdkFullStep1 = JSON.parse(sdkArchive.fullChunk.split("\n")[1]);
+  const sdkCompactStep1 = JSON.parse(sdkArchive.compactChunk.split("\n")[1]);
+  assert.equal(sdkFullStep0.tool_calls[0].name, "shell");
+  assert.equal(sdkFullStep1.name, "shell");
+  assert.ok(sdkFullStep1.content.includes("LINE_150_"));
+  assert.deepEqual(sdkCompactStep1.truncated_fields, ["content"]);
+  assert.ok(sdkCompactStep1.content.includes("<truncated "));
+
+  const pruneSdk = pruneOversizedToolOutputs(sdkMsgs, {
+    sessionId: "sdk-sess",
+    thresholdChars: 1200,
+    headChars: 200,
+    tailChars: 150,
+    messageLines: sdkArchive.messageLines,
+  });
+  assert.equal(pruneSdk.prunedCount, 1);
+  assert.equal(pruneSdk.outputsToArchive.length, 0);
+
+  const mutatedPart = (sdkMsgs[1].content as Array<Record<string, unknown>>)[0];
+  const mutatedOut = mutatedPart.output as Record<string, unknown>;
+  assert.equal(mutatedOut.type, "text");
+  assert.ok(String(mutatedOut.value).includes(ARCHIVED_OUTPUT_MARKER));
+  assert.ok(String(mutatedOut.value).includes('document="transcript_full"'));
+  assert.ok(String(mutatedOut.value).includes("offset=2, limit=1"));
+
+  // 3. OpenCode V2 真实格式：{ type: "tool-result", id, name, result: { type: "text", value } }
+  const ocMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", id: "c1", name: "shell", input: { command: "node -e ..." } }],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "c1",
+          name: "shell",
+          result: { type: "text", value: bigVal },
+        },
+      ],
+    },
+  ];
+  const ocPruned = pruneOversizedToolOutputs(ocMsgs, {
+    sessionId: "oc-real",
+    thresholdChars: 1200,
+    headChars: 200,
+    tailChars: 150,
+  });
+  assert.equal(ocPruned.prunedCount, 1);
+  assert.equal(ocPruned.outputsToArchive.length, 0);
+  const ocPart = (ocMsgs[1].content as Array<Record<string, unknown>>)[0];
+  const ocResult = ocPart.result as Record<string, unknown>;
+  assert.equal(typeof ocResult, "object");
+  assert.equal(ocResult.type, "text");
+  assert.ok(String(ocResult.value).includes(ARCHIVED_OUTPUT_MARKER));
+  assert.ok(String(ocResult.value).includes('document="transcript_full"'));
+});
+
+test("OpenCode 插件：默认阈值 16000、放行工具发现/Sunset 回读、归档折叠签名且保留压缩摘要正文", () => {
+  // 1. 默认阈值 16000：10,000 字符普通 shell 不截断，17,000 字符才截断
+  const midShell = "A".repeat(10000);
+  const hugeShell = "B".repeat(17000);
+  const discoveryJson = JSON.stringify({
+    items: Array.from({ length: 24 }, (_, idx) => ({
+      path: `tools.sunset.tool_${idx}`,
+      description: "Sunset tool description " + "d".repeat(120),
+      signature: `tools.sunset.tool_${idx}(args: Record<string, unknown>): Promise<unknown> // ${"s".repeat(700)}`,
+    })),
+    remaining: 0,
+    next: null,
+  });
+  assert.ok(discoveryJson.length > 18000);
+
+  const recallJson = JSON.stringify({
+    projArchive: {
+      matches: [
+        {
+          category: "13_会话历史/ses_prev",
+          document: "output-abc",
+          line: 154,
+          text: "LINE_150_NEEDLE_9981 " + "x".repeat(19000),
+        },
+      ],
+    },
+  });
+  assert.ok(recallJson.length > 18000);
+
+  const runawayExecuteJson = JSON.stringify({
+    items: [
+      {
+        path: "tools.sunset.huge",
+        signature: "s".repeat(66000),
+      },
+    ],
+  });
+  assert.ok(runawayExecuteJson.length > 65000);
+
+  const thresholdMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "tool",
+      content: [
+        { type: "tool-result", id: "m1", name: "shell", result: { type: "text", value: midShell } },
+        { type: "tool-result", id: "m2", name: "execute", result: { type: "text", value: discoveryJson } },
+        { type: "tool-result", id: "m3", name: "execute", result: { type: "text", value: recallJson } },
+        { type: "tool-result", id: "m4", name: "shell", result: { type: "text", value: hugeShell } },
+        { type: "tool-result", id: "m5", name: "execute", result: { type: "text", value: runawayExecuteJson } },
+      ],
+    },
+  ];
+
+  const pruneRes = pruneOversizedToolOutputs(thresholdMsgs, {
+    sessionId: "opt-sess",
+  });
+  assert.equal(pruneRes.prunedCount, 2);
+  const parts = thresholdMsgs[0].content as Array<Record<string, unknown>>;
+  assert.equal((parts[0].result as Record<string, unknown>).value, midShell);
+  assert.equal((parts[1].result as Record<string, unknown>).value, discoveryJson);
+  assert.equal((parts[2].result as Record<string, unknown>).value, recallJson);
+  assert.ok(String((parts[3].result as Record<string, unknown>).value).includes(ARCHIVED_OUTPUT_MARKER));
+  assert.ok(String((parts[4].result as Record<string, unknown>).value).includes(ARCHIVED_OUTPUT_MARKER));
+
+  // 2. transcript 归档：纯工具发现列表折叠、组合 JSON 仅省略发现字段、压缩摘要正文完整保留
+  const compositeJson = JSON.stringify({
+    fvSearch: {
+      items: [
+        { path: "tools.sunset.get_file_view", signature: "tools.sunset.get_file_view(): Promise<unknown>" },
+        { path: "tools.sunset.get_status", signature: "tools.sunset.get_status(): Promise<unknown>" },
+      ],
+      remaining: 1,
+    },
+    brief: { role: "shared", checkpoint: { goal: "保留业务字段" } },
+  });
+
+  const archiveMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "tool",
+      content: [
+        { type: "tool-result", id: "a1", name: "execute", result: { type: "text", value: discoveryJson } },
+        { type: "tool-result", id: "a2", name: "execute", result: { type: "text", value: compositeJson } },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: [
+            "<conversation-checkpoint>",
+            "<summary>",
+            `${RECOVERY_TAG} 自动提示行`,
+            "",
+            "## Objective",
+            "- 保留正文核心目标",
+            "",
+            "## Work State",
+            "### Completed",
+            "- 已完成步骤一",
+            "</summary>",
+            "</conversation-checkpoint>",
+          ].join("\n"),
+        },
+      ],
+    },
+  ];
+
+  const archived = collectUnarchivedTurns(archiveMsgs, createArchiveState(), {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  const compactLines = archived.compactChunk.split("\n");
+  const fullLines = archived.fullChunk.split("\n");
+  assert.equal(compactLines.length, 2);
+  assert.equal(fullLines.length, 2);
+
+  const cStep0 = JSON.parse(compactLines[0]);
+  const fStep0 = JSON.parse(fullLines[0]);
+  assert.equal(cStep0.step_index, 0);
+  assert.equal(fStep0.step_index, 0);
+  assert.deepEqual(cStep0.truncated_fields, ["tool_results"]);
+  assert.equal(cStep0.tool_results[0].content, "<omitted tool discovery: 24 tools>");
+  assert.ok(!cStep0.tool_results[0].content.includes("tools.sunset.tool_0"));
+  assert.ok(cStep0.tool_results[1].content.includes("保留业务字段"));
+  assert.ok(fStep0.tool_results[0].content.includes("tools.sunset.tool_0"));
+  assert.equal(fStep0.truncated_fields, undefined);
+
+  const cStep1 = JSON.parse(compactLines[1]);
+  assert.equal(cStep1.type, "COMPACTION_SUMMARY");
+  assert.ok(!cStep1.content.includes(RECOVERY_TAG));
+  assert.ok(cStep1.content.includes("## Objective"));
+  assert.ok(cStep1.content.includes("保留正文核心目标"));
+  assert.ok(cStep1.content.includes("已完成步骤一"));
+});
+
+test("OpenCode 插件：双层 JSONL 1:1 行号对齐、Thinking 分离、Rewind 同步（方案 B）与尾轮补录", () => {
+  const state = createArchiveState();
+
+  const u1 = { role: "user", content: [{ type: "text", text: "第一轮需求：查日志" }] };
+  const a1 = {
+    role: "assistant",
+    content: [
+      { type: "reasoning", text: "Internal chain of thought..." },
+      { type: "text", text: "第一轮回复：收到" },
+    ],
+  };
+  const u2 = { role: "user", content: [{ type: "text", text: "第二轮旧提问：走偏了" }] };
+  const a2 = { role: "assistant", content: [{ type: "text", text: "第二轮旧回复：待丢弃" }] };
+
+  const r1 = collectUnarchivedTurns([u1, a1, u2, a2], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+    nowIso: "2026-12-14T06:00:00Z",
+  });
+  assert.equal(r1.mode, "append");
+  assert.equal(r1.rewound, false);
+  assert.equal(r1.newTurns, 4);
+  const a1Step = JSON.parse(r1.compactChunk.split("\n")[1]);
+  assert.equal(a1Step.step_index, 1);
+  assert.equal(a1Step.type, "ASSISTANT");
+  assert.equal(a1Step.thinking, "Internal chain of thought...");
+  assert.equal(a1Step.content, "第一轮回复：收到");
+
+  // 1. Rewind 回退到 [u1, a1] 后改发新问题 u2New：compactChunk 与 fullChunk 同步 replace 且同行号对齐
+  const u2New = { role: "user", content: [{ type: "text", text: "第二轮新提问：查归档" }] };
+  const r2 = collectUnarchivedTurns([u1, a1, u2New], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+    nowIso: "2026-12-14T06:01:00Z",
+  });
+  assert.equal(r2.rewound, true);
+  assert.equal(r2.mode, "replace");
+  assert.equal(r2.newTurns, 1);
+  const r2Compact = r2.compactChunk.split("\n").map((l) => JSON.parse(l));
+  const r2Full = r2.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(r2Compact.length, 3);
+  assert.equal(r2Full.length, 3);
+  assert.deepEqual(r2Compact.map((s) => s.step_index), [0, 1, 2]);
+  assert.deepEqual(r2Full.map((s) => s.step_index), [0, 1, 2]);
+  assert.equal(r2Compact[2].content, "第二轮新提问：查归档");
+  assert.ok(!r2.fullChunk.includes("第二轮旧提问：走偏了"));
+
+  // 2. execute 内嵌工具名映射到 tools 数组，且 stub 后 Rewind 仍保留 fullChunk 原文
+  const bigOut = "Z".repeat(17000);
+  const tCall = {
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call",
+        id: "call_abc",
+        name: "execute",
+        input: {
+          code: "await Promise.all([tools.sunset.search_project({ query: 'x' }), tools.sunset.read_source({ category: 'c', document: 'd' })]);",
+        },
+      },
+    ],
+  };
+  const tRes = {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        id: "call_abc",
+        name: "execute",
+        result: { type: "text", value: bigOut },
+      },
+    ],
+  };
+  const discCall = {
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call",
+        id: "call_disc",
+        name: "execute",
+        input: { code: "return search({ namespace: 'sunset', limit: 30 });" },
+      },
+    ],
+  };
+  const discRes = {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        id: "call_disc",
+        name: "execute",
+        result: { type: "text", value: "ok" },
+      },
+    ],
+  };
+
+  const r3 = collectUnarchivedTurns([u1, a1, u2New, tCall, tRes, discCall, discRes], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(r3.mode, "append");
+  assert.equal(r3.rewound, false);
+  const r3Compact = r3.compactChunk.split("\n").map((l) => JSON.parse(l));
+  const r3Full = r3.fullChunk.split("\n").map((l) => JSON.parse(l));
+  // tCall (step 3) 与 tRes (step 4)
+  assert.deepEqual(r3Compact[0].tools ?? r3Compact[0].tool_calls[0].tools, [
+    "sunset.search_project",
+    "sunset.read_source",
+  ]);
+  assert.deepEqual(r3Compact[1].tools, ["sunset.search_project", "sunset.read_source"]);
+  assert.deepEqual(r3Compact[1].truncated_fields, ["content"]);
+  assert.ok(r3Compact[1].content.includes("<truncated "));
+  assert.equal(r3Full[1].content, bigOut);
+  assert.equal(r3Full[1].truncated_fields, undefined);
+  assert.deepEqual(r3Compact[3].tools, ["search(sunset)"]);
+
+  // 上下文中 tRes 被截断为 stub 后再 Rewind（裁掉 discCall/discRes），fullChunk 仍保留 bigOut 原文
+  tRes.content[0].result.value = `... [${ARCHIVED_OUTPUT_MARKER} output-123 | 已截断]`;
+  const rRewindAfterStub = collectUnarchivedTurns([u1, a1, u2New, tCall, tRes], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rRewindAfterStub.rewound, true);
+  assert.equal(rRewindAfterStub.mode, "replace");
+  const stubFull = rRewindAfterStub.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(stubFull.length, 5);
+  assert.equal(stubFull[4].content, bigOut);
+  assert.ok(!rRewindAfterStub.fullChunk.includes("search(sunset)"));
+
+  // 3. 发生上下文压缩后再 Rewind：压缩前记录锁定保留，只裁掉当前新周期被回退的尾部
+  const summaryMsg = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "<conversation-checkpoint>\n<summary>\n## Objective\n- 续做\n\n## Work State\n### Completed\n- 已完成阶段一\n</summary>\n</conversation-checkpoint>",
+      },
+    ],
+  };
+  const rCompact = collectUnarchivedTurns([summaryMsg], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rCompact.mode, "append");
+  assert.equal(rCompact.rewound, false);
+
+  const u3Old = { role: "user", content: [{ type: "text", text: "压缩后旧提问" }] };
+  const a3Old = { role: "assistant", content: [{ type: "text", text: "压缩后旧回复" }] };
+  collectUnarchivedTurns([summaryMsg, u3Old, a3Old], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+
+  const u3New = { role: "user", content: [{ type: "text", text: "压缩后新提问" }] };
+  const rRewindPostCompact = collectUnarchivedTurns([summaryMsg, u3New], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rRewindPostCompact.rewound, true);
+  assert.equal(rRewindPostCompact.mode, "replace");
+  const postCompact = rRewindPostCompact.compactChunk.split("\n").map((l) => JSON.parse(l));
+  const postFull = rRewindPostCompact.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(postCompact.length, postFull.length);
+  assert.deepEqual(
+    postCompact.map((s) => s.step_index),
+    Array.from({ length: postCompact.length }, (_, i) => i)
+  );
+  assert.ok(rRewindPostCompact.fullChunk.includes("第一轮需求：查日志"));
+  assert.ok(rRewindPostCompact.fullChunk.includes("已完成阶段一"));
+  assert.ok(rRewindPostCompact.fullChunk.includes("压缩后新提问"));
+  assert.ok(!rRewindPostCompact.fullChunk.includes("压缩后旧提问"));
+
+  // 4. session.idle 尾轮 Assistant 回复补录 + 幂等去重
+  const finalReply = {
+    role: "assistant",
+    content: [{ type: "text", text: "这是最后一句总结回答，立即归档不漏。" }],
+  };
+  const idle1 = collectTrailingAssistantTurn(finalReply, state);
+  assert.equal(idle1.newTurns, 1);
+  assert.equal(idle1.mode, "append");
+  const idleParsed = JSON.parse(idle1.fullChunk);
+  assert.equal(idleParsed.step_index, postCompact.length);
+  assert.equal(idleParsed.content, "这是最后一句总结回答，立即归档不漏。");
+
+  // 重复 idle 事件不会重复追加
+  const idleDup = collectTrailingAssistantTurn(finalReply, state);
+  assert.equal(idleDup.newTurns, 0);
+  assert.equal(idleDup.compactChunk, "");
+
+  // 下次请求携带 [summaryMsg, u3New, finalReply] 也不会重判 Rewind 或重复追加
+  const nextReq = collectUnarchivedTurns([summaryMsg, u3New, finalReply], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(nextReq.newTurns, 0);
+  assert.equal(nextReq.rewound, false);
+});
+
+test("OpenCode 插件：跨 Compaction Rewind 同步回退 transcript 并计数 rewoundCompactions", () => {
+  const state = createArchiveState();
+  const u1 = { role: "user", content: [{ type: "text", text: "Epoch0 第一问" }] };
+  const a1 = { role: "assistant", content: [{ type: "text", text: "Epoch0 第一答" }] };
+  const u2 = { role: "user", content: [{ type: "text", text: "Epoch0 第二问" }] };
+  const a2 = { role: "assistant", content: [{ type: "text", text: "Epoch0 第二答" }] };
+
+  const e0 = collectUnarchivedTurns([u1, a1, u2, a2], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(e0.epoch, 0);
+
+  const summary1 = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "<conversation-checkpoint>\n<summary>\n## Objective\n- 目标1\n\n## Work State\n### Completed\n- 阶段1\n</summary>\n</conversation-checkpoint>",
+      },
+    ],
+  };
+  const u3 = { role: "user", content: [{ type: "text", text: "Epoch1 提问" }] };
+  const e1 = collectUnarchivedTurns([summary1, u3], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(e1.epoch, 1);
+  assert.equal(e1.rewoundCompactions, 0);
+
+  const summary2 = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "<conversation-checkpoint>\n<summary>\n## Objective\n- 目标2\n\n## Work State\n### Completed\n- 阶段2\n</summary>\n</conversation-checkpoint>",
+      },
+    ],
+  };
+  const u4 = { role: "user", content: [{ type: "text", text: "Epoch2 提问" }] };
+  const e2 = collectUnarchivedTurns([summary2, u4], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(e2.epoch, 2);
+
+  // 1. 跨 1 个 Compaction（从 Epoch2 回退到 Epoch1 的 summary1 之后），保留 Epoch0 + summary1 + u3New，裁掉 summary2 + u4
+  const u3New = { role: "user", content: [{ type: "text", text: "Epoch1 新分支" }] };
+  const rewindToE1 = collectUnarchivedTurns([summary1, u3New], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rewindToE1.rewound, true);
+  assert.equal(rewindToE1.rewoundCompactions, 1);
+  assert.equal(rewindToE1.epoch, 1);
+  assert.equal(rewindToE1.mode, "replace");
+  const linesE1 = rewindToE1.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(linesE1.length, 6);
+  assert.deepEqual(linesE1.map((s) => s.step_index), [0, 1, 2, 3, 4, 5]);
+  assert.ok(rewindToE1.fullChunk.includes("Epoch0 第一问"));
+  assert.ok(rewindToE1.fullChunk.includes("阶段1"));
+  assert.ok(rewindToE1.fullChunk.includes("Epoch1 新分支"));
+  assert.ok(!rewindToE1.fullChunk.includes("阶段2"));
+  assert.ok(!rewindToE1.fullChunk.includes("Epoch2 提问"));
+
+  // 2. 再跨 1 个 Compaction 回退到 Epoch0 的 [u1, a1] 之后
+  const u2New = { role: "user", content: [{ type: "text", text: "Epoch0 新分支" }] };
+  const rewindToE0 = collectUnarchivedTurns([u1, a1, u2New], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rewindToE0.rewound, true);
+  assert.equal(rewindToE0.rewoundCompactions, 1);
+  assert.equal(rewindToE0.epoch, 0);
+  assert.equal(rewindToE0.mode, "replace");
+  const linesE0 = rewindToE0.compactChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(linesE0.length, 3);
+  assert.deepEqual(linesE0.map((s) => s.step_index), [0, 1, 2]);
+  assert.equal(linesE0[2].content, "Epoch0 新分支");
+  assert.ok(!rewindToE0.fullChunk.includes("阶段1"));
+
+  // 3. 再次压缩后，直接跨 Compaction 退回到 Epoch0 首轮新提问（连 u1 都替换掉）
+  collectUnarchivedTurns([summary1, u3], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(state.epoch, 1);
+  const u1BrandNew = { role: "user", content: [{ type: "text", text: "全新重来第一问" }] };
+  const rewindToRoot = collectUnarchivedTurns([u1BrandNew], state, {
+    isCompactionSummary: isCompactionSummaryMessage,
+  });
+  assert.equal(rewindToRoot.rewound, true);
+  assert.equal(rewindToRoot.rewoundCompactions, 1);
+  assert.equal(rewindToRoot.epoch, 0);
+  assert.equal(rewindToRoot.mode, "replace");
+  const rootLines = rewindToRoot.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.equal(rootLines.length, 1);
+  assert.equal(rootLines[0].step_index, 0);
+  assert.equal(rootLines[0].content, "全新重来第一问");
+});
+
+test("OpenCode 插件：V2 ctx.session.context 消息归一化与空消息全量 Rewind 清空", () => {
+  // 1. V2 { messages: [...] } / { data: { messages: [...] } } / V1 { data: [{ info, parts }] } / 空数组
+  const v2 = normalizeContextMessages({
+    messages: [{ role: "user", content: [{ type: "text", text: "v2" }] }],
+  });
+  assert.equal(v2?.length, 1);
+
+  const nested = normalizeContextMessages({
+    data: { messages: [{ role: "assistant", content: "ok" }] },
+  });
+  assert.equal(nested?.length, 1);
+
+  const v1 = normalizeContextMessages({
+    data: [{ info: { role: "assistant" }, parts: [{ type: "text", text: "done" }] }],
+  });
+  assert.deepEqual(v1, [{ role: "assistant", content: [{ type: "text", text: "done" }] }]);
+
+  assert.deepEqual(normalizeContextMessages([]), []);
+  assert.equal(normalizeContextMessages(null), null);
+  assert.equal(normalizeContextMessages({ ok: true }), null);
+
+  // 2. allowEmptyRewind: UI Rewind 到最开头（空会话）时触发 replace="" 清空并回退所有 Compaction
+  const state = createArchiveState();
+  collectUnarchivedTurns(
+    [{ role: "user", content: [{ type: "text", text: "问1" }] }],
+    state,
+    { isCompactionSummary: isCompactionSummaryMessage }
+  );
+  collectUnarchivedTurns(
+    [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "<conversation-checkpoint>\n<summary>\n## Objective\n- obj\n\n## Work State\n### Completed\n- c\n</summary>\n</conversation-checkpoint>",
+          },
+        ],
+      },
+    ],
+    state,
+    { isCompactionSummary: isCompactionSummaryMessage }
+  );
+  assert.equal(state.epoch, 1);
+
+  // 未显式传 allowEmptyRewind 时，空数组安全跳过
+  const noOp = collectUnarchivedTurns([], state);
+  assert.equal(noOp.rewound, false);
+  assert.equal(state.epoch, 1);
+
+  // 显式 allowEmptyRewind=true 时，清零并计数 rewoundCompactions
+  const cleared = collectUnarchivedTurns([], state, { allowEmptyRewind: true });
+  assert.equal(cleared.rewound, true);
+  assert.equal(cleared.mode, "replace");
+  assert.equal(cleared.compactChunk, "");
+  assert.equal(cleared.fullChunk, "");
+  assert.equal(cleared.rewoundCompactions, 1);
+  assert.equal(cleared.epoch, 0);
+  assert.equal(state.nextStepIndex, 0);
 });

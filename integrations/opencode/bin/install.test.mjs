@@ -11,6 +11,7 @@ import {
   parseJsonc,
   parseArgs,
   installPlugin,
+  setPluginEnabled,
   uninstallPlugin,
 } from './install.mjs';
 
@@ -112,6 +113,26 @@ test('OpenCode 插件可编译为单文件并支持全局/工程安装、幂等�
       cfgAfterSecond.plugins[1].options.sunsetUrl,
       'http://127.0.0.1:3927/mcp'
     );
+
+    // 验证 --disable / --enable 开关切换而不卸载文件
+    const disabledRes = setPluginEnabled({ mode: 'global', configDir, enabled: false });
+    assert.equal(disabledRes.enabled, false);
+    const cfgDisabled = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'opencode.jsonc'), 'utf8')
+    );
+    assert.equal(cfgDisabled.plugins[1].options.enabled, false);
+    assert.equal(cfgDisabled.plugins[1].options.role, 'ARCH');
+
+    const enabledRes = setPluginEnabled({ mode: 'global', configDir, enabled: true });
+    assert.equal(enabledRes.enabled, true);
+    const cfgEnabled = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'opencode.jsonc'), 'utf8')
+    );
+    assert.equal(cfgEnabled.plugins[1].options.enabled, true);
+
+    const parsedDisable = parseArgs(['--disable']);
+    assert.equal(parsedDisable.toggleAction, 'disable');
+    assert.equal(parsedDisable.enabled, false);
 
     const uninstalled = uninstallPlugin({ mode: 'global', configDir });
     assert.equal(uninstalled.removedDir, true);

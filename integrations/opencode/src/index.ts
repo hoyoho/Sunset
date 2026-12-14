@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import {
   COLD_START_TAG,
@@ -16,42 +19,29 @@ import {
   parseCompactionSummary,
   textOfMessage,
 } from "./inject";
-import { resolveSunsetEndpoint } from "./endpoint";
-
-function resolveProjectDir(ctx: unknown, event: unknown): string {
-  const ev =
-    event && typeof event === "object"
-      ? (event as Record<string, unknown>)
-      : undefined;
-  const c =
-    ctx && typeof ctx === "object"
-      ? (ctx as Record<string, unknown>)
-      : undefined;
-  const project =
-    c?.project && typeof c.project === "object"
-      ? (c.project as Record<string, unknown>)
-      : undefined;
-
-  for (const candidate of [
-    ev?.directory,
-    ev?.cwd,
-    c?.directory,
-    c?.worktree,
-    project?.worktree,
-  ]) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return candidate.trim();
-    }
-  }
-  return process.cwd();
-}
+import { resolveSunsetEndpoint, type ResolvedSunsetEndpoint } from "./endpoint";
+import {
+  collectTrailingAssistantTurn,
+  collectUnarchivedTurns,
+  createArchiveState,
+  foldOldToolOutputs,
+  formatContextBriefNotice,
+  normalizeContextMessages,
+  pruneOversizedToolOutputs,
+  sanitizeSessionId,
+  type ArchiveCollectResult,
+  type ArchiveState,
+  type ContextBriefLike,
+} from "./archive";
 
 interface Options {
+  /** 插件总开关，默认 true；设为 false 时完全静默不挂载/不改写任何会话内容。 */
+  enabled?: unknown;
   /** 自定义压缩后恢复提示。 */
   directive?: unknown;
   /** 可选默认角色名（如 DEV/ARCH/TEST），留空则由会话提示词决定（自动镜像 checkpoint 默认落 shared）。 */
   role?: unknown;
-  /** Sunset MCP 地址，用于压缩后异步自动镜像 checkpoint，默认 http://127.0.0.1:3927/mcp。 */
+  /** Sunset MCP 地址；未设置时依次读取工程目录 mcp.servers.sunset/mcp.sunset -> SUNSET_MCP_URL -> 全局配置。 */
   sunsetUrl?: unknown;
   /** 可选 Bearer Token（仅非本机 Sunset 需要）。 */
   authToken?: unknown;
@@ -59,36 +49,187 @@ interface Options {
   autoCheckpoint?: unknown;
   /** 是否在全新会话首轮注入冷启动提示，默认 true。 */
   coldStart?: unknown;
+  /** 是否持续归档会话原文到 Sunset 13_会话历史，默认 true。 */
+  archiveSession?: unknown;
+  /** 是否在冷启动/压缩恢复时自动预取并注入 Sunset get_context_brief，默认 true。 */
+  autoBrief?: unknown;
+  /** 工具输出超过多少字符时即时归档并保留前后预览，默认 16000；设为 0 关闭。 */
+  outputTruncateChars?: unknown;
+  /** 是否按固定区块折叠旧轮次工具输出，默认 true。 */
+  foldOldOutputs?: unknown;
+  /** 折叠时保留最近多少条消息不折叠，默认 12。 */
+  foldKeepRecent?: unknown;
+  /** 折叠固定块大小（消息数），默认 20。 */
+  foldChunkSize?: unknown;
   /** 连续多少次工具调用未写入 Sunset 时触发一次写入脉冲提醒，默认 15；设为 0 关闭。 */
   pulseInterval?: unknown;
 }
 
-function buildPostCompactionNotice(options: Options): string {
-  if (typeof options.directive === "string" && options.directive.trim()) {
-    return options.directive.trim();
+const DEBUG_SNAPSHOT_ENABLED =
+  String(process.env.SUNSET_PLUGIN_DEBUG ?? "").trim() === "1" ||
+  String(process.env.SUNSET_PLUGIN_DEBUG ?? "").trim().toLowerCase() === "true";
+
+const STATUS_FILE_PATH = path.join(
+  os.tmpdir(),
+  "sunset-opencode-plugin-status.json"
+);
+
+function extractTextField(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const t = (item as Record<string, unknown>).text;
+          if (typeof t === "string") return t;
+          const c = (item as Record<string, unknown>).content;
+          if (typeof c === "string") return c;
+        }
+        return "";
+      })
+      .join("\n");
   }
-  if (typeof options.role === "string" && options.role.trim()) {
-    const role = options.role.trim();
-    return `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先调用 \`get_context_brief\`（role="${role}"，并传入当前 task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请顺手用 \`save_memory\` 持久化；若压缩后已处理过，则无需重复调用。`;
-  }
-  return DEFAULT_POST_COMPACTION_NOTICE;
+  return "";
 }
 
-function buildColdStartNotice(options: Options): string {
-  if (typeof options.role === "string" && options.role.trim()) {
-    const role = options.role.trim();
-    return `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先调用 Sunset MCP 的 \`get_context_brief\`（role="${role}"）恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请用 \`save_checkpoint\` / \`save_memory\` 沉淀。`;
+function extractDirFromSystemText(systemText: string): string {
+  if (!systemText) return "";
+  const patterns = [
+    /(?:working\s+directory|workspace(?:\s+root)?|project\s+directory|cwd)\s*[:=]\s*([^\r\n"'<>]+)/i,
+    /<(?:working_directory|workspace|cwd)>\s*([^<\r\n]+)\s*<\/(?:working_directory|workspace|cwd)>/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(systemText);
+    if (!m) continue;
+    const candidate = m[1].trim().replace(/[.,;]+$/, "");
+    if (!candidate) continue;
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // ignore invalid path checks
+    }
   }
-  return DEFAULT_COLD_START_NOTICE;
+  return "";
 }
 
-function sessionKeyOf(event: unknown): string {
-  if (!event || typeof event !== "object") return "default";
-  const record = event as Record<string, unknown>;
-  const direct = record.sessionID ?? record.sessionId;
-  if (typeof direct === "string" && direct) return direct;
-  const session = record.session as Record<string, unknown> | undefined;
-  if (session && typeof session.id === "string" && session.id) return session.id;
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object"
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function resolveProjectDir(
+  ctx: unknown,
+  firstArg?: unknown,
+  secondArg?: unknown
+): string {
+  const c = asRecord(ctx);
+  const a1 = asRecord(firstArg);
+  const a2 = asRecord(secondArg);
+
+  const containers = [
+    a1,
+    a2,
+    asRecord(a1?.session),
+    asRecord(a2?.session),
+    asRecord(a1?.project),
+    asRecord(a2?.project),
+    c,
+    asRecord(c?.project),
+  ];
+
+  for (const box of containers) {
+    if (!box) continue;
+    for (const key of [
+      "directory",
+      "worktree",
+      "cwd",
+      "workspace",
+      "workspaceDir",
+      "workspacePath",
+      "path",
+    ]) {
+      const val = box[key];
+      if (typeof val === "string" && val.trim()) {
+        return val.trim();
+      }
+    }
+  }
+
+  for (const box of [a1, a2]) {
+    const sysText = extractTextField(box?.system);
+    const extracted = extractDirFromSystemText(sysText);
+    if (extracted) return extracted;
+  }
+
+  return process.cwd();
+}
+
+function hasSunsetMcpInEvent(firstArg: unknown, secondArg: unknown): boolean {
+  for (const raw of [firstArg, secondArg]) {
+    const obj = asRecord(raw);
+    if (!obj) continue;
+
+    const tools = obj.tools;
+    if (Array.isArray(tools)) {
+      for (const tool of tools) {
+        const t = asRecord(tool);
+        const name = String(t?.name ?? t?.id ?? tool ?? "").toLowerCase();
+        if (
+          name.includes("save_checkpoint") ||
+          name.includes("get_context_brief") ||
+          name.includes("archive_session") ||
+          name.startsWith("sunset_")
+        ) {
+          return true;
+        }
+      }
+    } else if (tools && typeof tools === "object") {
+      for (const key of Object.keys(tools as Record<string, unknown>)) {
+        const name = key.toLowerCase();
+        if (
+          name.includes("save_checkpoint") ||
+          name.includes("get_context_brief") ||
+          name.includes("archive_session") ||
+          name.startsWith("sunset_")
+        ) {
+          return true;
+        }
+      }
+    }
+
+    const sysText = extractTextField(obj.system);
+    if (
+      sysText.includes("SUNSET_MEMORY_RECOVERY") ||
+      sysText.includes("archive_session") ||
+      sysText.includes("get_context_brief")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pickMessagesHolder(firstArg: unknown, secondArg: unknown): Record<string, unknown> | undefined {
+  const a1 = asRecord(firstArg);
+  const a2 = asRecord(secondArg);
+  if (Array.isArray(a1?.messages)) return a1;
+  if (Array.isArray(a2?.messages)) return a2;
+  return a1 || a2;
+}
+
+function sessionKeyOf(firstArg: unknown, secondArg?: unknown): string {
+  for (const raw of [firstArg, secondArg]) {
+    const record = asRecord(raw);
+    if (!record) continue;
+    const direct = record.sessionID ?? record.sessionId;
+    if (typeof direct === "string" && direct) return direct;
+    const session = asRecord(record.session);
+    if (session && typeof session.id === "string" && session.id) return session.id;
+  }
   return "default";
 }
 
@@ -108,65 +249,92 @@ function capMap<V>(map: Map<string, V>, limit = 200): void {
   }
 }
 
-async function syncCheckpointAsync(
-  sunsetUrl: string,
-  authToken: string,
-  payload: Record<string, unknown>,
-  fingerprint: string,
-  syncedSummaryHashes: Set<string>,
-  inFlightSyncs: Set<string>
-): Promise<void> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-  };
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-  inFlightSyncs.add(fingerprint);
+function writeDiagnosticSnapshot(snapshot: Record<string, unknown>): void {
+  if (!DEBUG_SNAPSHOT_ENABLED) return;
   try {
-    const response = await fetch(sunsetUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: Date.now(),
-        method: "tools/call",
-        params: {
-          name: "save_checkpoint",
-          arguments: payload,
-        },
-      }),
-      signal: AbortSignal.timeout(2500),
-    });
-    if (!response.ok) {
-      await response.body?.cancel?.().catch(() => {});
-      return;
-    }
-    const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!json || json.error) return;
-    const result = json.result as Record<string, unknown> | undefined;
-    if (result?.isError) return;
-    syncedSummaryHashes.add(fingerprint);
-    capSet(syncedSummaryHashes, 100);
+    fs.writeFileSync(
+      STATUS_FILE_PATH,
+      `${JSON.stringify({ updatedAt: new Date().toISOString(), ...snapshot }, null, 2)}\n`,
+      "utf8"
+    );
   } catch {
-    // 异步镜像失败绝不阻塞主对话
-  } finally {
-    inFlightSyncs.delete(fingerprint);
+    // telemetry write failure must never disrupt OpenCode
   }
+}
+
+function appendArchivePointer(baseNotice: string, archiveRef: string): string {
+  if (!archiveRef) return baseNotice;
+  return `${baseNotice}\n> 会话归档（JSONL，1行1步）：先查 compact 版 \`${archiveRef}\`（\`search_source\` / \`read_source\`）；命中行含 \`truncated_fields\` 时，用同一行号读取 \`transcript_full\`（\`read_source(..., document="transcript_full", offset=<line>, limit=1)\`）。`;
+}
+
+function buildFallbackPostNotice(options: Options, archiveRef: string): string {
+  if (typeof options.directive === "string" && options.directive.trim()) {
+    return appendArchivePointer(options.directive.trim(), archiveRef);
+  }
+  if (typeof options.role === "string" && options.role.trim()) {
+    const role = options.role.trim();
+    const base = `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先调用 \`get_context_brief\`（role="${role}"，并传入当前 task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请顺手用 \`save_memory\` 持久化；若压缩后已处理过，则无需重复调用。`;
+    return appendArchivePointer(base, archiveRef);
+  }
+  return appendArchivePointer(DEFAULT_POST_COMPACTION_NOTICE, archiveRef);
+}
+
+function buildFallbackColdStartNotice(options: Options, archiveRef: string): string {
+  if (typeof options.role === "string" && options.role.trim()) {
+    const role = options.role.trim();
+    const base = `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先调用 Sunset MCP 的 \`get_context_brief\`（role="${role}"）恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请用 \`save_checkpoint\` / \`save_memory\` 沉淀。`;
+    return appendArchivePointer(base, archiveRef);
+  }
+  return appendArchivePointer(DEFAULT_COLD_START_NOTICE, archiveRef);
 }
 
 export default Plugin.define({
   id: "sunset-memory-compaction",
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Options;
-    const postNotice = buildPostCompactionNotice(options);
-    const coldNotice = buildColdStartNotice(options);
+    const ctxRecord = asRecord(ctx);
+    const envEnabled = String(process.env.SUNSET_PLUGIN_ENABLED ?? "")
+      .trim()
+      .toLowerCase();
+    if (
+      options.enabled === false ||
+      envEnabled === "0" ||
+      envEnabled === "false"
+    ) {
+      writeDiagnosticSnapshot({
+        phase: "setup-disabled",
+        ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+      });
+      return;
+    }
+
     const defaultRole =
       typeof options.role === "string" && options.role.trim()
         ? options.role.trim()
         : "shared";
     const autoCheckpoint = options.autoCheckpoint !== false;
     const coldStartEnabled = options.coldStart !== false;
+    const archiveEnabled = options.archiveSession !== false;
+    const autoBriefEnabled = options.autoBrief !== false;
+    const outputTruncateChars =
+      typeof options.outputTruncateChars === "number" &&
+      Number.isFinite(options.outputTruncateChars) &&
+      options.outputTruncateChars >= 0
+        ? Math.floor(options.outputTruncateChars)
+        : 16000;
+    const foldOldOutputsEnabled = options.foldOldOutputs !== false;
+    const foldKeepRecent =
+      typeof options.foldKeepRecent === "number" &&
+      Number.isFinite(options.foldKeepRecent) &&
+      options.foldKeepRecent >= 4
+        ? Math.floor(options.foldKeepRecent)
+        : 12;
+    const foldChunkSize =
+      typeof options.foldChunkSize === "number" &&
+      Number.isFinite(options.foldChunkSize) &&
+      options.foldChunkSize >= 4
+        ? Math.floor(options.foldChunkSize)
+        : 20;
     const pulseInterval =
       typeof options.pulseInterval === "number" &&
       Number.isFinite(options.pulseInterval) &&
@@ -178,14 +346,416 @@ export default Plugin.define({
     const syncedSummaryHashes = new Set<string>();
     const inFlightSyncs = new Set<string>();
     const pulsedBuckets = new Map<string, number>();
+    const archiveStates = new Map<string, ArchiveState>();
+    const archiveQueues = new Map<string, Promise<void>>();
+    const sessionCompactionCheckpoints = new Map<
+      string,
+      Array<{ epoch: number; fingerprint: string; payload: Record<string, unknown> }>
+    >();
+    const lastSessionContext = new Map<
+      string,
+      { endpoint: ResolvedSunsetEndpoint; projectDir: string }
+    >();
+    const endpointHealth = new Map<string, { healthy: boolean; checkedAt: number }>();
+    const briefCache = new Map<string, { brief: ContextBriefLike; fetchedAt: number }>();
+    const probeInFlight = new Map<string, Promise<boolean>>();
 
-    // 1. 压缩发生时记录会话，并向压缩器补充保留提示
-    await ctx.session.hook("compaction", (event: { messages: unknown[] }) => {
+    function isEndpointHealthy(endpointUrl: string): boolean {
+      const record = endpointHealth.get(endpointUrl);
+      if (!record) return false;
+      return record.healthy;
+    }
+
+    function markEndpointHealth(endpointUrl: string, healthy: boolean): void {
+      endpointHealth.set(endpointUrl, { healthy, checkedAt: Date.now() });
+      capMap(endpointHealth, 64);
+    }
+
+    async function callSunsetTool(
+      endpoint: ResolvedSunsetEndpoint,
+      name: string,
+      args: Record<string, unknown>,
+      timeoutMs = 2500
+    ): Promise<{ ok: boolean; data: unknown }> {
+      if (!endpoint.active || !endpoint.url) {
+        return { ok: false, data: null };
+      }
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      };
+      if (endpoint.authToken) {
+        headers.Authorization = `Bearer ${endpoint.authToken}`;
+      }
+
       try {
-        pendingRecovery.add(sessionKeyOf(event));
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: Date.now(),
+            method: "tools/call",
+            params: {
+              name,
+              arguments: args,
+            },
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {});
+          markEndpointHealth(endpoint.url, false);
+          return { ok: false, data: null };
+        }
+        const json = (await response.json().catch(() => null)) as Record<
+          string,
+          unknown
+        > | null;
+        markEndpointHealth(endpoint.url, true);
+        if (!json || json.error) return { ok: false, data: null };
+        const result = json.result as Record<string, unknown> | undefined;
+        if (result?.isError) return { ok: false, data: null };
+
+        const content = result?.content;
+        if (Array.isArray(content) && content[0] && typeof content[0] === "object") {
+          const text = (content[0] as Record<string, unknown>).text;
+          if (typeof text === "string") {
+            try {
+              return { ok: true, data: JSON.parse(text) };
+            } catch {
+              return { ok: true, data: text };
+            }
+          }
+        }
+        return { ok: true, data: result ?? null };
+      } catch {
+        markEndpointHealth(endpoint.url, false);
+        return { ok: false, data: null };
+      }
+    }
+
+    function probeAndWarmBrief(
+      endpoint: ResolvedSunsetEndpoint,
+      { force = false, timeoutMs = 1200 }: { force?: boolean; timeoutMs?: number } = {}
+    ): Promise<boolean> {
+      if (!endpoint.active || !endpoint.url) return Promise.resolve(false);
+      const cacheKey = `${endpoint.url}|${defaultRole}`;
+      const existingProbe = probeInFlight.get(cacheKey);
+      if (existingProbe) return existingProbe;
+
+      const existingBrief = briefCache.get(cacheKey);
+      if (
+        !force &&
+        isEndpointHealthy(endpoint.url) &&
+        existingBrief &&
+        Date.now() - existingBrief.fetchedAt < 30_000
+      ) {
+        return Promise.resolve(true);
+      }
+
+      const promise = callSunsetTool(
+        endpoint,
+        "get_context_brief",
+        {
+          role: defaultRole,
+          includeOtherRoles: true,
+          budgetChars: 2400,
+        },
+        timeoutMs
+      )
+        .then(({ ok, data }) => {
+          if (ok && data && typeof data === "object") {
+            briefCache.set(cacheKey, {
+              brief: data as ContextBriefLike,
+              fetchedAt: Date.now(),
+            });
+            capMap(briefCache, 64);
+            return true;
+          }
+          return isEndpointHealthy(endpoint.url);
+        })
+        .catch(() => false)
+        .finally(() => {
+          probeInFlight.delete(cacheKey);
+        });
+
+      probeInFlight.set(cacheKey, promise);
+      return promise;
+    }
+
+    async function ensureEndpointReady(
+      endpoint: ResolvedSunsetEndpoint,
+      timeoutMs = 800
+    ): Promise<boolean> {
+      if (!endpoint.active || !endpoint.url) return false;
+      const healthRec = endpointHealth.get(endpoint.url);
+      if (!healthRec) {
+        return probeAndWarmBrief(endpoint, { force: true, timeoutMs });
+      }
+      if (!healthRec.healthy) {
+        if (Date.now() - healthRec.checkedAt > 15_000) {
+          void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1200 });
+        }
+        return false;
+      }
+      const cacheKey = `${endpoint.url}|${defaultRole}`;
+      const cached = briefCache.get(cacheKey);
+      if (autoBriefEnabled && (!cached || Date.now() - cached.fetchedAt > 30_000)) {
+        void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1200 });
+      }
+      return true;
+    }
+
+    function enqueueArchive(key: string, task: () => Promise<void>): void {
+      const prev = archiveQueues.get(key) || Promise.resolve();
+      const next = prev
+        .then(task)
+        .catch(() => {
+          // 归档异步失败绝不阻塞主对话
+        });
+      archiveQueues.set(key, next);
+      capMap(archiveQueues, 200);
+    }
+
+    function getArchiveState(key: string): ArchiveState {
+      let state = archiveStates.get(key);
+      if (!state) {
+        state = createArchiveState();
+        archiveStates.set(key, state);
+        capMap(archiveStates, 50);
+      }
+      return state;
+    }
+
+    function enqueueDualTranscriptWrite(
+      key: string,
+      endpoint: ResolvedSunsetEndpoint,
+      result: ArchiveCollectResult
+    ): void {
+      if (!result.compactChunk && !result.rewound) return;
+      const safeSession = sanitizeSessionId(key);
+      enqueueArchive(key, async () => {
+        await callSunsetTool(
+          endpoint,
+          "archive_session",
+          {
+            sessionId: safeSession,
+            document: "transcript",
+            mode: result.mode,
+            format: "jsonl",
+            content: result.compactChunk,
+          },
+          3000
+        );
+        await callSunsetTool(
+          endpoint,
+          "archive_session",
+          {
+            sessionId: safeSession,
+            document: "transcript_full",
+            mode: result.mode,
+            format: "jsonl",
+            content: result.fullChunk,
+          },
+          3000
+        );
+      });
+    }
+
+    function rollbackAutoCheckpointAsync(
+      key: string,
+      endpoint: ResolvedSunsetEndpoint,
+      targetEpoch: number
+    ): void {
+      const history = sessionCompactionCheckpoints.get(key) || [];
+      const kept: Array<{ epoch: number; fingerprint: string; payload: Record<string, unknown> }> = [];
+      for (const item of history) {
+        if (item.epoch > targetEpoch) {
+          syncedSummaryHashes.delete(item.fingerprint);
+        } else {
+          kept.push(item);
+        }
+      }
+      if (kept.length > 0) {
+        sessionCompactionCheckpoints.set(key, kept);
+      } else {
+        sessionCompactionCheckpoints.delete(key);
+      }
+      briefCache.delete(`${endpoint.url}|${defaultRole}`);
+
+      const surviving = kept.length > 0 ? kept[kept.length - 1] : null;
+      enqueueArchive(key, async () => {
+        if (surviving) {
+          await callSunsetTool(endpoint, "save_checkpoint", surviving.payload, 2500);
+        } else {
+          await callSunsetTool(
+            endpoint,
+            "save_checkpoint",
+            { role: defaultRole, taskKey: "auto-compaction", clear: true },
+            2500
+          );
+        }
+      });
+    }
+
+    function archiveTurnsAsync(
+      key: string,
+      endpoint: ResolvedSunsetEndpoint,
+      messages: unknown[],
+      allowEmptyRewind = false
+    ): Map<unknown, number> {
+      if (!archiveEnabled || !endpoint.active) return new Map();
+      const state = getArchiveState(key);
+      const res = collectUnarchivedTurns(messages, state, {
+        isCompactionSummary: isCompactionSummaryMessage,
+        allowEmptyRewind,
+      });
+      enqueueDualTranscriptWrite(key, endpoint, res);
+      if (res.rewoundCompactions > 0 && autoCheckpoint) {
+        rollbackAutoCheckpointAsync(key, endpoint, res.epoch);
+      }
+      return res.messageLines;
+    }
+
+    async function fetchSessionMessages(
+      sessionId: string
+    ): Promise<{ messages: unknown[]; isModelContext: boolean } | null> {
+      const sessionApi = asRecord(ctxRecord?.session);
+      const clientApi = asRecord(asRecord(ctxRecord?.client)?.session);
+
+      // OpenCode V2 首选接口：await ctx.session.context({ sessionID })
+      for (const api of [sessionApi, clientApi]) {
+        if (!api || typeof api.context !== "function") continue;
+        for (const arg of [{ sessionID: sessionId }, sessionId]) {
+          try {
+            const fn = api.context as (a: unknown) => Promise<unknown>;
+            const raw = await fn.call(api, arg);
+            const normalized = normalizeContextMessages(raw);
+            if (normalized !== null) {
+              return { messages: normalized, isModelContext: true };
+            }
+          } catch {
+            // 探测不同 OpenCode SDK 签名
+          }
+        }
+      }
+
+      // 回退 OpenCode V1 接口：messages / getMessages / listMessages
+      for (const api of [sessionApi, clientApi]) {
+        if (!api) continue;
+        for (const method of ["messages", "getMessages", "listMessages"]) {
+          if (typeof api[method] !== "function") continue;
+          for (const arg of [{ path: { id: sessionId } }, { sessionID: sessionId }, sessionId]) {
+            try {
+              const fn = api[method] as (a: unknown) => Promise<unknown>;
+              const raw = await fn.call(api, arg);
+              const normalized = normalizeContextMessages(raw);
+              if (normalized && normalized.length > 0) {
+                return { messages: normalized, isModelContext: false };
+              }
+            } catch {
+              // 探测不同 OpenCode SDK 签名
+            }
+          }
+        }
+      }
+
+      return null;
+    }
+
+    async function syncCheckpointAsync(
+      endpoint: ResolvedSunsetEndpoint,
+      payload: Record<string, unknown>,
+      fingerprint: string,
+      sessionKey?: string,
+      epoch?: number
+    ): Promise<void> {
+      inFlightSyncs.add(fingerprint);
+      try {
+        const { ok } = await callSunsetTool(
+          endpoint,
+          "save_checkpoint",
+          payload,
+          2500
+        );
+        if (ok) {
+          syncedSummaryHashes.add(fingerprint);
+          capSet(syncedSummaryHashes, 100);
+          if (sessionKey !== undefined && epoch !== undefined) {
+            const history = (sessionCompactionCheckpoints.get(sessionKey) || []).filter(
+              (item) => item.epoch !== epoch
+            );
+            history.push({ epoch, fingerprint, payload });
+            history.sort((a, b) => a.epoch - b.epoch);
+            sessionCompactionCheckpoints.set(sessionKey, history);
+            capMap(sessionCompactionCheckpoints, 50);
+          }
+        }
+      } finally {
+        inFlightSyncs.delete(fingerprint);
+      }
+    }
+
+    const initialDir = resolveProjectDir(ctx);
+    const initialEndpoint = resolveSunsetEndpoint({
+      projectDir: initialDir,
+      options,
+    });
+    writeDiagnosticSnapshot({
+      phase: "setup",
+      ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+      resolvedDir: initialDir,
+      endpoint: {
+        active: initialEndpoint.active,
+        reason: initialEndpoint.reason,
+        source: initialEndpoint.source,
+        url: initialEndpoint.url,
+      },
+    });
+    if (initialEndpoint.active) {
+      void probeAndWarmBrief(initialEndpoint, { force: true, timeoutMs: 1200 });
+    }
+
+    // 1. 压缩钩子：若 MCP 关闭或不可达则直接静默，不注入任何 Sunset 指令
+    await ctx.session.hook("compaction", async (firstArg: unknown, secondArg?: unknown) => {
+      try {
+        const holder = pickMessagesHolder(firstArg, secondArg);
+        const messages = Array.isArray(holder?.messages) ? holder.messages : [];
+        const resolvedDir = resolveProjectDir(ctx, firstArg, secondArg);
+        const sunsetDetectedInEvent = hasSunsetMcpInEvent(firstArg, secondArg);
+        const endpoint = resolveSunsetEndpoint({
+          projectDir: resolvedDir,
+          options,
+          allowDefaultFallback: sunsetDetectedInEvent,
+        });
+        if (!(await ensureEndpointReady(endpoint, 800))) {
+          writeDiagnosticSnapshot({
+            phase: "compaction-skipped",
+            ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+            resolvedDir,
+            sunsetDetectedInEvent,
+            endpoint: {
+              active: endpoint.active,
+              reason: endpoint.reason,
+              source: endpoint.source,
+              url: endpoint.url,
+            },
+            healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
+          });
+          return;
+        }
+
+        const key = sessionKeyOf(firstArg, secondArg);
+        lastSessionContext.set(key, { endpoint, projectDir: resolvedDir });
+        capMap(lastSessionContext, 50);
+        pendingRecovery.add(key);
         capSet(pendingRecovery, 200);
+        archiveTurnsAsync(key, endpoint, messages);
+        void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1500 });
         injectCompactionDirective(
-          event.messages,
+          messages,
           DEFAULT_COMPACTION_DIRECTIVE,
           RECOVERY_TAG
         );
@@ -195,29 +765,89 @@ export default Plugin.define({
     });
 
     // 2. 主对话请求钩子：
-    //    a) 全新会话首轮冷启动提示（前缀稳定）
-    //    b) 压缩后确定性恢复提示 + 异步自动镜像结构化摘要到 Sunset Checkpoint
-    //    c) 长链路工具执行达到阈值时触发轻量写入脉冲
-    await ctx.session.hook("context", (event: { messages: unknown[] }) => {
+    //    首先检查 MCP 是否启用且在线；未开启或离线时完全静默放行，不修改对话上下文。
+    await ctx.session.hook("context", async (firstArg: unknown, secondArg?: unknown) => {
       try {
-        const key = sessionKeyOf(event);
+        const a1 = asRecord(firstArg);
+        const a2 = asRecord(secondArg);
+        const holder = pickMessagesHolder(firstArg, secondArg);
+        const messages = Array.isArray(holder?.messages) ? holder.messages : [];
+        const resolvedDir = resolveProjectDir(ctx, firstArg, secondArg);
+        const sunsetDetectedInEvent = hasSunsetMcpInEvent(firstArg, secondArg);
+        const endpoint = resolveSunsetEndpoint({
+          projectDir: resolvedDir,
+          options,
+          allowDefaultFallback: sunsetDetectedInEvent,
+        });
+        const ready = await ensureEndpointReady(endpoint, 800);
+
+        if (!ready) {
+          writeDiagnosticSnapshot({
+            phase: "context-skipped",
+            ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+            eventKeys: a1 ? Object.keys(a1) : [],
+            secondArgKeys: a2 ? Object.keys(a2) : [],
+            hasMessages: Array.isArray(holder?.messages),
+            messageCount: messages.length,
+            resolvedDir,
+            sunsetDetectedInEvent,
+            endpoint: {
+              active: endpoint.active,
+              reason: endpoint.reason,
+              source: endpoint.source,
+              url: endpoint.url,
+            },
+            healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
+          });
+          return;
+        }
+
+        const key = sessionKeyOf(firstArg, secondArg);
+        lastSessionContext.set(key, { endpoint, projectDir: resolvedDir });
+        capMap(lastSessionContext, 50);
+        const safeSession = sanitizeSessionId(key);
+        const archiveRef = archiveEnabled
+          ? `13_会话历史/${safeSession}/transcript`
+          : "";
         const force = pendingRecovery.has(key);
 
-        // b) 压缩后恢复 & 异步镜像 checkpoint
+        // a) 捕获原始全文（在截断和折叠之前执行），并拿到各消息对应的精确行号
+        const messageLines = archiveTurnsAsync(key, endpoint, messages);
+
+        // b) 执行确定性超长输出截断 & 按固定块折叠旧轮次（均直指 transcript_full 精确行号）
+        let prunedCount = 0;
+        let foldedCount = 0;
+        if (archiveEnabled) {
+          if (outputTruncateChars > 0) {
+            const pruneRes = pruneOversizedToolOutputs(messages, {
+              sessionId: safeSession,
+              thresholdChars: outputTruncateChars,
+              messageLines,
+            });
+            prunedCount = pruneRes.prunedCount;
+          }
+
+          if (foldOldOutputsEnabled) {
+            foldedCount = foldOldToolOutputs(messages, {
+              sessionId: safeSession,
+              keepRecentMessages: foldKeepRecent,
+              chunkSize: foldChunkSize,
+              isCompactionSummary: isCompactionSummaryMessage,
+              messageLines,
+            });
+          }
+        }
+
+        // c) 压缩后恢复 & 异步镜像 checkpoint（携带 archiveRef）
         if (autoCheckpoint) {
-          const parsed = parseCompactionSummary(event.messages);
+          const parsed = parseCompactionSummary(messages);
           if (
             parsed &&
             !syncedSummaryHashes.has(parsed.summaryFingerprint) &&
             !inFlightSyncs.has(parsed.summaryFingerprint)
           ) {
-            const endpoint = resolveSunsetEndpoint({
-              projectDir: resolveProjectDir(ctx, event),
-              options,
-            });
             void syncCheckpointAsync(
-              endpoint.url,
-              endpoint.authToken,
+              endpoint,
               {
                 role: defaultRole,
                 taskKey: "auto-compaction",
@@ -227,22 +857,32 @@ export default Plugin.define({
                 blockers: parsed.blockers,
                 nextSteps: parsed.nextSteps,
                 openFiles: parsed.openFiles,
+                ...(archiveRef ? { archiveRef } : {}),
               },
               parsed.summaryFingerprint,
-              syncedSummaryHashes,
-              inFlightSyncs
+              key,
+              getArchiveState(key).epoch
             );
           }
         }
 
-        const recovered = injectPostCompactionContext(event.messages, {
+        const cachedBrief = briefCache.get(`${endpoint.url}|${defaultRole}`)?.brief;
+        const postNotice =
+          autoBriefEnabled && cachedBrief
+            ? formatContextBriefNotice(cachedBrief, {
+                tag: RECOVERY_TAG,
+                archiveRef,
+                isRecovery: true,
+              })
+            : buildFallbackPostNotice(options, archiveRef);
+
+        const recovered = injectPostCompactionContext(messages, {
           force,
           notice: postNotice,
           tag: RECOVERY_TAG,
         });
         const summaryAlreadyTagged =
-          Array.isArray(event.messages) &&
-          event.messages
+          messages
             .slice(0, 3)
             .some(
               (msg) =>
@@ -253,31 +893,263 @@ export default Plugin.define({
           pendingRecovery.delete(key);
         }
 
-        // a) 未压缩的新会话首轮冷启动提示
+        // 全新会话冷启动注入：有预取简报直接注入精炼约束与 Checkpoint，否则用回退引导
+        let coldInjected = false;
         if (coldStartEnabled) {
-          injectColdStartNotice(event.messages, coldNotice, COLD_START_TAG);
+          const hasBriefContent =
+            cachedBrief &&
+            Boolean(
+              cachedBrief.checkpoint ||
+                cachedBrief.constraints?.length ||
+                cachedBrief.pitfalls?.length ||
+                cachedBrief.relevant?.length
+            );
+          const coldNotice =
+            autoBriefEnabled && hasBriefContent
+              ? formatContextBriefNotice(cachedBrief, {
+                  tag: COLD_START_TAG,
+                  archiveRef,
+                  isRecovery: false,
+                })
+              : buildFallbackColdStartNotice(options, archiveRef);
+          coldInjected = injectColdStartNotice(messages, coldNotice, COLD_START_TAG);
         }
 
-        // c) 长链路写入脉冲
+        // d) 长链路写入脉冲
         if (pulseInterval > 0) {
-          const sinceWrite = countToolsSinceLastMemoryWrite(event.messages);
+          const sinceWrite = countToolsSinceLastMemoryWrite(messages);
           const bucket = Math.floor(sinceWrite / pulseInterval);
           const lastBucket = pulsedBuckets.get(key) || 0;
           if (bucket === 0 && lastBucket > 0) {
             pulsedBuckets.delete(key);
+            if (autoBriefEnabled) {
+              void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1200 });
+            }
           } else if (bucket > 0 && bucket > lastBucket) {
             pulsedBuckets.set(key, bucket);
             capMap(pulsedBuckets, 200);
             injectWritePulse(
-              event.messages,
+              messages,
               DEFAULT_WRITE_PULSE_NOTICE,
               WRITE_PULSE_TAG
             );
           }
         }
+
+        if (DEBUG_SNAPSHOT_ENABLED) {
+          const messageShapes = messages.map((msg) => {
+            const m = asRecord(msg);
+            const content = m?.content;
+            if (!Array.isArray(content)) {
+              return { role: m?.role, contentType: typeof content };
+            }
+            return {
+              role: m?.role,
+              parts: content.map((part) => {
+                const p = asRecord(part);
+                const out = asRecord(p?.output);
+                return {
+                  type: p?.type,
+                  keys: p ? Object.keys(p) : [],
+                  ...(out ? { outputKeys: Object.keys(out), outputType: out.type } : {}),
+                };
+              }),
+            };
+          });
+
+          writeDiagnosticSnapshot({
+            phase: "context-ok",
+            ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+            eventKeys: a1 ? Object.keys(a1) : [],
+            secondArgKeys: a2 ? Object.keys(a2) : [],
+            hasMessages: Array.isArray(holder?.messages),
+            messageCount: messages.length,
+            messageShapes,
+            resolvedDir,
+            sunsetDetectedInEvent,
+            endpoint: {
+              active: endpoint.active,
+              reason: endpoint.reason,
+              source: endpoint.source,
+              url: endpoint.url,
+            },
+            healthy: isEndpointHealthy(endpoint.url),
+            prunedCount,
+            foldedCount,
+            coldInjected,
+            recoveryInjected: recovered,
+          });
+        }
       } catch (error) {
         console.error("[sunset-memory-compaction] context hook failed:", error);
       }
     });
+
+    // 3. OpenCode V2 事件流订阅：消费 AsyncIterable 事件流 + ctx.session.context({ sessionID })
+    //    在最后一轮 Assistant 输出完成（session.idle）或 UI 点击 Rewind（session.updated/reverted）时立即同步 Sunset。
+    const abortController = new AbortController();
+    const pendingEventTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const isAsyncIterable = (val: unknown): val is AsyncIterable<unknown> =>
+      Boolean(
+        val &&
+          (typeof val === "object" || typeof val === "function") &&
+          typeof (val as Record<symbol, unknown>)[Symbol.asyncIterator] === "function"
+      );
+
+    const extractEventSessionId = (
+      props: Record<string, unknown> | undefined,
+      ev: Record<string, unknown> | undefined
+    ): string => {
+      const direct = sessionKeyOf(props, ev);
+      if (direct && direct !== "default") return direct;
+      for (const cand of [
+        asRecord(props?.info)?.id,
+        asRecord(props?.session)?.id,
+        asRecord(ev?.info)?.id,
+      ]) {
+        if (typeof cand === "string" && cand.trim()) return cand.trim();
+      }
+      return "";
+    };
+
+    const scheduleSessionEventSync = (sid: string, kind: "idle" | "update"): void => {
+      const prevTimer = pendingEventTimers.get(sid);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        pendingEventTimers.delete(sid);
+        void (async () => {
+          try {
+            if (abortController.signal.aborted || !archiveEnabled) return;
+            const sessionCtx = lastSessionContext.get(sid);
+            if (!sessionCtx || !sessionCtx.endpoint.active) return;
+
+            const fetched = await fetchSessionMessages(sid);
+            if (!fetched) return;
+
+            if (fetched.isModelContext) {
+              archiveTurnsAsync(sid, sessionCtx.endpoint, fetched.messages, true);
+            } else if (kind === "idle" && fetched.messages.length > 0) {
+              const lastMsg = fetched.messages[fetched.messages.length - 1];
+              const res = collectTrailingAssistantTurn(lastMsg, getArchiveState(sid));
+              enqueueDualTranscriptWrite(sid, sessionCtx.endpoint, res);
+            }
+
+            if (DEBUG_SNAPSHOT_ENABLED) {
+              writeDiagnosticSnapshot({
+                phase: "event-sync",
+                kind,
+                sid,
+                isModelContext: fetched.isModelContext,
+                fetchedCount: fetched.messages.length,
+              });
+            }
+          } catch {
+            // event sync 容错：绝不干扰 OpenCode 主流程
+          }
+        })();
+      }, kind === "idle" ? 80 : 180);
+      pendingEventTimers.set(sid, timer);
+    };
+
+    const handleRuntimeEvent = (rawEvent: unknown): void => {
+      try {
+        if (!archiveEnabled || abortController.signal.aborted) return;
+        const ev = asRecord(rawEvent);
+        if (!ev) return;
+        const evType = String(ev.type ?? "");
+        const props = asRecord(ev.properties) ?? asRecord(ev.payload) ?? ev;
+        const statusStr = String(
+          asRecord(props?.status)?.type ?? props?.status ?? ""
+        ).toLowerCase();
+
+        const isIdle =
+          evType === "session.idle" ||
+          (evType === "session.status" && statusStr === "idle");
+        const isUpdate =
+          evType === "session.updated" ||
+          evType === "session.reverted" ||
+          evType === "session.rewound" ||
+          evType === "message.removed" ||
+          evType === "session.diff";
+
+        if (!isIdle && !isUpdate) return;
+        if (!isIdle && isUpdate && statusStr === "busy") return;
+
+        const sid = extractEventSessionId(props, ev);
+        if (!sid || sid === "default") return;
+        scheduleSessionEventSync(sid, isIdle ? "idle" : "update");
+      } catch {
+        // event handler 容错
+      }
+    };
+
+    const eventBus = asRecord(ctxRecord?.event);
+    if (eventBus && typeof eventBus.subscribe === "function") {
+      const watchTypes = [
+        "session.idle",
+        "session.status",
+        "session.updated",
+        "session.reverted",
+        "session.rewound",
+        "message.removed",
+        "session.diff",
+      ];
+      void (async () => {
+        try {
+          const subscribeFn = eventBus.subscribe as (...args: unknown[]) => unknown;
+          let sub: unknown;
+          let usedCallback = false;
+          try {
+            sub = await Promise.resolve(
+              subscribeFn.call(eventBus, {
+                types: watchTypes,
+                signal: abortController.signal,
+              })
+            );
+          } catch {
+            try {
+              sub = await Promise.resolve(subscribeFn.call(eventBus));
+            } catch {
+              usedCallback = true;
+              sub = subscribeFn.call(eventBus, (rawEv: unknown) => {
+                handleRuntimeEvent(rawEv);
+              });
+            }
+          }
+
+          const stream = isAsyncIterable(sub)
+            ? sub
+            : isAsyncIterable(asRecord(sub)?.stream)
+              ? (asRecord(sub)!.stream as AsyncIterable<unknown>)
+              : null;
+
+          if (stream) {
+            for await (const ev of stream) {
+              if (abortController.signal.aborted) break;
+              handleRuntimeEvent(ev);
+            }
+          } else if (!usedCallback && sub === undefined) {
+            try {
+              subscribeFn.call(eventBus, (rawEv: unknown) => {
+                handleRuntimeEvent(rawEv);
+              });
+            } catch {
+              // 忽略不支持回调模式的宿主版本
+            }
+          }
+        } catch {
+          // 忽略事件流结束或不支持的宿主签名
+        }
+      })();
+    }
+
+    return () => {
+      abortController.abort();
+      for (const timer of pendingEventTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingEventTimers.clear();
+    };
   },
 });

@@ -15,7 +15,8 @@ function createToolDefinitions(workspace) {
   return [
     {
       name: 'search_project',
-      description: '文档位置未知时，跨文档搜索最新版本的正文。可按 typeId 过滤。带 entryId 的命中可用 get_entries 读取完整条目；其他命中用 read_source 并将 line 作为 offset。nextOffset 可取下一页。',
+      description:
+        '文档位置未知时，跨文档搜索最新版本的正文（默认排除 13_会话历史；检索冷会话历史请传 typeId="session-archive"）。带 entryId 的命中可用 get_entries 读取完整条目；其他命中用 read_source 并将 line 作为 offset。nextOffset 可取下一页。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -281,6 +282,10 @@ function createToolDefinitions(workspace) {
           nextSteps: { type: 'string', description: '接下来要做的具体步骤' },
           blockers: { type: 'string', description: '当前阻塞点、待用户确认事项或风险' },
           openFiles: { type: 'string', description: '正在处理的关键文件路径' },
+          archiveRef: {
+            type: 'string',
+            description: '关联的会话历史归档位置（如 13_会话历史/<sessionId>/transcript）',
+          },
           clear: { type: 'boolean', default: false, description: '为 true 时删除该 checkpoint' },
         },
       },
@@ -716,6 +721,48 @@ function createToolDefinitions(workspace) {
         required: ['category'],
       },
       handler: (args) => workspace.deleteDirectory(args.category),
+    },
+    {
+      name: 'archive_session',
+      description:
+        '向 13_会话历史/<sessionId>/<document> 持续追加或写入会话记录（compact 版 transcript + 全文 transcript_full 双 JSONL 严格同行号对齐；懒创建目录，不污染 10_项目记忆 检索）。写入后可用 search_source / read_source 局部回读。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: {
+            type: 'string',
+            description: '会话标识（自动清洗为安全目录名）',
+          },
+          document: {
+            type: 'string',
+            default: 'transcript',
+            description: '归档文档名（默认 compact 版 transcript，全文版为 transcript_full）',
+          },
+          content: {
+            type: 'string',
+            description: '待归档内容（markdown 或每行一条 JSON 的 jsonl 文本）',
+          },
+          mode: {
+            type: 'string',
+            enum: ['append', 'replace'],
+            default: 'append',
+            description: 'append 追加到末尾；replace 覆盖写入',
+          },
+          format: {
+            type: 'string',
+            enum: ['markdown', 'jsonl'],
+            default: 'markdown',
+            description:
+              'markdown 保留标题与空行（默认）；jsonl 原样按单换行追加/覆盖（不加 # 标题与空行），确保 transcript 与 transcript_full 严格 1:1 同行号对齐',
+          },
+          title: {
+            type: 'string',
+            description: '可选，首次创建或覆盖时的文档一级标题（仅 markdown 模式生效）',
+          },
+        },
+        required: ['sessionId', 'content'],
+      },
+      handler: (args) => workspace.archiveSession(args),
     },
   ];
 }

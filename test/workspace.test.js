@@ -33,15 +33,16 @@ function createContext(options) {
   };
 }
 
-test('初始化工程生成 12 个分类与问题跟踪子目录', async () => {
+test('初始化工程生成 13 个分类与问题跟踪子目录', async () => {
   const ctx = createContext();
   try {
     const result = await files.initializeFolders(ctx.root);
     assert.equal(result.dir, path.resolve(ctx.root));
-    assert.equal(result.created.length, 12);
+    assert.equal(result.created.length, 13);
     const entries = fs.readdirSync(ctx.root, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && entry.name !== '.sunset');
-    assert.equal(entries.length, 12);
+    assert.equal(entries.length, 13);
+    assert.ok(entries.some((entry) => entry.name === '13_会话历史'));
     assert.ok(entries.every((entry) => /^\d{2}_/.test(entry.name)));
     const issue = entries.find((entry) => entry.name.endsWith('问题跟踪'));
     assert.ok(issue);
@@ -65,7 +66,7 @@ test('文件视图返回递归树，大纲按文档内容解析', async () => {
     fs.writeFileSync(created.filePath, '# 一级\n\n正文\n\n## 二级\n');
 
     const view = await workspace.getFileView();
-    assert.equal(view.tree.length, 12);
+    assert.equal(view.tree.length, 13);
     const category = view.tree.find((node) => node.name.endsWith('综合目录'));
     assert.ok(category);
     const doc = category.children.find((node) => node.name === '视图文档');
@@ -557,6 +558,109 @@ test('workspace.getInfo 返回文件时间戳且 deleteDirectory 可安全删除
     const res = await workspace.deleteDirectory(category);
     assert.equal(res.deleted, true);
     assert.equal(fs.existsSync(path.join(ctx.root, category)), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，checkpoint 支持 archiveRef 与旧库迁移', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const ctx = createContext();
+  try {
+    // 在调用 ensureDatabase 前先建一个不带 archive_ref 列的旧版库，验证自动迁移
+    const metaDir = path.join(ctx.root, '.sunset');
+    fs.mkdirSync(metaDir, { recursive: true });
+    const legacyDb = new DatabaseSync(path.join(metaDir, 'sunset.db'));
+    legacyDb.exec(`
+      CREATE TABLE document_states (folder_path TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE comments (comment_id TEXT PRIMARY KEY, file_path TEXT NOT NULL, line INTEGER NOT NULL, quote TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'agent', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE delete_tasks (task_id TEXT PRIMARY KEY, target_path TEXT NOT NULL, trash_path TEXT NOT NULL, phase TEXT NOT NULL, error_code TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE mcp_settings (id INTEGER PRIMARY KEY, ip TEXT NOT NULL, port INTEGER NOT NULL, enabled INTEGER NOT NULL, auth_token TEXT NOT NULL DEFAULT '');
+      CREATE TABLE memory_checkpoints (
+        role TEXT NOT NULL, task_key TEXT NOT NULL,
+        goal TEXT NOT NULL DEFAULT '', completed TEXT NOT NULL DEFAULT '',
+        current_state TEXT NOT NULL DEFAULT '', next_steps TEXT NOT NULL DEFAULT '',
+        blockers TEXT NOT NULL DEFAULT '', open_files TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL, PRIMARY KEY (role, task_key)
+      );
+    `);
+    legacyDb.close();
+
+    const { workspace } = await ctx.setup();
+    // 初始化应包含 13_会话历史；同时验证手工删掉后 archiveSession 仍能懒创建恢复
+    assert.equal(fs.existsSync(path.join(ctx.root, '13_会话历史')), true);
+    fs.rmSync(path.join(ctx.root, '13_会话历史'), { recursive: true, force: true });
+
+    const first = await workspace.archiveSession({
+      sessionId: 'sess/alpha:01',
+      document: 'transcript',
+      content: '## [001] User\n\n排查构建报错\n\n## [002] Assistant\n\nERROR_TOKEN_99',
+    });
+    assert.equal(first.status, 'created');
+    assert.equal(first.archiveRef, '13_会话历史/sess_alpha_01/transcript');
+    assert.equal(first.startLine, 1);
+
+    const second = await workspace.archiveSession({
+      sessionId: 'sess/alpha:01',
+      document: 'transcript',
+      mode: 'append',
+      content: '## [003] Tool\n\nALL_GREEN',
+    });
+    assert.equal(second.status, 'appended');
+    assert.equal(second.startLine, first.totalLines + 2);
+    assert.ok(second.endLine > second.startLine);
+
+    const hit = await workspace.searchSource(first.category, 'transcript', {
+      query: 'ERROR_TOKEN_99',
+    });
+    assert.equal(hit.total, 1);
+
+    // 确认不会污染 10_项目记忆检索
+    const memHit = await workspace.searchMemory({ query: 'ERROR_TOKEN_99' });
+    assert.equal(memHit.total, 0);
+
+    // 验证 checkpoint archiveRef 存储与简报透出
+    await workspace.saveCheckpoint({
+      role: 'DEV',
+      taskKey: 'auto-compaction',
+      goal: '验证归档关联',
+      archiveRef: first.archiveRef,
+    });
+    const brief = await workspace.getContextBrief({ role: 'DEV' });
+    assert.equal(brief.checkpoint?.archiveRef, '13_会话历史/sess_alpha_01/transcript');
+
+    // 验证 format: 'jsonl' 严格 1:1 行号对齐（不加 # 标题、单换行追加）
+    const j1 = await workspace.archiveSession({
+      sessionId: 'sess/jsonl:01',
+      document: 'transcript',
+      mode: 'append',
+      format: 'jsonl',
+      content: JSON.stringify({ step_index: 0, role: 'user', content: 'line-0' }),
+    });
+    const j2 = await workspace.archiveSession({
+      sessionId: 'sess/jsonl:01',
+      document: 'transcript',
+      mode: 'append',
+      format: 'jsonl',
+      content: JSON.stringify({ step_index: 1, role: 'assistant', content: 'line-1' }),
+    });
+    assert.equal(j1.startLine, 1);
+    assert.equal(j1.totalLines, 1);
+    assert.equal(j2.startLine, 2);
+    assert.equal(j2.totalLines, 2);
+    const jRead = await workspace.readSource(j1.category, 'transcript', { offset: 2, limit: 1 });
+    assert.equal(JSON.parse(jRead.content).step_index, 1);
+
+    const jReplace = await workspace.archiveSession({
+      sessionId: 'sess/jsonl:01',
+      document: 'transcript',
+      mode: 'replace',
+      format: 'jsonl',
+      content: JSON.stringify({ step_index: 0, role: 'user', content: 'rewound-0' }),
+    });
+    assert.equal(jReplace.totalLines, 1);
+    const jReadAfter = await workspace.readSource(j1.category, 'transcript', { offset: 1, limit: 1 });
+    assert.equal(JSON.parse(jReadAfter.content).content, 'rewound-0');
   } finally {
     ctx.cleanup();
   }

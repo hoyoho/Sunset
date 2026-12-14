@@ -92,6 +92,11 @@ const GENERAL_MCP_TOOLS = [
   'get_status',
 ];
 
+const SESSION_ARCHIVE_MCP_TOOLS = [
+  ...SPECIFICATION_MCP_TOOLS,
+  'get_status',
+];
+
 module.exports = {
   FREE_TEXT_MCP_TOOLS,
   STRUCTURED_MCP_TOOLS,
@@ -100,4 +105,5 @@ module.exports = {
   MEMORY_MCP_TOOLS,
   SPECIFICATION_MCP_TOOLS,
   GENERAL_MCP_TOOLS,
+  SESSION_ARCHIVE_MCP_TOOLS,
 };

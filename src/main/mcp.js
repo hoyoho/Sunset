@@ -338,6 +338,10 @@ class McpService {
         if (!this.workspace) throw new Error('工作区服务未连接');
         return this.workspace.deleteFile(category, document);
       },
+      archiveSession: (args) => {
+        if (!this.workspace) throw new Error('工作区服务未连接');
+        return this.workspace.archiveSession(args);
+      },
     });
   }
 

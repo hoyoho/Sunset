@@ -12,8 +12,8 @@
     "sunset-opencode-plugin": "./bin/install.mjs"
   },
   "files": [
-    "dist",
-    "bin",
+    "dist/index.mjs",
+    "bin/install.mjs",
     "README.md"
   ],
   "scripts": {
@@ -23,5 +23,10 @@
   },
   "peerDependencies": {
     "@opencode/plugin": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
   }
 }

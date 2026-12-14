@@ -103,6 +103,7 @@ const SCHEMA_SQL = `
     next_steps TEXT NOT NULL DEFAULT '',
     blockers TEXT NOT NULL DEFAULT '',
     open_files TEXT NOT NULL DEFAULT '',
+    archive_ref TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (role, task_key)
   );
@@ -161,6 +162,13 @@ async function openDatabase(root, key, generation) {
     if (!columns.some((col) => col.name === 'auth_token')) {
       database.exec(
         "ALTER TABLE mcp_settings ADD COLUMN auth_token TEXT NOT NULL DEFAULT ''"
+      );
+    }
+
+    const cpColumns = database.prepare('PRAGMA table_info(memory_checkpoints)').all();
+    if (!cpColumns.some((col) => col.name === 'archive_ref')) {
+      database.exec(
+        "ALTER TABLE memory_checkpoints ADD COLUMN archive_ref TEXT NOT NULL DEFAULT ''"
       );
     }
   } catch (error) {
@@ -597,6 +605,7 @@ function mapCheckpointRow(row) {
     nextSteps: String(row.next_steps ?? ''),
     blockers: String(row.blockers ?? ''),
     openFiles: String(row.open_files ?? ''),
+    archiveRef: String(row.archive_ref ?? ''),
     updatedAt: String(row.updated_at ?? ''),
   };
 }
@@ -622,14 +631,15 @@ async function saveMemoryCheckpoint(rootDir, checkpoint = {}) {
   const nextSteps = pick(checkpoint.nextSteps, existing?.next_steps);
   const blockers = pick(checkpoint.blockers, existing?.blockers);
   const openFiles = pick(checkpoint.openFiles, existing?.open_files);
+  const archiveRef = pick(checkpoint.archiveRef, existing?.archive_ref);
 
   database
     .prepare(
       `INSERT INTO memory_checkpoints (
          role, task_key, goal, completed, current_state,
-         next_steps, blockers, open_files, updated_at
+         next_steps, blockers, open_files, archive_ref, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(role, task_key) DO UPDATE SET
          goal = excluded.goal,
          completed = excluded.completed,
@@ -637,6 +647,7 @@ async function saveMemoryCheckpoint(rootDir, checkpoint = {}) {
          next_steps = excluded.next_steps,
          blockers = excluded.blockers,
          open_files = excluded.open_files,
+         archive_ref = excluded.archive_ref,
          updated_at = excluded.updated_at`
     )
     .run(
@@ -648,6 +659,7 @@ async function saveMemoryCheckpoint(rootDir, checkpoint = {}) {
       nextSteps,
       blockers,
       openFiles,
+      archiveRef,
       updatedAt
     );
 
@@ -660,6 +672,7 @@ async function saveMemoryCheckpoint(rootDir, checkpoint = {}) {
     nextSteps,
     blockers,
     openFiles,
+    archiveRef,
     updatedAt,
   };
 }

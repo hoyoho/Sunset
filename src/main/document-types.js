@@ -32,6 +32,7 @@ const DEFAULT_FOLDERS = [
   '项目记忆',
   '规范文件',
   '综合目录',
+  '会话历史',
 ];
 
 const STATUS_LABELS = {
@@ -66,6 +67,7 @@ const {
   MEMORY_MCP_TOOLS,
   SPECIFICATION_MCP_TOOLS,
   GENERAL_MCP_TOOLS,
+  SESSION_ARCHIVE_MCP_TOOLS,
 } = require('./mcp-tool-policy');
 
 const NON_VERSIONED_RULES = {
@@ -361,6 +363,27 @@ const DOCUMENT_TYPES = {
     actions: [],
     forms: {},
     mcpTools: GENERAL_MCP_TOOLS,
+  },
+  'session-archive': {
+    id: 'session-archive',
+    editMode: 'free-text',
+    match: { category: '会话历史' },
+    versioned: false,
+    statuses: NON_VERSIONED_STRUCTURED_STATUSES,
+    capabilities: {
+      edit: true,
+      comment: false,
+      writeSource: true,
+      writeEntries: false,
+      iterate: false,
+      snapshot: false,
+      delete: true,
+      createDirectory: true,
+    },
+    rules: NON_VERSIONED_FREE_TEXT_RULES,
+    actions: [],
+    forms: {},
+    mcpTools: SESSION_ARCHIVE_MCP_TOOLS,
   },
 };
 

@@ -88,7 +88,7 @@ function createWorkspaceReviewOps(ctx) {
         typeId,
         latest,
       } of projectDocuments(root)) {
-        if (typeId === 'project-memory') continue;
+        if (typeId === 'project-memory' || typeId === 'session-archive') continue;
         const config = getEntryConfig(typeId);
         if (!config) continue;
 

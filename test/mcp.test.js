@@ -553,3 +553,124 @@ test('MCP diff_versions 版本对比与 check_traceability 追溯分析', async 
   assert.equal(impact.entry.id, 'SR-001');
   assert.deepEqual(impact.downstream.map((x) => x.id), ['AR-001', 'TC-001']);
 });
+
+test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read_source 回读', async (t) => {
+  const ctx = await createContext(0);
+  t.after(() => ctx.cleanup());
+  async function call(name, args) {
+    const reply = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(reply.result.isError, undefined, reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  }
+
+  const archived = await call('archive_session', {
+    sessionId: 'mcp-sess-42',
+    document: 'output-deadbeef',
+    mode: 'replace',
+    title: 'Tool Output deadbeef',
+    content: ['line 1', 'UNIQUE_STACK_TRACE_LINE', 'line 3'].join('\n'),
+  });
+  assert.equal(archived.archiveRef, '13_会话历史/mcp-sess-42/output-deadbeef');
+
+  const searchRes = await call('search_source', {
+    category: archived.category,
+    document: archived.document,
+    query: 'UNIQUE_STACK_TRACE_LINE',
+  });
+  assert.equal(searchRes.total, 1);
+
+  const readRes = await call('read_source', {
+    category: archived.category,
+    document: archived.document,
+    offset: searchRes.matches[0].line,
+    limit: 2,
+  });
+  assert.match(readRes.content, /UNIQUE_STACK_TRACE_LINE/);
+
+  const crossSession = await call('search_project', {
+    query: 'UNIQUE_STACK_TRACE_LINE',
+    typeId: 'session-archive',
+  });
+  assert.equal(crossSession.matches.length, 1);
+  assert.equal(crossSession.matches[0].category, archived.category);
+  assert.equal(crossSession.matches[0].document, archived.document);
+
+  // 验证 format: 'jsonl' 通过 MCP 写入后可按精确行号回读双文件，且 search_project 对同会话同行号去重
+  const compact0 = JSON.stringify({ step_index: 0, role: 'user', content: 'SHARED_HIT_WORD' });
+  const compact1 = JSON.stringify({
+    step_index: 1,
+    role: 'tool',
+    content: '<truncated 100 bytes>',
+    truncated_fields: ['content'],
+  });
+  const full0 = JSON.stringify({ step_index: 0, role: 'user', content: 'SHARED_HIT_WORD' });
+  const full1 = JSON.stringify({ step_index: 1, role: 'tool', content: 'MCP_JSONL_EXACT ONLY_IN_FULL_LINE' });
+
+  await call('archive_session', {
+    sessionId: 'mcp-jsonl-1',
+    document: 'transcript',
+    mode: 'replace',
+    format: 'jsonl',
+    content: compact0,
+  });
+  const appendRes = await call('archive_session', {
+    sessionId: 'mcp-jsonl-1',
+    document: 'transcript',
+    mode: 'append',
+    format: 'jsonl',
+    content: compact1,
+  });
+  assert.equal(appendRes.startLine, 2);
+
+  await call('archive_session', {
+    sessionId: 'mcp-jsonl-1',
+    document: 'transcript_full',
+    mode: 'replace',
+    format: 'jsonl',
+    content: [full0, full1].join('\n'),
+  });
+
+  const line2Read = await call('read_source', {
+    category: appendRes.category,
+    document: 'transcript_full',
+    offset: 2,
+    limit: 1,
+  });
+  assert.ok(JSON.parse(line2Read.content).content.includes('MCP_JSONL_EXACT'));
+
+  // 默认 search_project（不传 typeId）不混入 13_会话历史
+  const defaultSearch = await call('search_project', {
+    query: 'SHARED_HIT_WORD',
+  });
+  assert.equal(defaultSearch.matches.length, 0);
+
+  // 同会话同行的词仅返回 transcript 一次，不双份重复命中
+  const dedupHits = await call('search_project', {
+    query: 'SHARED_HIT_WORD',
+    typeId: 'session-archive',
+  });
+  assert.equal(dedupHits.matches.length, 1);
+  assert.equal(dedupHits.matches[0].document, 'transcript');
+
+  // 被 compact 截断掉的词仍能从 transcript_full 精确召回
+  const fullOnlyHits = await call('search_project', {
+    query: 'ONLY_IN_FULL_LINE',
+    typeId: 'session-archive',
+  });
+  assert.equal(fullOnlyHits.matches.length, 1);
+  assert.equal(fullOnlyHits.matches[0].document, 'transcript_full');
+  assert.equal(fullOnlyHits.matches[0].line, 2);
+
+  // 验证 13_会话历史 允许调用 get_status 查询创建与更新时间
+  const statusRes = await call('get_status', {
+    category: appendRes.category,
+    document: 'transcript',
+  });
+  assert.equal(statusRes.status, 'editable');
+  assert.ok(statusRes.createdAt);
+  assert.ok(statusRes.updatedAt);
+});

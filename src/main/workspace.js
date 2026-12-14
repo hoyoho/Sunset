@@ -50,6 +50,7 @@ const {
 } = require('./access-policy');
 const { createWorkspaceMemoryOps } = require('./workspace-memory');
 const { createWorkspaceReviewOps } = require('./workspace-review');
+const { createWorkspaceSessionOps } = require('./workspace-session');
 
 function statusLabel(status) {
   return STATUS_LABELS[status] || status;
@@ -410,8 +411,10 @@ function createWorkspaceService(getRootDir, options = {}) {
       }
       const root = getRoot();
       const matches = [];
+      const seenTranscriptLines = new Set();
       let skipped = 0;
       for await (const { category, document, typeId: type, latest } of projectDocuments(root, typeId)) {
+        if (!typeId && type === 'session-archive') continue;
         const content = await files.readMarkdownText(root, latest.filePath);
         const result = searchSourceView(content, query, { context: 0, maxLineChars: 240 });
         if (!result.matches.length) continue;
@@ -419,6 +422,14 @@ function createWorkspaceService(getRootDir, options = {}) {
         const entries = config ? entryLocations(content, config) : [];
         let index = 0;
         for (const { line, text } of result.matches) {
+          if (type === 'session-archive') {
+            const dedupKey = `${category}#${line}`;
+            if (document === 'transcript') {
+              seenTranscriptLines.add(dedupKey);
+            } else if (document === 'transcript_full' && seenTranscriptLines.has(dedupKey)) {
+              continue;
+            }
+          }
           if (skipped++ < offset) continue;
           if (matches.length === limit) return { matches, nextOffset: offset + limit };
           while (index < entries.length && entries[index].endLine < line) index++;
@@ -1046,7 +1057,13 @@ function createWorkspaceService(getRootDir, options = {}) {
     notify,
   });
 
-  Object.assign(service, memoryOps, reviewOps);
+  const sessionOps = createWorkspaceSessionOps({
+    getRoot,
+    assertNotTimedOut,
+    notify,
+  });
+
+  Object.assign(service, memoryOps, reviewOps, sessionOps);
 
   for (const name of [
     'createFile',
@@ -1054,6 +1071,7 @@ function createWorkspaceService(getRootDir, options = {}) {
     'patchEntry',
     'saveMemory',
     'saveCheckpoint',
+    'archiveSession',
     'patchSource',
     'iterateDocument',
     'addComment',

@@ -2037,7 +2037,7 @@ if (window.SunsetMemoryPanel && memoryPanelEl) {
         treeView.expandPathTo(match.path);
         await selectFolderNode(match);
       } else {
-        showToast('未找到对应的记忆文档');
+        showToast('未找到对应的文档');
       }
     },
     showToast,

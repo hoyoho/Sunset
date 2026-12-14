@@ -249,6 +249,30 @@
         if (cp.currentState) card.append(el('div', 'memory-cp-line', `状态：${cp.currentState}`));
         if (cp.nextSteps) card.append(el('div', 'memory-cp-line', `下一步：${cp.nextSteps}`));
         if (cp.blockers) card.append(el('div', 'memory-cp-line blocker', `阻塞：${cp.blockers}`));
+        if (cp.archiveRef) {
+          const archiveRow = el('div', 'memory-cp-archive-row');
+          const archiveBtn = el(
+            'button',
+            'memory-cp-archive-link',
+            `会话归档：${cp.archiveRef}`
+          );
+          archiveBtn.type = 'button';
+          archiveBtn.title = `点击打开：${cp.archiveRef}`;
+          archiveBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const normalized = String(cp.archiveRef)
+              .replace(/\\/g, '/')
+              .replace(/^\/+|\/+$/g, '');
+            const splitIdx = normalized.lastIndexOf('/');
+            if (splitIdx <= 0) return;
+            openEntryDocument(
+              normalized.slice(0, splitIdx),
+              normalized.slice(splitIdx + 1)
+            );
+          });
+          archiveRow.append(archiveBtn);
+          card.append(archiveRow);
+        }
         if (cp.updatedAt) card.append(el('div', 'memory-card-foot', cp.updatedAt));
         list.append(card);
       }

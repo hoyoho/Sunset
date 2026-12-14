@@ -4,11 +4,25 @@ import path from "node:path";
 
 export const DEFAULT_SUNSET_MCP_URL = "http://127.0.0.1:3927/mcp";
 
+export type EndpointReason =
+  | "ok"
+  | "mcp_disabled"
+  | "unconfigured"
+  | "plugin_disabled";
+
 export interface ResolvedSunsetEndpoint {
+  active: boolean;
+  reason: EndpointReason;
   url: string;
   authToken: string;
-  source: "project" | "env" | "options" | "global" | "default";
+  source: "project" | "env" | "options" | "global" | "default" | "none";
   configFile?: string;
+}
+
+export interface ExtractedMcpEntry {
+  url: string;
+  authToken: string;
+  enabled: boolean;
 }
 
 export function stripJsonc(input: string): string {
@@ -150,9 +164,7 @@ function extractBearerToken(serverCfg: Record<string, unknown>): string {
   return "";
 }
 
-function pickFromServerMap(
-  mapObj: unknown
-): { url: string; authToken: string } | null {
+function pickFromServerMap(mapObj: unknown): ExtractedMcpEntry | null {
   if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) {
     return null;
   }
@@ -164,27 +176,42 @@ function pickFromServerMap(
     ),
   ];
 
+  let disabledMatch: ExtractedMcpEntry | null = null;
   for (const [, rawCfg] of sorted) {
     if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
       continue;
     }
     const cfg = rawCfg as Record<string, unknown>;
-    if (cfg.enabled === false) continue;
-    if (!isHttpUrl(cfg.url)) continue;
+    const url = isHttpUrl(cfg.url) ? cfg.url.trim() : "";
+    if (cfg.enabled === false) {
+      if (!disabledMatch) {
+        disabledMatch = { url, authToken: "", enabled: false };
+      }
+      continue;
+    }
+    if (!url) continue;
     return {
-      url: cfg.url.trim(),
+      url,
       authToken: extractBearerToken(cfg),
+      enabled: true,
     };
   }
-  return null;
+
+  return disabledMatch;
 }
 
 export function extractSunsetMcpFromConfig(
   config: Record<string, unknown> | null | undefined
-): { url: string; authToken: string } | null {
+): ExtractedMcpEntry | null {
   if (!config || typeof config !== "object") return null;
+  const mcpObj =
+    config.mcp && typeof config.mcp === "object" && !Array.isArray(config.mcp)
+      ? (config.mcp as Record<string, unknown>)
+      : null;
+
   return (
-    pickFromServerMap(config.mcp) ||
+    (mcpObj ? pickFromServerMap(mcpObj.servers) : null) ||
+    pickFromServerMap(mcpObj) ||
     pickFromServerMap(config.mcpServers) ||
     null
   );
@@ -217,7 +244,7 @@ const PROJECT_CONFIG_CANDIDATES = [
 export function findProjectSunsetEndpoint(
   startDir: string,
   globalConfigDir?: string
-): { url: string; authToken: string; configFile: string } | null {
+): (ExtractedMcpEntry & { configFile: string }) | null {
   if (!startDir || typeof startDir !== "string") return null;
 
   let current = path.resolve(startDir);
@@ -255,6 +282,7 @@ export function resolveSunsetEndpoint(params: {
   options?: { sunsetUrl?: unknown; authToken?: unknown };
   env?: NodeJS.ProcessEnv;
   globalConfigDir?: string;
+  allowDefaultFallback?: boolean;
 } = {}): ResolvedSunsetEndpoint {
   const env = params.env ?? process.env;
   const globalDir = params.globalConfigDir
@@ -264,7 +292,19 @@ export function resolveSunsetEndpoint(params: {
   if (params.projectDir) {
     const projectMatch = findProjectSunsetEndpoint(params.projectDir, globalDir);
     if (projectMatch) {
+      if (!projectMatch.enabled) {
+        return {
+          active: false,
+          reason: "mcp_disabled",
+          url: "",
+          authToken: "",
+          source: "project",
+          configFile: projectMatch.configFile,
+        };
+      }
       return {
+        active: true,
+        reason: "ok",
         url: projectMatch.url,
         authToken: projectMatch.authToken,
         source: "project",
@@ -275,6 +315,8 @@ export function resolveSunsetEndpoint(params: {
 
   if (isHttpUrl(env.SUNSET_MCP_URL)) {
     return {
+      active: true,
+      reason: "ok",
       url: env.SUNSET_MCP_URL.trim(),
       authToken:
         typeof env.SUNSET_MCP_TOKEN === "string"
@@ -287,6 +329,8 @@ export function resolveSunsetEndpoint(params: {
   const options = params.options ?? {};
   if (isHttpUrl(options.sunsetUrl)) {
     return {
+      active: true,
+      reason: "ok",
       url: options.sunsetUrl.trim(),
       authToken:
         typeof options.authToken === "string" ? options.authToken.trim() : "",
@@ -298,7 +342,19 @@ export function resolveSunsetEndpoint(params: {
     const candidate = path.join(globalDir, name);
     const extracted = extractSunsetMcpFromConfig(parseJsoncObject(candidate));
     if (extracted) {
+      if (!extracted.enabled) {
+        return {
+          active: false,
+          reason: "mcp_disabled",
+          url: "",
+          authToken: "",
+          source: "global",
+          configFile: candidate,
+        };
+      }
       return {
+        active: true,
+        reason: "ok",
         url: extracted.url,
         authToken: extracted.authToken,
         source: "global",
@@ -307,10 +363,21 @@ export function resolveSunsetEndpoint(params: {
     }
   }
 
+  if (params.allowDefaultFallback) {
+    return {
+      active: true,
+      reason: "ok",
+      url: DEFAULT_SUNSET_MCP_URL,
+      authToken: "",
+      source: "default",
+    };
+  }
+
   return {
-    url: DEFAULT_SUNSET_MCP_URL,
-    authToken:
-      typeof options.authToken === "string" ? options.authToken.trim() : "",
-    source: "default",
+    active: false,
+    reason: "unconfigured",
+    url: "",
+    authToken: "",
+    source: "none",
   };
 }

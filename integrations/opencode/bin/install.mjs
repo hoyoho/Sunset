@@ -123,6 +123,8 @@ export function parseArgs(argv) {
     pulseInterval: undefined,
     autoCheckpoint: undefined,
     coldStart: undefined,
+    enabled: undefined,
+    toggleAction: null,
     writeConfig: true,
     dryRun: false,
     uninstall: false,
@@ -162,6 +164,12 @@ export function parseArgs(argv) {
       args.autoCheckpoint = false;
     } else if (token === '--no-cold-start') {
       args.coldStart = false;
+    } else if (token === '--enable') {
+      args.enabled = true;
+      args.toggleAction = 'enable';
+    } else if (token === '--disable') {
+      args.enabled = false;
+      args.toggleAction = 'disable';
     } else if (token === '--no-config') {
       args.writeConfig = false;
     } else if (token === '--dry-run') {
@@ -240,6 +248,7 @@ function isSunsetPluginEntry(entry) {
 
 function buildOptionsPatch(opts) {
   const patch = {};
+  if (typeof opts.enabled === 'boolean') patch.enabled = opts.enabled;
   if (opts.role && opts.role.trim()) patch.role = opts.role.trim();
   if (opts.sunsetUrl && opts.sunsetUrl.trim()) patch.sunsetUrl = opts.sunsetUrl.trim();
   if (opts.authToken && opts.authToken.trim()) patch.authToken = opts.authToken.trim();
@@ -279,12 +288,14 @@ async function resolveArtifactSource(packageRoot, dryRun) {
   const srcIndex = path.join(packageRoot, 'src', 'index.ts');
   const srcInject = path.join(packageRoot, 'src', 'inject.ts');
   const srcEndpoint = path.join(packageRoot, 'src', 'endpoint.ts');
+  const srcArchive = path.join(packageRoot, 'src', 'archive.ts');
   if (fs.existsSync(srcIndex) && fs.existsSync(srcInject)) {
     return {
       kind: 'ts',
       srcIndex,
       srcInject,
       srcEndpoint: fs.existsSync(srcEndpoint) ? srcEndpoint : null,
+      srcArchive: fs.existsSync(srcArchive) ? srcArchive : null,
     };
   }
 
@@ -334,6 +345,9 @@ export async function installPlugin(rawOptions = {}) {
       fs.copyFileSync(artifact.srcInject, path.join(srcOut, 'inject.ts'));
       if (artifact.srcEndpoint) {
         fs.copyFileSync(artifact.srcEndpoint, path.join(srcOut, 'endpoint.ts'));
+      }
+      if (artifact.srcArchive) {
+        fs.copyFileSync(artifact.srcArchive, path.join(srcOut, 'archive.ts'));
       }
     }
   }
@@ -387,6 +401,56 @@ export async function installPlugin(rawOptions = {}) {
     artifactKind: artifact.kind,
     configPath,
     configUpdated,
+    dryRun: Boolean(opts.dryRun),
+  };
+}
+
+export function setPluginEnabled(rawOptions = {}) {
+  const opts = {
+    mode: 'global',
+    dryRun: false,
+    ...rawOptions,
+  };
+  const enabled = Boolean(opts.enabled);
+  const target = resolveTarget(opts);
+  const configPath = findConfigFile(target.baseDir);
+
+  if (!fs.existsSync(configPath)) {
+    throw new Error(`未找到配置文件：${configPath}`);
+  }
+
+  const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
+  const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+  const idx = list.findIndex(isSunsetPluginEntry);
+  if (idx < 0) {
+    throw new Error('配置文件中尚未安装 sunset-memory-compaction 插件');
+  }
+
+  const prev = list[idx];
+  const prevOpts =
+    prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
+      ? prev.options
+      : {};
+  const pkgRef =
+    prev && typeof prev === 'object' && typeof prev.package === 'string'
+      ? prev.package
+      : target.packageRef;
+
+  list[idx] = {
+    package: pkgRef,
+    options: { ...prevOpts, enabled },
+  };
+  config.plugins = list;
+
+  if (!opts.dryRun) {
+    fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  }
+
+  return {
+    mode: target.mode,
+    configPath,
+    packageRef: pkgRef,
+    enabled,
     dryRun: Boolean(opts.dryRun),
   };
 }
@@ -454,6 +518,8 @@ function printHelp() {
   --no-cold-start           关闭首轮冷启动提示
 
 其它参数：
+  --enable                  启用插件（写入 options.enabled = true，免删文件）
+  --disable                 停用插件（写入 options.enabled = false，免删文件）
   --no-config               仅复制插件文件，不修改 opencode.jsonc
   --uninstall               卸载插件并从 opencode.jsonc 移除配置项
   --dry-run                 仅打印将要执行的操作，不写入文件
@@ -464,6 +530,16 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     printHelp();
+    return;
+  }
+
+  if (args.toggleAction) {
+    const res = setPluginEnabled(args);
+    const prefix = res.dryRun ? '[dry-run] ' : '';
+    console.log(
+      `${prefix}已${res.enabled ? '启用' : '停用'}插件：${res.configPath}（enabled: ${res.enabled}）`
+    );
+    console.log('下一步：执行 opencode reload 使配置生效。');
     return;
   }
 

@@ -505,6 +505,7 @@ function createWorkspaceMemoryOps(ctx) {
         nextSteps,
         blockers,
         openFiles,
+        archiveRef,
         clear = false,
       } = args;
 
@@ -529,6 +530,7 @@ function createWorkspaceMemoryOps(ctx) {
         nextSteps,
         blockers,
         openFiles,
+        archiveRef,
       })) {
         if (val !== undefined && typeof val !== 'string') {
           throw new Error(`${key} 必须是字符串`);
@@ -544,6 +546,7 @@ function createWorkspaceMemoryOps(ctx) {
         nextSteps,
         blockers,
         openFiles,
+        archiveRef,
       });
 
       notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: taskKey.trim() });

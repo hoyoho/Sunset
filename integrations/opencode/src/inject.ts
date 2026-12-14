@@ -56,6 +56,12 @@ function appendTextToMessage(message: unknown, text: string): boolean {
   return false;
 }
 
+function hasInjectedTag(text: string, tag: string): boolean {
+  if (!text) return false;
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\n)\\s*${escaped}(?:\\s|$)`).test(text);
+}
+
 /**
  * 判断一条消息是否是 OpenCode V2 压缩生成的上下文摘要消息。
  */
@@ -186,7 +192,7 @@ export function injectCompactionDirective(
     if (!msg || typeof msg !== "object") continue;
     const record = msg as Record<string, unknown>;
     if (record.role !== "user") continue;
-    if (textOfMessage(msg).includes(tag)) return false;
+    if (hasInjectedTag(textOfMessage(msg), tag)) return false;
     return appendTextToMessage(msg, text);
   }
 
@@ -217,7 +223,9 @@ export function injectColdStartNotice(
   );
   if (!firstUser) return false;
   const firstText = textOfMessage(firstUser);
-  if (firstText.includes(tag) || firstText.includes(RECOVERY_TAG)) return false;
+  if (hasInjectedTag(firstText, tag) || hasInjectedTag(firstText, RECOVERY_TAG)) {
+    return false;
+  }
   return appendTextToMessage(firstUser, notice);
 }
 
@@ -243,7 +251,7 @@ export function injectPostCompactionContext(
   for (let i = 0; i < scanLimit; i += 1) {
     const msg = messages[i];
     if (!isCompactionSummaryMessage(msg)) continue;
-    if (textOfMessage(msg).includes(tag)) return false;
+    if (hasInjectedTag(textOfMessage(msg), tag)) return false;
     return appendTextToMessage(msg, notice);
   }
 
@@ -252,7 +260,7 @@ export function injectPostCompactionContext(
       const msg = messages[i];
       if (!msg || typeof msg !== "object") continue;
       if ((msg as Record<string, unknown>).role !== "user") continue;
-      if (textOfMessage(msg).includes(tag)) return false;
+      if (hasInjectedTag(textOfMessage(msg), tag)) return false;
       return appendTextToMessage(msg, notice);
     }
   }
@@ -274,7 +282,7 @@ export function injectWritePulse(
     if (!msg || typeof msg !== "object") continue;
     const role = (msg as Record<string, unknown>).role;
     if (role !== "user" && role !== "tool") continue;
-    if (textOfMessage(msg).includes(tag)) return false;
+    if (hasInjectedTag(textOfMessage(msg), tag)) return false;
     if (role === "user") {
       return appendTextToMessage(msg, notice);
     }
