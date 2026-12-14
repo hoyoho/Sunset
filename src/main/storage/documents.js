@@ -7,6 +7,7 @@ const {
   assertRealPathWithinRoot,
 } = require('./paths');
 const { deleteWithTrash } = require('./delete-protection');
+const { writeFileAtomic } = require('./atomic');
 const { scanFolder, nextVersion } = require('./versions');
 const { getTypeForFolderPath } = require('../document-types');
 const { normalizeName } = require('./names');
@@ -23,8 +24,10 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   });
 
   const folder = path.join(parent, base);
+  let folderCreated = false;
   try {
     await fs.mkdir(folder);
+    folderCreated = true;
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
   }
@@ -45,7 +48,15 @@ async function createMarkdown(rootDir, folderPath, baseName) {
     throw error;
   }
 
-  await database.setDocumentStatus(rootDir, folder, 'editable');
+  try {
+    await database.setDocumentStatus(rootDir, folder, 'editable');
+  } catch (error) {
+    await fs.unlink(target).catch(() => {});
+    if (folderCreated) {
+      await fs.rmdir(folder).catch(() => {});
+    }
+    throw error;
+  }
 
   return { fileName, filePath: target, folderPath: folder };
 }
@@ -87,16 +98,14 @@ async function iterateFolder(rootDir, folderPath) {
       : `${content}\n`
     : '';
 
+  await writeFileAtomic(target, next);
+
   try {
-    await fs.writeFile(target, next, { encoding: 'utf8', flag: 'wx' });
+    await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
-    if (error.code === 'EEXIST') {
-      throw new Error(`版本 v${version} 的文件已存在`);
-    }
+    await fs.unlink(target).catch(() => {});
     throw error;
   }
-
-  await database.setDocumentStatus(rootDir, folder, 'editable');
 
   return {
     fileName,

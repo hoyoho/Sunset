@@ -2,9 +2,39 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
 
+async function renameWithRetry(temp, target) {
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fs.rename(temp, target);
+      return;
+    } catch (error) {
+      const transient =
+        error &&
+        (error.code === 'EPERM' ||
+          error.code === 'EACCES' ||
+          error.code === 'EBUSY');
+      if (!transient || attempt === maxAttempts) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+    }
+  }
+}
+
 async function writeFileAtomic(target, content) {
   if (typeof target !== 'string' || typeof content !== 'string') {
     throw new Error('参数无效');
+  }
+
+  let existingMode = null;
+  if (process.platform !== 'win32') {
+    try {
+      const stat = await fs.stat(target);
+      existingMode = stat.mode & 0o777;
+    } catch {
+      existingMode = null;
+    }
   }
 
   const dir = path.dirname(target);
@@ -16,12 +46,15 @@ async function writeFileAtomic(target, content) {
 
   let handle = null;
   try {
-    handle = await fs.open(temp, 'wx', 0o600);
+    handle = await fs.open(temp, 'wx', existingMode ?? 0o600);
     await handle.writeFile(content, 'utf8');
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temp, target);
+    if (existingMode !== null) {
+      await fs.chmod(temp, existingMode).catch(() => {});
+    }
+    await renameWithRetry(temp, target);
   } catch (error) {
     if (handle) {
       try {

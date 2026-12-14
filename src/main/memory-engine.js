@@ -3,7 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { normalizeName } = require('./storage/names');
+const { isOutsideRoot } = require('./storage/paths');
 const { computeRrfBonus } = require('./memory-semantic');
+const {
+  normalizeComparableTitle,
+  stringBigrams,
+  diceCoefficient,
+  titleSimilarity,
+} = require('./text-similarity');
 
 const SHARED_ROLE_KEY = 'shared';
 const SHARED_ROLE_DIR = '共享';
@@ -239,7 +246,7 @@ function scopeMatches(entryScope, queryScope) {
   if (q.startsWith(`${e}/`) || e.startsWith(`${q}/`)) {
     return { matched: true, exact: false, global: false };
   }
-  if (e.includes(q) || q.includes(e)) {
+  if (e.split('/').includes(q) || q.split('/').includes(e)) {
     return { matched: true, exact: false, global: false };
   }
   return { matched: false, exact: false, global: false };
@@ -271,39 +278,6 @@ function tokenizeQuery(query) {
   }
 
   return Array.from(tokens);
-}
-
-function normalizeComparableTitle(text) {
-  return String(text ?? '')
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, '');
-}
-
-function stringBigrams(text) {
-  const map = new Map();
-  for (let i = 0; i < text.length - 1; i += 1) {
-    const gram = text.slice(i, i + 2);
-    map.set(gram, (map.get(gram) || 0) + 1);
-  }
-  return map;
-}
-
-function titleSimilarity(leftTitle, rightTitle) {
-  const left = normalizeComparableTitle(leftTitle);
-  const right = normalizeComparableTitle(rightTitle);
-  if (!left || !right) return 0;
-  if (left === right) return 1;
-  if (left.length < 2 || right.length < 2) return 0;
-  const leftGrams = stringBigrams(left);
-  const rightGrams = stringBigrams(right);
-  let overlap = 0;
-  let total = 0;
-  for (const [gram, count] of leftGrams) {
-    total += count;
-    overlap += Math.min(count, rightGrams.get(gram) || 0);
-  }
-  for (const count of rightGrams.values()) total += count;
-  return total === 0 ? 0 : (2 * overlap) / total;
 }
 
 function enrichMemoryEntry(rawEntry, target, statsMap) {
@@ -519,9 +493,18 @@ function searchMemoryEntries(entries, options = {}) {
     (item) => !hasQuery || item.lexicalMatched || item.semanticSim >= pureSemanticCutoff
   );
 
+  let filteredSemanticScores = null;
+  if (hasQuery && semanticScores && semanticScores.size > 0) {
+    filteredSemanticScores = new Map();
+    for (const item of filteredCandidates) {
+      const sim = semanticScores.get(item.entry.id);
+      if (sim !== undefined) filteredSemanticScores.set(item.entry.id, sim);
+    }
+  }
+
   const rrfBonus =
-    hasQuery && semanticScores && semanticScores.size > 0
-      ? computeRrfBonus(lexicalScoreMap, semanticScores)
+    filteredSemanticScores && filteredSemanticScores.size > 0
+      ? computeRrfBonus(lexicalScoreMap, filteredSemanticScores, 40, semanticThreshold)
       : new Map();
 
   const scored = filteredCandidates.map((item) => {
@@ -643,10 +626,11 @@ function buildContextBrief(entries, checkpoints, options = {}) {
 
   const tokens = tokenizeQuery(task);
   const hasTask = Boolean(task.trim());
+  const hasSemanticIntent = Boolean(task.trim() || scope.trim());
   const scoredAll = eligible.map((entry) => {
     const res = scoreMemoryEntry(entry, { query: task, tokens, roleKey, scope });
     const semanticSim = semanticScores ? Number(semanticScores.get(entry.id) || 0) : 0;
-    const semanticMatched = hasTask && semanticSim >= semanticThreshold;
+    const semanticMatched = hasSemanticIntent && semanticSim >= semanticThreshold;
     const baseRes = res.matched
       ? res
       : scoreMemoryEntry(entry, { query: '', tokens: [], roleKey, scope });
@@ -889,31 +873,45 @@ function auditMemoryEntries(entries, options = {}) {
     ? entries.filter((entry) => entry.role === roleFilter)
     : entries;
 
-  const byRole = {};
-  const byType = {};
+  const byRoleMap = Object.create(null);
+  const byTypeMap = Object.create(null);
   const byStatus = { active: 0, superseded: 0, archived: 0 };
   let pinnedCount = 0;
 
   const entryById = new Map(entries.map((entry) => [entry.id, entry]));
 
   for (const entry of filtered) {
-    byRole[entry.role] = (byRole[entry.role] || 0) + 1;
+    byRoleMap[entry.role] = (byRoleMap[entry.role] || 0) + 1;
     const typeKey = entry.type || 'other';
-    byType[typeKey] = (byType[typeKey] || 0) + 1;
+    byTypeMap[typeKey] = (byTypeMap[typeKey] || 0) + 1;
     byStatus[entry.status] = (byStatus[entry.status] || 0) + 1;
     if (entry.pinned) pinnedCount += 1;
   }
+  const byRole = { ...byRoleMap };
+  const byType = { ...byTypeMap };
 
   const activeEntries = filtered.filter((entry) => entry.status === 'active');
 
-  // 1. Possible duplicate active entries (by title similarity)
+  // 1. Possible duplicate active entries (precompute normalized titles & bigrams in O(N))
+  const precomputedTitles = activeEntries.map((entry) => {
+    const norm = normalizeComparableTitle(entry.title);
+    return {
+      norm,
+      grams: norm.length >= 2 ? stringBigrams(norm) : null,
+    };
+  });
   const possibleDuplicates = [];
   for (let i = 0; i < activeEntries.length; i += 1) {
+    const left = precomputedTitles[i];
+    if (!left.norm) continue;
     for (let j = i + 1; j < activeEntries.length; j += 1) {
-      const a = activeEntries[i];
-      const b = activeEntries[j];
-      const score = titleSimilarity(a.title, b.title);
+      const right = precomputedTitles[j];
+      if (!right.norm) continue;
+      const score =
+        left.norm === right.norm ? 1 : diceCoefficient(left.grams, right.grams);
       if (score >= duplicateThreshold) {
+        const a = activeEntries[i];
+        const b = activeEntries[j];
         possibleDuplicates.push({
           score: Number(score.toFixed(2)),
           sameRole: a.role === b.role,
@@ -945,8 +943,15 @@ function auditMemoryEntries(entries, options = {}) {
     const lastUsedMs = entry.lastUsedAt
       ? Date.parse(entry.lastUsedAt.replace(' ', 'T'))
       : NaN;
+    const updatedMs = entry.updatedAt
+      ? Date.parse(entry.updatedAt.replace(' ', 'T'))
+      : NaN;
     const isNeverUsed = entry.hitCount === 0;
-    const isOld = Number.isFinite(lastUsedMs) && lastUsedMs < cutoffMs;
+    const latestActivityMs = Math.max(
+      Number.isFinite(lastUsedMs) ? lastUsedMs : 0,
+      Number.isFinite(updatedMs) ? updatedMs : 0
+    );
+    const isOld = !isNeverUsed && latestActivityMs > 0 && latestActivityMs < cutoffMs;
     if (isNeverUsed || isOld) {
       staleEntries.push({
         id: entry.id,
@@ -984,20 +989,39 @@ function auditMemoryEntries(entries, options = {}) {
   // 4. Code/doc evidence source staleness check
   const sourceMissing = [];
   const checkRoots = Array.from(
-    new Set([codeRoot, rootDir].map((d) => String(d || '').trim()).filter(Boolean))
+    new Set(
+      [codeRoot, rootDir]
+        .map((d) => String(d || '').trim())
+        .filter((d) => Boolean(d) && !/^(\\\\|\/\/)/.test(d))
+        .map((d) => path.resolve(d))
+    )
   );
+  const isInsideAnyRoot = (candidate) =>
+    checkRoots.some((base) => !isOutsideRoot(path.relative(base, candidate)));
   for (const entry of activeEntries) {
     if (!entry.source) continue;
     const refs = extractSourceFilePaths(entry.source);
     if (refs.length === 0) continue;
     const missingPaths = [];
     for (const ref of refs) {
+      if (/^(\\\\|\/\/)/.test(ref.cleaned)) {
+        missingPaths.push(ref.raw);
+        continue;
+      }
       if (path.isAbsolute(ref.cleaned)) {
-        if (!fs.existsSync(ref.cleaned)) missingPaths.push(ref.raw);
+        const resolved = path.resolve(ref.cleaned);
+        if (checkRoots.length > 0 && !isInsideAnyRoot(resolved)) {
+          missingPaths.push(ref.raw);
+          continue;
+        }
+        if (checkRoots.length > 0 && !fs.existsSync(resolved)) {
+          missingPaths.push(ref.raw);
+        }
       } else if (checkRoots.length > 0) {
-        const existsAnywhere = checkRoots.some((base) =>
-          fs.existsSync(path.resolve(base, ref.cleaned))
-        );
+        const existsAnywhere = checkRoots.some((base) => {
+          const candidate = path.resolve(base, ref.cleaned);
+          return !isOutsideRoot(path.relative(base, candidate)) && fs.existsSync(candidate);
+        });
         if (!existsAnywhere) missingPaths.push(ref.raw);
       }
     }

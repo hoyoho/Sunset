@@ -9,6 +9,9 @@ const fs = require('node:fs');
 const versionUtils = require('../src/main/version-utils');
 const markdown = require('../src/main/markdown-utils');
 const markdownEdit = require('../src/main/markdown-edit');
+const structuredEntries = require('../src/main/structured-entries');
+const { getEntryConfig } = require('../src/main/entry-configs');
+const { getDocumentType } = require('../src/main/document-types');
 const { normalizeName, isWindowsReservedName } = require('../src/main/storage/names');
 const {
   META_DIR_NAME,
@@ -16,10 +19,14 @@ const {
   isOutsideRoot,
   resolveWithinRoot,
   assertRealPathWithinRoot,
-  resolveMarkdownPath
+  resolveMarkdownPath,
+  pathKey,
+  samePath,
 } = require('../src/main/storage/paths');
+const textSimilarity = require('../src/main/text-similarity');
+const logger = require('../src/main/logger');
 const { stamp } = require('../src/main/time');
-const { parseOutline } = require('../src/main/memory');
+const { parseOutline } = require('../src/main/outline');
 const { normalizeLines, readSourceView, searchSourceView } = require('../src/main/source-view');
 const { isLoopbackIp, verifyBearerToken } = require('../src/main/mcp');
 const { diffLines } = require('../src/main/diff');
@@ -33,6 +40,7 @@ test('版本号比较与迭代', () => {
   assert.equal(versionUtils.compareVersions('0.1', '0.2'), -1);
   assert.equal(versionUtils.nextVersion('0.1'), '0.2');
   assert.equal(versionUtils.nextVersion('0.9'), '1.0');
+  assert.equal(versionUtils.nextVersion('1.10'), '1.11');
   assert.equal(versionUtils.nextVersion('1.2.3'), '1.2.4');
 });
 
@@ -48,6 +56,11 @@ test('Markdown 精确替换与计数', () => {
   assert.deepEqual(markdownEdit.replaceExact('a b a', 'b', 'c', false), { content: 'a c a', replaced: 1 });
   assert.throws(() => markdownEdit.replaceExact('a a a', 'a', 'b', false), /匹配 3 处/);
   assert.deepEqual(markdownEdit.replaceExact('a a a', 'a', 'b', true), { content: 'b b b', replaced: 3 });
+  assert.equal(markdownEdit.countOccurrences('abc', ''), 0);
+  assert.deepEqual(
+    markdownEdit.replaceExact('第一行\r\n第二行\r\n', '第一行\n第二行', '新内容'),
+    { content: '新内容\r\n', replaced: 1 }
+  );
   assert.throws(() => markdownEdit.replaceExact('abc', 'x', 'y'), /未找到/);
 });
 
@@ -61,6 +74,8 @@ test('名称校验与路径安全', async () => {
   assert.throws(() => normalizeName('a/b'), /非法字符/);
   assert.throws(() => normalizeName('CON'), /保留名/);
   assert.throws(() => normalizeName(META_DIR_NAME), /元数据/);
+  assert.throws(() => normalizeName('.sunset.'), /非法字符/);
+  assert.throws(() => normalizeName('foo.'), /非法字符/);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-paths-'));
   try {
@@ -86,6 +101,18 @@ test('名称校验与路径安全', async () => {
     }
     if (linked) {
       await assert.rejects(assertRealPathWithinRoot(root, path.join(root, 'escape', 'x.md')), /路径/);
+    }
+
+    assert.equal(isMetaPath(root, path.join(root, '.sunset.', 'x')), true);
+    let dangling = false;
+    try {
+      fs.symlinkSync(path.join(os.tmpdir(), 'sunset-nonexistent-target-xyz'), path.join(root, 'dangling'));
+      dangling = true;
+    } catch {
+      dangling = false;
+    }
+    if (dangling) {
+      await assert.rejects(assertRealPathWithinRoot(root, path.join(root, 'dangling')), /路径/);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -261,4 +288,187 @@ test('追溯分析：覆盖率、孤儿需求、断链与环引用防护', () =>
     ['AR-001', 'AR-002', 'TC-001']
   );
   assert.throws(() => analyzeTraceability(records, { entryId: 'SR-404' }), /不存在/);
+
+  const linearRecords = [
+    {
+      id: 'SR-001',
+      typeId: 'system-requirement',
+      category: '03_系统需求',
+      document: '需求',
+      version: '0.1',
+      title: '父需求',
+      line: 1,
+      fields: { source: 'IR-001', trace: 'AR-001' },
+    },
+    {
+      id: 'AR-001',
+      typeId: 'allocated-requirement',
+      category: '05_分配需求',
+      document: '设计',
+      version: '0.1',
+      title: '子分配一',
+      line: 1,
+      fields: { parentSr: 'SR-001' },
+    },
+    {
+      id: 'AR-002',
+      typeId: 'allocated-requirement',
+      category: '05_分配需求',
+      document: '设计',
+      version: '0.1',
+      title: '子分配二',
+      line: 10,
+      fields: { parentSr: 'SR-001' },
+    },
+    {
+      id: 'TC-001',
+      typeId: 'test-case',
+      category: '08_测试用例',
+      document: '用例',
+      version: '0.1',
+      title: '用例一',
+      line: 1,
+      fields: { source: 'AR-001' },
+    },
+  ];
+  const arImpact = analyzeTraceability(linearRecords, { entryId: 'AR-001' });
+  assert.deepEqual(arImpact.downstream.map((x) => x.id), ['TC-001']);
+});
+
+test('回归校验：原型属性防护、章节分页连续性、结构化条目边界', () => {
+  assert.equal(getDocumentType('constructor').id, 'default');
+  assert.equal(getEntryConfig('toString'), null);
+
+  const sectioned = [
+    '# 序言',
+    'intro',
+    '## 目标章节',
+    'line A',
+    'line B',
+    'line C',
+    'line D',
+    '## 下一章节',
+    'tail',
+  ].join('\n');
+  const p1 = readSourceView(sectioned, { headingPath: ['目标章节'], offset: 1, limit: 2 });
+  assert.deepEqual(p1.content.split('\n'), ['## 目标章节', 'line A']);
+  const p2 = readSourceView(sectioned, { headingPath: ['目标章节'], offset: p1.nextOffset, limit: 2 });
+  assert.deepEqual(p2.content.split('\n'), ['line B', 'line C']);
+
+  const alignedDoc = [
+    '## 示例',
+    '',
+    '| 字段 | 内容 |',
+    '| :--- | :--- |',
+    '| ID | SR-001 |',
+    '| 来源 IR/场景/UC | IR-001 |',
+    '| SR 描述 | 初始描述 |',
+    '| 验收标准 | 通过 |',
+  ].join('\n');
+  const srConfig = getEntryConfig('system-requirement');
+  const updated = structuredEntries.updateEntry(
+    alignedDoc,
+    'SR-001',
+    { title: '跨行标题\n## 伪造条目', description: '新描述' },
+    srConfig
+  );
+  assert.equal(updated.content.includes('| :--- |'), false);
+  assert.equal(updated.content.includes('\n## 伪造条目'), false);
+  assert.match(updated.content, /^## 跨行标题 ## 伪造条目/m);
+
+  assert.equal(structuredEntries.nextId('参考 CAR-999 与 UTC-8 与 AR-002', 'AR'), 'AR-003');
+
+  const commitConfig = getEntryConfig('commit-record');
+  const commitDoc = [
+    '## 旧提交标题',
+    '',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    '| Commit ID | abc1234 |',
+    '| 标题 | 旧提交标题 |',
+    '| 工单/变更 ID | T-1 |',
+    '| 分支 | main |',
+    '| Commit message | fix |',
+    '| 关联 SR/AC | SR-001 |',
+    '| 变更文件/范围 | a.js |',
+    '| 构建/类型检查 | pass |',
+    '| 单元测试 | pass |',
+    '| 追溯 | SR-001 |',
+  ].join('\n');
+  const commitUpdated = structuredEntries.updateEntry(
+    commitDoc,
+    'abc1234',
+    { title: '新提交标题' },
+    commitConfig
+  );
+  assert.match(commitUpdated.content, /\| 标题 \| 新提交标题 \|/);
+});
+
+test('text-similarity 标题归一化与相似度计算', () => {
+  assert.equal(textSimilarity.normalizeComparableTitle(' Auth-Flow: v2! '), 'authflowv2');
+  assert.equal(textSimilarity.titleSimilarity('Auth Flow!', 'auth-flow'), 1);
+  assert.equal(textSimilarity.titleSimilarity('', 'abc'), 0);
+  assert.equal(textSimilarity.titleSimilarity('a', 'ab'), 0);
+  assert.equal(textSimilarity.titleSimilarity('a', 'a'), 1);
+  assert.equal(textSimilarity.titleSimilarity('完全无关标题', 'xyzuvw'), 0);
+
+  const similar = textSimilarity.titleSimilarity('用户登录鉴权流程', '用户登录授权流程设计');
+  assert.ok(similar > 0.4 && similar < 1);
+  assert.equal(textSimilarity.diceCoefficient(null, new Map()), 0);
+  assert.equal(textSimilarity.stringBigrams('a').size, 0);
+  assert.equal(textSimilarity.stringBigrams('abc').size, 2);
+});
+
+test('paths.pathKey 与 samePath 跨平台归一化', () => {
+  const base = path.join(os.tmpdir(), 'sunset-path-test', 'sub');
+  const withTrailing = `${base}${path.sep}`;
+  const withDot = path.join(base, '.', 'file.md', '..');
+
+  assert.equal(samePath(base, withTrailing), true);
+  assert.equal(samePath(base, withDot), true);
+  assert.equal(pathKey(base), pathKey(withDot));
+
+  if (process.platform === 'win32') {
+    assert.equal(samePath(base.toUpperCase(), base.toLowerCase()), true);
+  }
+});
+
+test('logger 初始化、结构化 JSON 写入与安全降级', async () => {
+  const prevPath = logger.getLogPath();
+  logger.init(null);
+  assert.equal(logger.getLogPath(), null);
+  logger.info('test', 'uninitialized noop');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-logger-'));
+  try {
+    logger.init(tmpDir);
+    const expectedPath = path.join(path.resolve(tmpDir), 'sunset.log');
+    assert.equal(logger.getLogPath(), expectedPath);
+
+    const err = new Error('boom');
+    err.code = 'ENOENT';
+    logger.info('unit', 'started', { count: 2 });
+    logger.warn('unit', 'missing file', err);
+
+    const circular = {};
+    circular.self = circular;
+    logger.error('unit', 'circular meta must not throw', circular);
+
+    await logger.flush();
+
+    const raw = fs.readFileSync(expectedPath, 'utf8').trim();
+    const lines = raw.split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].level, 'info');
+    assert.equal(lines[0].scope, 'unit');
+    assert.equal(lines[0].message, 'started');
+    assert.equal(lines[0].count, 2);
+    assert.equal(lines[1].level, 'warn');
+    assert.equal(lines[1].errorMessage, 'boom');
+    assert.equal(lines[1].errorCode, 'ENOENT');
+  } finally {
+    await logger.flush();
+    logger.init(prevPath ? path.dirname(prevPath) : null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

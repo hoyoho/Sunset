@@ -27,10 +27,6 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('fs:delete-directory', rootDir, folderPath),
   openPath: (rootDir, target) =>
     ipcRenderer.invoke('shell:open-path', rootDir, target),
-  retryDelete: (rootDir, taskId) =>
-    ipcRenderer.invoke('fs:retry-delete', rootDir, taskId),
-  cleanupTrash: (rootDir) =>
-    ipcRenderer.invoke('fs:cleanup-trash', rootDir),
   getDocumentState: (rootDir, folderPath) =>
     ipcRenderer.invoke('fs:get-document-state', rootDir, folderPath),
   setDocumentState: (rootDir, folderPath, status) =>
@@ -48,13 +44,10 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('memory:list', rootDir, filePath),
   memoryAdd: (rootDir, filePath, fields) =>
     ipcRenderer.invoke('memory:add', rootDir, filePath, fields),
-  memoryUpdate: (rootDir, filePath, entryId, fields) =>
-    ipcRenderer.invoke('memory:update', rootDir, filePath, entryId, fields),
   memoryDelete: (rootDir, filePath, entryId) =>
     ipcRenderer.invoke('memory:delete', rootDir, filePath, entryId),
   memorySearch: (args) => ipcRenderer.invoke('memory:search', args),
   memorySave: (args) => ipcRenderer.invoke('memory:save', args),
-  memoryBrief: (args) => ipcRenderer.invoke('memory:brief', args),
   memoryCheckpoints: (args) => ipcRenderer.invoke('memory:checkpoints', args),
   memorySaveCheckpoint: (args) =>
     ipcRenderer.invoke('memory:save-checkpoint', args),
@@ -69,14 +62,14 @@ contextBridge.exposeInMainWorld('sunset', {
   reportViewContext: (context) =>
     ipcRenderer.send('app:update-view-context', context),
   onWorkspaceChanged: (callback) => {
-    ipcRenderer.on('app:workspace-changed', (_event, payload) =>
-      callback(payload)
-    );
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('app:workspace-changed', handler);
+    return () => ipcRenderer.removeListener('app:workspace-changed', handler);
   },
   onConfirmDelete: (callback) => {
-    ipcRenderer.on('app:confirm-delete', (_event, request) =>
-      callback(request)
-    );
+    const handler = (_event, request) => callback(request);
+    ipcRenderer.on('app:confirm-delete', handler);
+    return () => ipcRenderer.removeListener('app:confirm-delete', handler);
   },
   respondConfirmDelete: (id, confirmed) => {
     ipcRenderer.send('app:confirm-delete-response', { id, confirmed });
@@ -89,12 +82,14 @@ contextBridge.exposeInMainWorld('sunset', {
     // Electron zoomLevel：0 = 100%，每级 1.2 倍
     setZoom: (level) => ipcRenderer.send('window:set-zoom', level),
     onMaximizedChange: (callback) => {
-      ipcRenderer.on('window:maximized', (_event, maximized) =>
-        callback(maximized)
-      );
+      const handler = (_event, maximized) => callback(maximized);
+      ipcRenderer.on('window:maximized', handler);
+      return () => ipcRenderer.removeListener('window:maximized', handler);
     },
     onCloseRequested: (callback) => {
-      ipcRenderer.on('window:close-requested', () => callback());
+      const handler = () => callback();
+      ipcRenderer.on('window:close-requested', handler);
+      return () => ipcRenderer.removeListener('window:close-requested', handler);
     },
   },
   copyText: (text) => ipcRenderer.invoke('app:copy-text', text),

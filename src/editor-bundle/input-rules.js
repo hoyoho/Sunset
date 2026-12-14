@@ -82,36 +82,55 @@ function mathBlockInputRule() {
   });
 }
 
+function isSafeHref(href) {
+  const value = String(href ?? '').trim();
+  if (!value) return false;
+  if (
+    value.startsWith('#') ||
+    value.startsWith('/') ||
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+  ) {
+    return true;
+  }
+  return /^(https?:|mailto:)/i.test(value);
+}
+
 function taskListInputRule() {
   return new InputRule(/^\s*\[([ xX])\]\s$/, (state, match, start, end) => {
     const checked = match[1].toLowerCase() === 'x';
     const $start = state.doc.resolve(start);
     if ($start.parent.type !== editorSchema.nodes.paragraph) return null;
-    const tr = state.tr;
-    tr.delete(start, end);
-    const taskItem = editorSchema.nodes.task_item.create(
-      { checked },
-      editorSchema.nodes.paragraph.create(),
-    );
-    const taskList = editorSchema.nodes.task_list.create(null, taskItem);
     const blockStart = $start.before();
     const blockEnd = $start.after();
-
-    if (
+    const isSingleBulletItem =
       $start.depth >= 2 &&
       $start.node($start.depth - 1).type === editorSchema.nodes.list_item &&
       $start.node($start.depth - 2).type === editorSchema.nodes.bullet_list &&
-      $start.node($start.depth - 2).childCount === 1
-    ) {
-      const listStart = $start.before($start.depth - 2);
-      const listEnd = $start.after($start.depth - 2);
-      tr.replaceWith(listStart, listEnd, taskList);
-      tr.setSelection(TextSelection.near(tr.doc.resolve(listStart + 3)));
+      $start.node($start.depth - 2).childCount === 1;
+    const listStart = isSingleBulletItem ? $start.before($start.depth - 2) : null;
+    const listEnd = isSingleBulletItem ? $start.after($start.depth - 2) : null;
+
+    const tr = state.tr;
+    tr.delete(start, end);
+    const mappedStart = tr.mapping.map(blockStart);
+    const mappedEnd = tr.mapping.map(blockEnd);
+    const remainingPara = tr.doc.nodeAt(mappedStart);
+    const taskItem = editorSchema.nodes.task_item.create(
+      { checked },
+      remainingPara ? remainingPara.content : editorSchema.nodes.paragraph.create().content,
+    );
+    const taskList = editorSchema.nodes.task_list.create(null, taskItem);
+
+    if (isSingleBulletItem) {
+      const mListStart = tr.mapping.map(listStart);
+      const mListEnd = tr.mapping.map(listEnd);
+      tr.replaceWith(mListStart, mListEnd, taskList);
+      tr.setSelection(TextSelection.near(tr.doc.resolve(mListStart + 3)));
       return tr;
     }
 
-    tr.replaceWith(blockStart, blockEnd, taskList);
-    tr.setSelection(TextSelection.near(tr.doc.resolve(blockStart + 3)));
+    tr.replaceWith(mappedStart, mappedEnd, taskList);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(mappedStart + 3)));
     return tr;
   });
 }
@@ -138,6 +157,7 @@ function linkInputRule() {
   return new InputRule(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)$/, (state, match, start, end) => {
     const text = match[1];
     const href = match[2];
+    if (!isSafeHref(href)) return null;
     const mark = editorSchema.marks.link.create({ href });
     const tr = state.tr.replaceWith(start, end, editorSchema.text(text, [mark]));
     tr.removeStoredMark(editorSchema.marks.link);

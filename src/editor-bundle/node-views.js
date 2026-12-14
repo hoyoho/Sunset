@@ -110,7 +110,7 @@ export class CodeBlockNodeView {
           cmKeymap.of([
             ...this.buildExitKeymap(),
             indentWithTab,
-            ...defaultKeymap,
+            ...defaultKeymap.filter((binding) => binding.key !== 'Mod-/'),
           ]),
           CMView.updateListener.of((update) => {
             if (update.docChanged && !this.updating) {
@@ -124,6 +124,9 @@ export class CodeBlockNodeView {
       }),
       parent: cmHost,
     });
+
+    this.langSeq = 0;
+    this.mermaidSeq = 0;
 
     this.onThemeChange = () => this.renderMermaidIfNeeded();
     document.addEventListener('sunset-theme-changed', this.onThemeChange);
@@ -268,12 +271,19 @@ export class CodeBlockNodeView {
   }
 
   async loadLanguage(langName) {
+    const seq = ++this.langSeq;
     const support = await loadLanguageSupport(langName);
-    if (!this.dom.isConnected) return;
+    if (!this.dom.isConnected || seq !== this.langSeq) return;
     this.cm.dispatch({ effects: this.langCompartment.reconfigure(support || []) });
   }
 
   renderMermaidIfNeeded() {
+    const seq = ++this.mermaidSeq;
+    if (this.mermaidTimer) {
+      window.clearTimeout(this.mermaidTimer);
+      this.mermaidTimer = null;
+    }
+
     const lang = (this.node.attrs.params || '').trim().toLowerCase();
     if (lang !== 'mermaid' && lang !== 'mmd') {
       this.mermaidPreview.style.display = 'none';
@@ -292,9 +302,9 @@ export class CodeBlockNodeView {
       return;
     }
 
-    if (this.mermaidTimer) window.clearTimeout(this.mermaidTimer);
     this.mermaidTimer = window.setTimeout(async () => {
-      if (!this.dom.isConnected) return;
+      this.mermaidTimer = null;
+      if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
       if (!configureMermaidFromSunsetTheme()) {
         this.mermaidPreview.textContent = '图表渲染器未加载';
         return;
@@ -302,9 +312,17 @@ export class CodeBlockNodeView {
       try {
         const id = `sunset-pm-mermaid-${Date.now()}-${++mermaidCounter}`;
         const result = await window.mermaid.render(id, source);
+        if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
         const svg = typeof result === 'string' ? result : result?.svg || '';
-        this.mermaidPreview.innerHTML = svg;
+        const cleanSvg = window.DOMPurify
+          ? window.DOMPurify.sanitize(svg, {
+              USE_PROFILES: { svg: true, svgFilters: true },
+              ADD_TAGS: ['foreignObject'],
+            })
+          : svg;
+        this.mermaidPreview.innerHTML = cleanSvg;
       } catch (err) {
+        if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
         const msg = err instanceof Error ? err.message : String(err);
         const errEl = document.createElement('div');
         errEl.className = 'pm-mermaid-error';
@@ -370,7 +388,12 @@ export class CodeBlockNodeView {
   }
 
   destroy() {
-    if (this.mermaidTimer) window.clearTimeout(this.mermaidTimer);
+    this.langSeq += 1;
+    this.mermaidSeq += 1;
+    if (this.mermaidTimer) {
+      window.clearTimeout(this.mermaidTimer);
+      this.mermaidTimer = null;
+    }
     document.removeEventListener('sunset-theme-changed', this.onThemeChange);
     this.cm.destroy();
   }
@@ -559,6 +582,10 @@ export class MathInlineNodeView {
     input.select();
 
     const close = () => {
+      if (this.blurTimer) {
+        window.clearTimeout(this.blurTimer);
+        this.blurTimer = null;
+      }
       if (this.popover) {
         this.popover.remove();
         this.popover = null;
@@ -582,7 +609,8 @@ export class MathInlineNodeView {
     });
 
     input.addEventListener('blur', () => {
-      window.setTimeout(close, 120);
+      if (this.blurTimer) window.clearTimeout(this.blurTimer);
+      this.blurTimer = window.setTimeout(close, 120);
     });
   }
 
@@ -602,6 +630,10 @@ export class MathInlineNodeView {
   }
 
   destroy() {
+    if (this.blurTimer) {
+      window.clearTimeout(this.blurTimer);
+      this.blurTimer = null;
+    }
     if (this.popover) {
       this.popover.remove();
       this.popover = null;

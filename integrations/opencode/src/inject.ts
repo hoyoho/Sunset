@@ -61,18 +61,22 @@ function appendTextToMessage(message: unknown, text: string): boolean {
  */
 export function isCompactionSummaryMessage(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
+  const record = message as Record<string, unknown>;
   const text = textOfMessage(message);
   if (!text) return false;
-  return (
+  if (
     (text.includes("## Objective") && text.includes("## Work State")) ||
-    (text.includes("## Important Context") && text.includes("## Next Move")) ||
-    text.includes("<summary>")
-  );
+    (text.includes("## Important Context") && text.includes("## Next Move"))
+  ) {
+    return true;
+  }
+  if (record.role === "user") return false;
+  return /<summary>[\s\S]*?<\/summary>/i.test(text);
 }
 
 function extractMarkdownSection(text: string, heading: string, level: 2 | 3): string {
   const hashes = "#".repeat(level);
-  const stopPattern = level === 3 ? "(?:^###?\\s|$)" : "(?:^##\\s|$)";
+  const stopPattern = level === 3 ? "(?:^###?\\s|(?![\\s\\S]))" : "(?:^##\\s|(?![\\s\\S]))";
   const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const regex = new RegExp(
     `^${hashes}\\s+${escaped}\\s*\\n([\\s\\S]*?)(?=${stopPattern})`,

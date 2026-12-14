@@ -8,10 +8,16 @@ const {
   shell,
 } = require('electron');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
 const { createMcpService } = require('./mcp');
 const { createDocumentService } = require('./document-service');
+const {
+  assertRealPathWithinRoot,
+  isOutsideRoot,
+  pathKey: rootKey,
+} = require('./storage/paths');
 const {
   closeDatabase,
   closeAllDatabases,
@@ -22,12 +28,12 @@ const {
   testEmbeddingConnection,
 } = require('./memory-semantic');
 const database = require('./database');
-const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
 const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
-const { cleanupTempFiles } = require('./storage/atomic');
+const { cleanupTempFiles, writeFileAtomic } = require('./storage/atomic');
 const { cleanupTrash } = require('./storage/delete-protection');
 const { enqueueWrite } = require('./storage/write-queue');
 const { createWorkspaceCleanup } = require('./workspace-cleanup');
+const logger = require('./logger');
 
 let viewContext = null;
 let viewContextPath = null;
@@ -36,7 +42,33 @@ let workspaceWatcher = null;
 let workspaceWatchRoot = null;
 let workspaceWatchTimer = null;
 let mcpService = null;
-let quitting = false;
+let cleanupDone = false;
+let cleanupInProgress = false;
+const trustedRoots = new Set();
+
+function trustRoot(rootDir) {
+  if (typeof rootDir === 'string' && rootDir.trim()) {
+    trustedRoots.add(rootKey(rootDir));
+  }
+}
+
+function assertTrustedRoot(rootDir) {
+  const candidate =
+    typeof rootDir === 'string' && rootDir.trim()
+      ? rootDir
+      : viewContext?.rootDir;
+  if (typeof candidate !== 'string' || !candidate.trim()) {
+    throw new Error('工作区未打开');
+  }
+  const resolved = path.resolve(candidate);
+  if (!trustedRoots.has(rootKey(resolved))) {
+    throw new Error('未授权的工作区路径');
+  }
+  return resolved;
+}
+
+const BLOCKED_OPEN_EXTENSIONS =
+  /\.(exe|bat|cmd|com|msi|msp|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|lnk|scr|pif|hta|reg|sh|bash|zsh|command|app|dll|cpl)$/i;
 
 const workspaceCleanup = createWorkspaceCleanup({
   cleanupTempFiles,
@@ -121,9 +153,13 @@ function startWorkspaceWatcher(rootDir) {
         scheduleWorkspaceFsChange(next);
       }
     );
-    workspaceWatcher.on('error', () => stopWorkspaceWatcher());
+    workspaceWatcher.on('error', (error) => {
+      logger.warn('watcher', '工作区文件监听出错，已停止监听', { error });
+      stopWorkspaceWatcher();
+    });
     workspaceWatchRoot = next;
-  } catch {
+  } catch (error) {
+    logger.warn('watcher', '启动工作区文件监听失败', { error, rootDir: next });
     workspaceWatcher = null;
     workspaceWatchRoot = null;
   }
@@ -160,8 +196,24 @@ async function loadViewContext(filePath) {
 }
 
 const APP_ICON = path.join(__dirname, '..', '..', 'assets', 'app-icon.png');
+const RENDERER_INDEX_PATH = path.join(__dirname, '..', 'renderer', 'index.html');
+const RENDERER_INDEX_URL = pathToFileURL(RENDERER_INDEX_PATH).href;
 
 const confirmedCloses = new WeakSet();
+const pendingDeleteConfirms = new Map();
+let deleteConfirmSeq = 0;
+
+function cancelAllPendingDeleteConfirms() {
+  for (const [id, pending] of pendingDeleteConfirms.entries()) {
+    clearTimeout(pending.timer);
+    pendingDeleteConfirms.delete(id);
+    try {
+      pending.resolve(false);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -182,7 +234,29 @@ function createWindow() {
   });
 
   win.once('ready-to-show', () => win.show());
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.loadFile(RENDERER_INDEX_PATH);
+
+  win.webContents.session.setPermissionRequestHandler(
+    (_webContents, _permission, callback) => {
+      callback(false);
+    }
+  );
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(String(url || ''))) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    const base = String(url || '').split('#')[0];
+    if (base === RENDERER_INDEX_URL) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(String(url || ''))) {
+      shell.openExternal(url).catch(() => {});
+    }
+  });
 
   win.on('maximize', () => {
     win.webContents.send('window:maximized', true);
@@ -200,9 +274,18 @@ function createWindow() {
     win.webContents.send('window:close-requested');
   });
 
+  win.on('closed', () => {
+    cancelAllPendingDeleteConfirms();
+  });
+
   // 渲染进程崩了就别再等它确认，否则窗口永远关不掉
   win.webContents.on('render-process-gone', () => {
     confirmedCloses.add(win);
+    cancelAllPendingDeleteConfirms();
+  });
+
+  win.webContents.on('did-start-navigation', (_event, _url, isInPlace) => {
+    if (!isInPlace) cancelAllPendingDeleteConfirms();
   });
 
   return win;
@@ -228,19 +311,19 @@ if (!gotSingleInstanceLock) {
   }
 
   const userDataDir = app.getPath('userData');
+  logger.init(path.join(userDataDir, 'logs'));
   viewContextPath = path.join(userDataDir, 'view-context.json');
   viewContext = await loadViewContext(viewContextPath);
+  trustRoot(viewContext?.rootDir);
+  trustRoot(getLaunchDirectory());
   try {
     await cleanupTempFiles(viewContext?.rootDir);
     await cleanupTrash(viewContext?.rootDir);
-  } catch {
-    // cleanup failures must not block startup
+  } catch (error) {
+    logger.warn('startup', '启动清理临时文件或回收站失败', { error });
   }
   workspaceCleanup.mark(viewContext?.rootDir);
   startWorkspaceWatcher(viewContext?.rootDir);
-
-  const pendingDeleteConfirms = new Map();
-  let deleteConfirmSeq = 0;
 
   function requestDeleteConfirmation(request = {}) {
     return new Promise((resolve) => {
@@ -285,7 +368,9 @@ if (!gotSingleInstanceLock) {
     {
       onChange: (payload) => {
         for (const win of BrowserWindow.getAllWindows()) {
-          win.webContents.send('app:workspace-changed', payload);
+          if (!win.isDestroyed()) {
+            win.webContents.send('app:workspace-changed', payload);
+          }
         }
       },
       confirmDelete: requestDeleteConfirmation,
@@ -296,19 +381,31 @@ if (!gotSingleInstanceLock) {
     workspace: documents.workspace,
     rootDir: viewContext?.rootDir,
   });
-  await mcpService.startFromSettings().catch(() => {});
+  await mcpService.startFromSettings().catch((error) => {
+    logger.warn('mcp', '启动 MCP 服务失败', { error });
+  });
 
   ipcMain.handle('app:last-view-context', () => viewContext);
 
   ipcMain.on('app:update-view-context', (_event, context) => {
     const prevRoot = viewContext?.rootDir;
-    viewContext = normalizeViewContext(context);
+    const normalized = normalizeViewContext(context);
+    if (
+      normalized?.rootDir &&
+      !trustedRoots.has(rootKey(normalized.rootDir))
+    ) {
+      normalized.rootDir = prevRoot || null;
+      if (!normalized.rootDir) return;
+    }
+    viewContext = normalized;
     const nextRoot = viewContext?.rootDir;
-    const switched = mcpService.switchWorkspace(nextRoot).catch(() => {});
+    const switched = mcpService.switchWorkspace(nextRoot).catch((error) => {
+      logger.warn('mcp', '切换工作区时更新 MCP 服务失败', { error, rootDir: nextRoot });
+    });
 
     if (
       prevRoot &&
-      (!nextRoot || path.resolve(prevRoot) !== path.resolve(nextRoot))
+      (!nextRoot || rootKey(prevRoot) !== rootKey(nextRoot))
     ) {
       const prevResolved = path.resolve(prevRoot);
       switched
@@ -317,7 +414,7 @@ if (!gotSingleInstanceLock) {
             const currentResolved = viewContext?.rootDir
               ? path.resolve(viewContext.rootDir)
               : null;
-            if (currentResolved !== prevResolved) {
+            if (!currentResolved || rootKey(currentResolved) !== rootKey(prevResolved)) {
               closeDatabase(prevResolved);
             }
           })
@@ -330,8 +427,10 @@ if (!gotSingleInstanceLock) {
     const data = JSON.stringify(viewContext, null, 2);
     viewContextWrite = viewContextWrite
       .catch(() => {})
-      .then(() => fs.writeFile(viewContextPath, data, 'utf8'))
-      .catch(() => {});
+      .then(() => writeFileAtomic(viewContextPath, data))
+      .catch((error) => {
+        logger.warn('view-context', '写入视图上下文失败', { error });
+      });
   });
 
   ipcMain.handle('mcp:get-settings', () => mcpService.getStatus());
@@ -347,7 +446,8 @@ if (!gotSingleInstanceLock) {
       enabled: config.enabled === true,
       endpoint: config.endpoint || 'http://127.0.0.1:11434/v1/embeddings',
       model: config.model || 'bge-m3',
-      apiKey: config.apiKey || '',
+      apiKey: '',
+      hasApiKey: Boolean(config.apiKey),
       timeoutMs: config.timeoutMs || 4000,
       provider: config.provider,
       source: config.source,
@@ -359,6 +459,7 @@ if (!gotSingleInstanceLock) {
     if (!rootDir) {
       throw new Error('请先打开工程目录，Embedding 设置会保存在当前工程的 .sunset/sunset.db 中');
     }
+    assertTrustedRoot(rootDir);
     const endpoint = String(settings.endpoint ?? '').trim();
     const model = String(settings.model ?? '').trim();
     const enabled = settings.enabled === true;
@@ -374,24 +475,43 @@ if (!gotSingleInstanceLock) {
     if (!Number.isFinite(timeoutMs) || timeoutMs < 500 || timeoutMs > 30000) {
       throw new Error('超时时间需在 500 到 30000 毫秒之间');
     }
-    const saved = await setEmbeddingSettings(rootDir, {
-      enabled,
-      endpoint,
-      model,
-      apiKey: String(settings.apiKey ?? ''),
-      timeoutMs,
+    const saved = await enqueueWrite(rootDir, async () => {
+      let apiKey = String(settings.apiKey ?? '');
+      if (!apiKey && !settings.clearApiKey) {
+        const existing = await database.getEmbeddingSettings(rootDir);
+        if (existing?.apiKey) apiKey = existing.apiKey;
+      }
+      return setEmbeddingSettings(rootDir, {
+        enabled,
+        endpoint,
+        model,
+        apiKey,
+        timeoutMs,
+      });
     });
     return {
       hasWorkspace: true,
-      ...saved,
+      enabled: saved.enabled,
+      endpoint: saved.endpoint,
+      model: saved.model,
+      apiKey: '',
+      hasApiKey: Boolean(saved.apiKey),
+      timeoutMs: saved.timeoutMs,
       provider: saved.enabled ? `embedding:${saved.model}` : 'local-hybrid',
       source: 'database',
     };
   });
 
-  ipcMain.handle('embedding:test', async (_event, settings = {}) =>
-    testEmbeddingConnection(settings)
-  );
+  ipcMain.handle('embedding:test', async (_event, settings = {}) => {
+    const testSettings = { ...(settings || {}) };
+    if (!testSettings.apiKey && viewContext?.rootDir) {
+      const config = await resolveEmbeddingConfig(viewContext.rootDir, database);
+      if (config?.apiKey && config.endpoint === String(testSettings.endpoint ?? '').trim()) {
+        testSettings.apiKey = config.apiKey;
+      }
+    }
+    return testEmbeddingConnection(testSettings);
+  });
 
   ipcMain.handle('dialog:open-directory', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -399,7 +519,9 @@ if (!gotSingleInstanceLock) {
       title: '打开目录',
       properties: ['openDirectory'],
     });
-    return result.canceled ? null : result.filePaths[0];
+    if (result.canceled || !result.filePaths[0]) return null;
+    trustRoot(result.filePaths[0]);
+    return result.filePaths[0];
   });
 
   ipcMain.handle('dialog:init-directory', async (event, folderNames) => {
@@ -410,6 +532,7 @@ if (!gotSingleInstanceLock) {
     });
     if (result.canceled || result.filePaths.length === 0) return null;
 
+    trustRoot(result.filePaths[0]);
     try {
       return await documents.initializeFolders(
         result.filePaths[0],
@@ -426,42 +549,39 @@ if (!gotSingleInstanceLock) {
   });
 
   ipcMain.handle('fs:initialize-folders', (_event, rootDir, folders) =>
-    documents.initializeFolders(rootDir, folders)
+    documents.initializeFolders(assertTrustedRoot(rootDir), folders)
   );
 
   ipcMain.handle('fs:list-folders', (_event, rootDir) =>
-    documents.listFolders(rootDir)
+    documents.listFolders(assertTrustedRoot(rootDir))
   );
 
   ipcMain.handle('fs:scan-folder', (_event, rootDir, folderPath) =>
-    documents.scanFolder(rootDir, folderPath)
+    documents.scanFolder(assertTrustedRoot(rootDir), folderPath)
   );
 
   ipcMain.handle('fs:read-markdown', (_event, rootDir, filePath) =>
-    documents.readMarkdown(rootDir, filePath)
+    documents.readMarkdown(assertTrustedRoot(rootDir), filePath)
   );
 
   ipcMain.handle('fs:diff-markdown', (_event, rootDir, fromFilePath, toFilePath) =>
-    documents.diffMarkdown(rootDir, fromFilePath, toFilePath)
+    documents.diffMarkdown(assertTrustedRoot(rootDir), fromFilePath, toFilePath)
   );
 
   ipcMain.handle('fs:create-markdown', (_event, rootDir, folderPath, baseName) =>
-    documents.createMarkdown(rootDir, folderPath, baseName)
+    documents.createMarkdown(assertTrustedRoot(rootDir), folderPath, baseName)
   );
 
   ipcMain.handle('fs:create-directory', (_event, rootDir, folderPath, name) =>
-    documents.createDirectory(rootDir, folderPath, name)
+    documents.createDirectory(assertTrustedRoot(rootDir), folderPath, name)
   );
 
   ipcMain.handle('shell:open-path', async (_event, rootDir, target) => {
-    if (typeof rootDir !== 'string' || !rootDir.trim()) {
-      throw new Error('工程目录无效');
-    }
+    const root = assertTrustedRoot(rootDir);
     if (typeof target !== 'string' || !target.trim()) {
       throw new Error('路径无效');
     }
 
-    const root = path.resolve(rootDir);
     const resolved = path.resolve(target);
     if (isOutsideRoot(path.relative(root, resolved))) {
       throw new Error('只能打开工程目录内的路径');
@@ -471,57 +591,51 @@ if (!gotSingleInstanceLock) {
     }
 
     const real = await assertRealPathWithinRoot(root, resolved);
+    const stat = fsNative.statSync(real);
+    if (stat.isFile() && BLOCKED_OPEN_EXTENSIONS.test(real)) {
+      throw new Error('安全策略禁止直接打开可执行文件或脚本');
+    }
     return shell.openPath(real);
   });
 
   ipcMain.handle('fs:iterate-folder', (_event, rootDir, folderPath) =>
-    documents.iterateFolder(rootDir, folderPath)
+    documents.iterateFolder(assertTrustedRoot(rootDir), folderPath)
   );
 
   ipcMain.handle('fs:save-comments', (_event, rootDir, filePath, comments) =>
-    documents.saveComments(rootDir, filePath, comments)
+    documents.saveComments(assertTrustedRoot(rootDir), filePath, comments)
   );
 
   ipcMain.handle('fs:write-markdown', (_event, rootDir, filePath, content) =>
-    documents.writeMarkdown(rootDir, filePath, content)
+    documents.writeMarkdown(assertTrustedRoot(rootDir), filePath, content)
   );
 
   ipcMain.handle('fs:delete-directory', (_event, rootDir, folderPath) =>
-    documents.deleteDirectory(rootDir, folderPath)
-  );
-
-  ipcMain.handle('fs:retry-delete', (_event, rootDir, taskId) =>
-    documents.retryDelete(rootDir, taskId)
-  );
-
-  ipcMain.handle('fs:cleanup-trash', (_event, rootDir) =>
-    documents.cleanupTrash(rootDir)
+    documents.deleteDirectory(assertTrustedRoot(rootDir), folderPath)
   );
 
   ipcMain.handle('fs:get-document-state', (_event, rootDir, folderPath) =>
-    documents.getDocumentState(rootDir, folderPath)
+    documents.getDocumentState(assertTrustedRoot(rootDir), folderPath)
   );
 
   ipcMain.handle('fs:set-document-state', (_event, rootDir, folderPath, status) =>
-    documents.setDocumentState(rootDir, folderPath, status)
+    documents.setDocumentState(assertTrustedRoot(rootDir), folderPath, status)
   );
 
   ipcMain.handle('memory:list', (_event, rootDir, filePath) =>
-    documents.listMemoryEntriesByFile(rootDir, filePath)
+    documents.listMemoryEntriesByFile(assertTrustedRoot(rootDir), filePath)
   );
 
   ipcMain.handle('memory:add', (_event, rootDir, filePath, fields) =>
-    documents.addMemoryEntryByFile(rootDir, filePath, fields)
-  );
-
-  ipcMain.handle(
-    'memory:update',
-    (_event, rootDir, filePath, entryId, fields) =>
-      documents.updateMemoryEntryByFile(rootDir, filePath, entryId, fields)
+    documents.addMemoryEntryByFile(assertTrustedRoot(rootDir), filePath, fields)
   );
 
   ipcMain.handle('memory:delete', (_event, rootDir, filePath, entryId) =>
-    documents.deleteMemoryEntryByFile(rootDir, filePath, entryId)
+    documents.deleteMemoryEntryByFile(
+      assertTrustedRoot(rootDir),
+      filePath,
+      entryId
+    )
   );
 
   ipcMain.handle('memory:search', (_event, args) =>
@@ -530,10 +644,6 @@ if (!gotSingleInstanceLock) {
 
   ipcMain.handle('memory:save', (_event, args) =>
     documents.workspace.saveMemory(args)
-  );
-
-  ipcMain.handle('memory:brief', (_event, args) =>
-    documents.workspace.getContextBrief(args)
   );
 
   ipcMain.handle('memory:checkpoints', (_event, args) =>
@@ -551,7 +661,12 @@ if (!gotSingleInstanceLock) {
   ipcMain.handle(
     'record:add',
     (_event, rootDir, filePath, typeId, fields) =>
-      documents.addStructuredEntryByFile(rootDir, filePath, typeId, fields)
+      documents.addStructuredEntryByFile(
+        assertTrustedRoot(rootDir),
+        filePath,
+        typeId,
+        fields
+      )
   );
 
   ipcMain.handle('app:launch-directory', () => getLaunchDirectory());
@@ -569,7 +684,7 @@ if (!gotSingleInstanceLock) {
   }));
 
   ipcMain.handle('app:capabilities', (_event, rootDir, folderPath, status) =>
-    documents.getCapabilities(rootDir, folderPath, status)
+    documents.getCapabilities(assertTrustedRoot(rootDir), folderPath, status)
   );
 
   ipcMain.on('window:minimize', (event) => {
@@ -607,19 +722,23 @@ if (!gotSingleInstanceLock) {
   });
 }
 
-app.on('before-quit', (event) => {
-  if (quitting || !mcpService) return;
+app.on('will-quit', (event) => {
+  if (cleanupDone) return;
   event.preventDefault();
-  quitting = true;
-  mcpService
-    .stop()
-    .catch(() => {})
-    .finally(() => app.quit());
-});
+  if (cleanupInProgress) return;
+  cleanupInProgress = true;
 
-app.on('will-quit', () => {
   stopWorkspaceWatcher();
-  closeAllDatabases();
+  cancelAllPendingDeleteConfirms();
+  Promise.allSettled([
+    mcpService ? mcpService.stop() : Promise.resolve(),
+    viewContextWrite,
+    logger.flush(),
+  ]).finally(() => {
+    closeAllDatabases();
+    cleanupDone = true;
+    app.quit();
+  });
 });
 
 app.on('window-all-closed', () => {

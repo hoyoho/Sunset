@@ -1,4 +1,5 @@
 const path = require('node:path');
+const logger = require('./logger');
 
 function normalizeRoot(rootDir) {
   return typeof rootDir === 'string' && rootDir
@@ -16,13 +17,13 @@ function createWorkspaceCleanup({
   async function run(root) {
     try {
       await cleanupTempFiles(root);
-    } catch {
-      // cleanup failures must not block workspace usage
+    } catch (error) {
+      logger.warn('workspace-cleanup', '清理临时文件失败', { root, error });
     }
     try {
       await cleanupTrash(root);
-    } catch {
-      // cleanup failures must not block workspace usage
+    } catch (error) {
+      logger.warn('workspace-cleanup', '清理回收站失败', { root, error });
     }
   }
 
@@ -42,7 +43,9 @@ function createWorkspaceCleanup({
     lastRoot = root;
     return enqueueWrite(root, () => run(root), {
       timeoutMs: 0,
-    }).catch(() => {});
+    }).catch((error) => {
+      logger.warn('workspace-cleanup', '调度后台清理任务失败', { root, error });
+    });
   }
 
   return { mark, schedule };

@@ -38,14 +38,15 @@ function normalizeName(value, options = {}) {
   if (
     /[\\/:*?"<>|\u0000-\u001f]/.test(name) ||
     name === '.' ||
-    name === '..'
+    name === '..' ||
+    /\.$/.test(name)
   ) {
     throw new Error(`${field}包含非法字符`);
   }
   if (isWindowsReservedName(name)) {
     throw new Error(`${field}使用了 Windows 保留名`);
   }
-  if (name.toLowerCase() === META_DIR_NAME) {
+  if (name.replace(/[. ]+$/, '').toLowerCase() === META_DIR_NAME) {
     throw new Error(metaMessage);
   }
 

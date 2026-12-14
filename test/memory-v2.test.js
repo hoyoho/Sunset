@@ -588,3 +588,39 @@ test('Embedding 设置持久化、Mock HTTP 稠密向量缓存与离线自动降
   assert.equal(fallbackSearch.total, 1);
   assert.equal(fallbackSearch.entries[0].title, '普通日志轮转策略');
 });
+
+test('本地语义概念匹配不误召回短子串且 audit_memory 拦截越界路径探测', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'power',
+    title: 'battery pmic charge rail',
+    content: 'Check pmic voltage rail during fast charge.',
+    tags: 'battery,pmic',
+  });
+
+  // "confirm update" 包含子串 rm / pd，但不应误触发 filesystem / power 概念簇
+  const { data: noFalseHit } = await ctx.call('search_memory', {
+    query: 'confirm update',
+  });
+  assert.equal(noFalseHit.total, 0);
+
+  // source 中的越界相对路径 ../../ 等不得作为合法存在路径放行
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'security',
+    source: '../../package.json',
+    title: '越界路径证据校验',
+    content: 'audit_memory 应拒绝检查工作区外路径。',
+    tags: 'audit,security',
+  });
+
+  const { data: audit } = await ctx.call('audit_memory', {});
+  assert.ok(
+    audit.sourceMissing.some((item) => item.title === '越界路径证据校验')
+  );
+});

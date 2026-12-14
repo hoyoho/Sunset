@@ -153,9 +153,15 @@
             : result && typeof result.svg === 'string'
               ? result.svg
               : '';
+        const cleanSvg = window.DOMPurify
+          ? window.DOMPurify.sanitize(svg, {
+              USE_PROFILES: { svg: true, svgFilters: true },
+              ADD_TAGS: ['foreignObject'],
+            })
+          : svg;
 
         container.classList.remove('mermaid-error');
-        container.innerHTML = svg;
+        container.innerHTML = cleanSvg;
       } catch (error) {
         if (!isCurrentRender()) return;
         const message = deps?.errorText ? deps.errorText(error) : String(error);

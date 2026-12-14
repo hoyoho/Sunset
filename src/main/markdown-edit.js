@@ -1,4 +1,6 @@
 function countOccurrences(content, needle) {
+  if (typeof needle !== 'string' || needle === '') return 0;
+
   let count = 0;
   let index = content.indexOf(needle);
 
@@ -22,7 +24,23 @@ function replaceExact(content, oldString, newString, replaceAll = false) {
   }
 
   const source = String(content ?? '');
-  const count = countOccurrences(source, oldString);
+  let targetOld = oldString;
+  let targetNew = newString;
+  let count = countOccurrences(source, targetOld);
+
+  if (
+    count === 0 &&
+    source.includes('\r\n') &&
+    !oldString.includes('\r\n')
+  ) {
+    const crlfOld = oldString.replace(/\r?\n/g, '\r\n');
+    const crlfCount = countOccurrences(source, crlfOld);
+    if (crlfCount > 0) {
+      targetOld = crlfOld;
+      targetNew = newString.replace(/\r?\n/g, '\r\n');
+      count = crlfCount;
+    }
+  }
 
   if (count === 0) throw Object.assign(new Error('oldString 未找到'), {
     code: 'TEXT_NOT_FOUND', recovery: { tool: 'read_source' },
@@ -35,17 +53,17 @@ function replaceExact(content, oldString, newString, replaceAll = false) {
 
   if (replaceAll === true) {
     return {
-      content: source.split(oldString).join(newString),
+      content: source.split(targetOld).join(targetNew),
       replaced: count,
     };
   }
 
-  const index = source.indexOf(oldString);
+  const index = source.indexOf(targetOld);
   return {
     content:
       source.slice(0, index) +
-      newString +
-      source.slice(index + oldString.length),
+      targetNew +
+      source.slice(index + targetOld.length),
     replaced: 1,
   };
 }

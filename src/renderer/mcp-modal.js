@@ -16,6 +16,7 @@
   let deps = null;
   let savingMcp = false;
   let currentToken = '';
+  let openSeq = 0;
 
   function showMcpError(message) {
     mcpErrorEl.textContent = message;
@@ -23,6 +24,7 @@
   }
 
   function close() {
+    openSeq += 1;
     window.SunsetDialogs.close(mcpModalEl);
     mcpErrorEl.hidden = true;
     mcpErrorEl.textContent = '';
@@ -59,6 +61,7 @@
   }
 
   async function open() {
+    const seq = ++openSeq;
     mcpErrorEl.hidden = true;
     mcpErrorEl.textContent = '';
     mcpStatusEl.textContent = '正在读取服务状态…';
@@ -72,12 +75,14 @@
 
     try {
       const status = await window.sunset.getMcpSettings();
+      if (seq !== openSeq || mcpModalEl.hidden) return;
       const labels = new Map([
         ['0.0.0.0', '0.0.0.0（全部网卡）'],
         ['127.0.0.1', '127.0.0.1（本机）'],
       ]);
       const ips = status.ipOptions || [];
 
+      mcpIpEl.replaceChildren();
       for (const ip of ips) {
         const option = document.createElement('option');
         option.value = ip;
@@ -95,11 +100,14 @@
       syncTokenField();
       renderStatus(status);
     } catch (error) {
+      if (seq !== openSeq || mcpModalEl.hidden) return;
       mcpStatusEl.textContent = '读取服务状态失败';
       showMcpError(deps.errorText(error));
     }
 
-    mcpIpEl.focus();
+    if (seq === openSeq && !mcpModalEl.hidden) {
+      mcpIpEl.focus();
+    }
   }
 
   async function save(options = {}) {

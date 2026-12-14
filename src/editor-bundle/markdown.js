@@ -186,24 +186,80 @@ function taskListPlugin(md) {
         }
       }
 
-      if (directItems.length === 0 || !directItems.every((item) => item.isTask)) continue;
+      if (directItems.length === 0 || !directItems.some((item) => item.isTask)) continue;
 
-      tokens[i].type = 'task_list_open';
-      tokens[i].tag = 'ul';
-      tokens[ulClose].type = 'task_list_close';
-      tokens[ulClose].tag = 'ul';
+      if (directItems.every((item) => item.isTask)) {
+        tokens[i].type = 'task_list_open';
+        tokens[i].tag = 'ul';
+        tokens[ulClose].type = 'task_list_close';
+        tokens[ulClose].tag = 'ul';
 
-      for (const item of directItems) {
-        tokens[item.open].type = 'task_item_open';
-        tokens[item.open].attrSet('data-checked', String(item.checked));
-        tokens[item.close].type = 'task_item_close';
-        if (item.inlineIdx !== -1) {
-          const inlineTok = tokens[item.inlineIdx];
-          const firstChild = inlineTok.children[0];
-          firstChild.content = firstChild.content.replace(/^\[([ xX])\]\s?/, '');
-          inlineTok.content = inlineTok.content.replace(/^\[([ xX])\]\s?/, '');
+        for (const item of directItems) {
+          tokens[item.open].type = 'task_item_open';
+          tokens[item.open].attrSet('data-checked', String(item.checked));
+          tokens[item.close].type = 'task_item_close';
+          if (item.inlineIdx !== -1) {
+            const inlineTok = tokens[item.inlineIdx];
+            const firstChild = inlineTok.children[0];
+            firstChild.content = firstChild.content.replace(/^\[([ xX])\]\s?/, '');
+            inlineTok.content = inlineTok.content.replace(/^\[([ xX])\]\s?/, '');
+          }
         }
+        continue;
       }
+
+      // 混排任务列表与普通列表时，拆分为连续的 task_list / bullet_list 块，防止 [x] 被转义丢失
+      const openListTok = tokens[i];
+      const closeListTok = tokens[ulClose];
+      const TokenCtor = openListTok.constructor;
+      const replacement = [];
+      let idx = 0;
+      while (idx < directItems.length) {
+        const isTaskRun = directItems[idx].isTask;
+        let endIdx = idx + 1;
+        while (endIdx < directItems.length && directItems[endIdx].isTask === isTaskRun) {
+          endIdx += 1;
+        }
+        const runOpen = new TokenCtor(
+          isTaskRun ? 'task_list_open' : 'bullet_list_open',
+          'ul',
+          1
+        );
+        runOpen.markup = openListTok.markup;
+        runOpen.hidden = openListTok.hidden;
+        replacement.push(runOpen);
+
+        for (let k = idx; k < endIdx; k += 1) {
+          const item = directItems[k];
+          if (isTaskRun) {
+            tokens[item.open].type = 'task_item_open';
+            tokens[item.open].attrSet('data-checked', String(item.checked));
+            tokens[item.close].type = 'task_item_close';
+            if (item.inlineIdx !== -1) {
+              const inlineTok = tokens[item.inlineIdx];
+              const firstChild = inlineTok.children[0];
+              firstChild.content = firstChild.content.replace(/^\[([ xX])\]\s?/, '');
+              inlineTok.content = inlineTok.content.replace(/^\[([ xX])\]\s?/, '');
+            }
+          }
+          for (let t = item.open; t <= item.close; t += 1) {
+            replacement.push(tokens[t]);
+          }
+        }
+
+        const runClose = new TokenCtor(
+          isTaskRun ? 'task_list_close' : 'bullet_list_close',
+          'ul',
+          -1
+        );
+        runClose.markup = closeListTok.markup;
+        runClose.hidden = closeListTok.hidden;
+        replacement.push(runClose);
+        idx = endIdx;
+      }
+
+      tokens.splice(i, ulClose - i + 1, ...replacement);
+      i += replacement.length - 1;
     }
   });
 }
@@ -274,7 +330,7 @@ const parserTokens = {
     getAttrs: (tok) => ({
       src: tok.attrGet('src') || '',
       title: tok.attrGet('title') || null,
-      alt: (tok.children && tok.children[0] && tok.children[0].content) || null,
+      alt: (tok.children || []).map((c) => c.content || '').join('') || null,
     }),
   },
   hardbreak: { node: 'hard_break' },
@@ -346,7 +402,9 @@ function serializeImageNode(state, node) {
 }
 
 function serializeMathInlineNode(state, node) {
-  state.text(`$${node.attrs.content || ''}$`, false);
+  const content = String(node.attrs.content ?? '').trim();
+  if (!content) return;
+  state.text(`$${content}$`, false);
 }
 
 const tableCellSerializer = new MarkdownSerializer(

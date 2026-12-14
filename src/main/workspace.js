@@ -1,41 +1,17 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const files = require('./files');
-const database = require('./database');
-const { assertRealPathWithinRoot } = require('./storage/paths');
-const { stamp } = require('./time');
-const {
-  MEMORY_CATEGORIES,
-  SHARED_ROLE_KEY,
-  DEFAULT_ROLE_DOCUMENT,
-  normalizeMemoryType,
-  documentNameForType,
-  parseStrictStatus,
-  formatPinned,
-  normalizeRole,
-  extractRoleFromCategory,
-  normalizeScope,
-  enrichMemoryEntry,
-  searchMemoryEntries,
-  buildContextBrief,
-  findGlobalSimilarMemories,
-  evaluateWriteWarnings,
-  auditMemoryEntries,
-} = require('./memory-engine');
-const { computeSemanticSimilarities } = require('./memory-semantic');
 const {
   STATUS_LABELS,
   getTypeForFolderPath,
 } = require('./document-types');
 const {
+  canTransitionStatus,
   getCapabilities,
   getTypeInfo: getTypeInfoByCategory,
-  canTransitionStatus,
 } = require('./policy');
-const memory = require('./memory');
+const memory = require('./outline');
 const { normalizeLines, readSourceView, searchSourceView } = require('./source-view');
-const { diffLines } = require('./diff');
-const { analyzeTraceability } = require('./traceability');
 const { replaceExact } = require('./markdown-edit');
 const {
   entriesView,
@@ -55,12 +31,25 @@ const {
   enqueueWrite,
   pauseWriteTimeout,
   resumeWriteTimeout,
+  isWriteTimedOut,
 } = require('./storage/write-queue');
+
+function assertNotTimedOut() {
+  if (isWriteTimedOut()) {
+    throw Object.assign(new Error('写操作已超时，已中止写入'), {
+      code: 'WRITE_TIMEOUT',
+    });
+  }
+}
 const { normalizeName } = require('./storage/names');
+const { assertRealPathWithinRoot } = require('./storage/paths');
+const { stamp } = require('./time');
 const {
   requireCapability,
   requireStateCapability,
 } = require('./access-policy');
+const { createWorkspaceMemoryOps } = require('./workspace-memory');
+const { createWorkspaceReviewOps } = require('./workspace-review');
 
 function statusLabel(status) {
   return STATUS_LABELS[status] || status;
@@ -413,124 +402,6 @@ function createWorkspaceService(getRootDir, options = {}) {
     yield* visit(await files.listFolders(root));
   }
 
-  async function memoryDocuments() {
-    const documents = [];
-    for await (const { category, document } of projectDocuments(getRoot(), 'project-memory')) {
-      documents.push({ category, document });
-    }
-    return documents;
-  }
-
-  async function memoryRootCategory() {
-    const root = getRoot();
-    const tree = await files.listFolders(root);
-    const node = tree.find(
-      (item) => getTypeForFolderPath(root, item.path).id === 'project-memory'
-    );
-    if (!node) {
-      throw Object.assign(new Error('项目记忆目录不存在'), {
-        code: 'CATEGORY_NOT_FOUND',
-        recovery: { tool: 'get_file_view' },
-      });
-    }
-    return node.name;
-  }
-
-  async function ensureMemoryDocument(roleInfo, docName) {
-    const root = getRoot();
-    const memoryRoot = await memoryRootCategory();
-    const roleFolder = path.join(root, memoryRoot, roleInfo.dirName);
-    await fs.mkdir(roleFolder, { recursive: true });
-    await assertRealPathWithinRoot(root, roleFolder);
-
-    const safeDoc = normalizeName(docName, {
-      field: '文件名称',
-      stripMarkdown: true,
-    });
-    const docFolder = path.join(roleFolder, safeDoc);
-    const scan = await files.scanFolder(root, docFolder);
-    if (!scan.exists || scan.versions.length === 0) {
-      try {
-        await files.createMarkdown(root, roleFolder, safeDoc);
-      } catch (error) {
-        if (!String(error?.message || '').includes('同名文件已存在')) {
-          throw error;
-        }
-      }
-    }
-
-    return {
-      category: `${memoryRoot}/${roleInfo.dirName}`,
-      document: safeDoc,
-    };
-  }
-
-  async function loadAllMemoryEntries() {
-    const documents = await memoryDocuments();
-    const statsMap = await database.getMemoryStatsMap(getRoot());
-    const entries = [];
-    for (const target of documents) {
-      const result = await service.getEntries(target.category, target.document, {
-        includeContent: true,
-      });
-      for (const entry of result.entries) {
-        entries.push(enrichMemoryEntry(entry, target, statsMap));
-      }
-    }
-    return { documents, entries };
-  }
-
-  async function findMemoryEntryTarget(entryId, preferredRoleKey = '') {
-    const documents = await memoryDocuments();
-    const ordered = preferredRoleKey
-      ? [...documents].sort((a, b) => {
-          const aMatch = extractRoleFromCategory(a.category) === preferredRoleKey ? 1 : 0;
-          const bMatch = extractRoleFromCategory(b.category) === preferredRoleKey ? 1 : 0;
-          return bMatch - aMatch;
-        })
-      : documents;
-
-    for (const target of ordered) {
-      const { entries } = await service.getEntries(target.category, target.document, {
-        includeContent: false,
-      });
-      if (entries.some((item) => item.id === entryId)) {
-        return target;
-      }
-    }
-    return null;
-  }
-
-  async function listAvailableMemoryRoles() {
-    const root = getRoot();
-    const roles = new Set();
-    try {
-      const memoryRoot = await memoryRootCategory();
-      const entries = await fs.readdir(path.join(root, memoryRoot), {
-        withFileTypes: true,
-      });
-      for (const item of entries) {
-        if (!item.isDirectory() || item.name.startsWith('.')) continue;
-        const folderPath = path.join(root, memoryRoot, item.name);
-        const scan = await files.scanFolder(root, folderPath);
-        if (scan.versions.length > 0) {
-          roles.add(SHARED_ROLE_KEY);
-        } else {
-          roles.add(normalizeRole(item.name).key);
-        }
-      }
-    } catch {
-      // ignore if memory folder missing
-    }
-    const checkpoints = await database.listMemoryCheckpoints(root, { limit: 50 });
-    for (const cp of checkpoints) roles.add(cp.role);
-    return Array.from(roles).sort((a, b) => {
-      if (a === SHARED_ROLE_KEY) return -1;
-      if (b === SHARED_ROLE_KEY) return 1;
-      return a.localeCompare(b);
-    });
-  }
-
   const service = {
     async searchProject({ query, typeId, offset = 0, limit = 20 }) {
       if (typeof query !== 'string' || !query.trim()) throw new Error('query 不能为空');
@@ -559,435 +430,6 @@ function createWorkspaceService(getRootDir, options = {}) {
         }
       }
       return { matches, nextOffset: null };
-    },
-    async searchMemory(args = {}) {
-      const {
-        query = '',
-        limit = 20,
-        role,
-        roles,
-        includeOtherRoles = true,
-        type,
-        scope = '',
-        status = 'active',
-        pinnedOnly = false,
-        hybrid = true,
-      } = args;
-      if (typeof query !== 'string' || !Number.isInteger(limit) || limit < 1 || limit > 100) {
-        throw new Error('query 必须是字符串，limit 必须是 1 到 100 的整数');
-      }
-      if (roles !== undefined && !Array.isArray(roles)) {
-        throw new Error('roles 必须是字符串数组');
-      }
-      const { documents, entries } = await loadAllMemoryEntries();
-      let semantic = { provider: 'lexical-only', scores: null };
-      if (hybrid !== false && query.trim()) {
-        semantic = await computeSemanticSimilarities({
-          rootDir: getRoot(),
-          database,
-          entries,
-          query,
-          scope: typeof scope === 'string' ? scope : '',
-        });
-      }
-      const result = searchMemoryEntries(entries, {
-        query,
-        role,
-        roles,
-        includeOtherRoles: includeOtherRoles !== false,
-        type,
-        scope: typeof scope === 'string' ? scope : '',
-        status,
-        pinnedOnly: pinnedOnly === true,
-        limit,
-        semanticScores: semantic.scores,
-      });
-      if (query.trim() && result.hitIds.length > 0) {
-        await database.recordMemoryHits(getRoot(), result.hitIds);
-      }
-      const rolesAvailable = await listAvailableMemoryRoles();
-      return {
-        documents,
-        rolesAvailable,
-        retrievalMode: semantic.provider,
-        total: result.total,
-        entries: result.entries,
-      };
-    },
-
-    async saveMemory(args = {}) {
-      const {
-        category,
-        document,
-        entryId,
-        expectHash,
-        allowSimilar,
-        role,
-        scope,
-        source,
-        status,
-        pinned,
-        supersedes,
-        autoCreate,
-        checkGlobalSimilar,
-      } = args;
-      if (Boolean(category) !== Boolean(document)) {
-        throw Object.assign(new Error('请同时提供 category 和 document，或同时省略这两个字段；省略时会自动选中唯一的记忆文档。'), {
-          code: 'INCOMPLETE_TARGET',
-          recovery: {
-            provideTogether: ['category', 'document'],
-            omitTogether: ['category', 'document'],
-            lookup: { tool: 'search_memory', arguments: { limit: 1 } },
-          },
-        });
-      }
-      if (entryId !== undefined && (typeof entryId !== 'string' || !entryId.trim())) {
-        throw new Error('entryId 必须是非空字符串');
-      }
-
-      const normalizedType =
-        args.type !== undefined
-          ? (() => {
-              if (typeof args.type !== 'string') throw new Error('type 必须是字符串');
-              return normalizeMemoryType(args.type);
-            })()
-          : undefined;
-
-      const parsedStatus = parseStrictStatus(status);
-      const hasRoleArg = role !== undefined && String(role).trim() !== '';
-      const hasTypeArg = normalizedType !== undefined && normalizedType !== '';
-      const isExplicitTarget = Boolean(category && document);
-
-      // 全局跨角色/跨文档查重（新建条目且未传 allowSimilar 时拦截，避免多角色重复写入）
-      if (
-        !entryId &&
-        allowSimilar !== true &&
-        typeof args.title === 'string' &&
-        args.title.trim() &&
-        (!isExplicitTarget || checkGlobalSimilar === true)
-      ) {
-        const { entries: existingEntries } = await loadAllMemoryEntries();
-        const globalSimilar = findGlobalSimilarMemories(existingEntries, {
-          title: args.title,
-          content: args.content,
-        });
-        if (globalSimilar.length > 0) {
-          // 兼容无文档/多文档未指定目标时的传统语义：只有当目标可解析或跨文档已有高度相似项才返回 similar_entries
-          if (hasRoleArg || hasTypeArg || autoCreate === true || checkGlobalSimilar === true) {
-            return {
-              status: 'similar_entries',
-              similar: globalSimilar,
-              hint: '全库（跨角色/跨文档）已存在相似生效记忆，未写入。如为同一主题请传 entryId 更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
-            };
-          }
-        }
-      }
-
-      let target = { category, document };
-      if (!category) {
-        if (entryId) {
-          const preferredRole = hasRoleArg ? normalizeRole(role).key : '';
-          const found = await findMemoryEntryTarget(entryId.trim(), preferredRole);
-          if (!found) {
-            throw Object.assign(new Error(`条目不存在：${entryId}`), {
-              code: 'ENTRY_NOT_FOUND',
-              recovery: { tool: 'search_memory', arguments: { query: entryId } },
-            });
-          }
-          target = found;
-        } else if (hasRoleArg || hasTypeArg || autoCreate === true) {
-          const roleInfo = normalizeRole(role);
-          const memoryRoot = await memoryRootCategory();
-          const rolePrefix = `${memoryRoot}/${roleInfo.dirName}`;
-
-          if (hasTypeArg) {
-            const docName = documentNameForType(normalizedType);
-            target = await ensureMemoryDocument(roleInfo, docName);
-          } else {
-            const allDocs = await memoryDocuments();
-            const roleDocs = allDocs.filter(
-              (doc) => doc.category === rolePrefix || doc.category.startsWith(`${rolePrefix}/`)
-            );
-            if (roleDocs.length === 1) {
-              [target] = roleDocs;
-            } else if (roleDocs.length > 1) {
-              return { status: 'select_document', role: roleInfo.key, documents: roleDocs };
-            } else {
-              target = await ensureMemoryDocument(roleInfo, DEFAULT_ROLE_DOCUMENT);
-            }
-          }
-        } else {
-          const documents = await memoryDocuments();
-          if (documents.length !== 1) {
-            return { status: documents.length ? 'select_document' : 'no_document', documents };
-          }
-          [target] = documents;
-        }
-      }
-
-      if (getTypeForFolderPath(getRoot(), folderOf(target.category, target.document)).id !== 'project-memory') {
-        throw new Error('目标必须是项目记忆文档');
-      }
-
-      const fields = {};
-      for (const key of ['title', 'content', 'tags']) {
-        if (args[key] === undefined) continue;
-        if (typeof args[key] !== 'string') throw new Error(`${key} 必须是字符串`);
-        fields[key] = args[key];
-      }
-      if (normalizedType !== undefined) {
-        fields.type = normalizedType;
-      }
-      if (scope !== undefined) {
-        if (typeof scope !== 'string') throw new Error('scope 必须是字符串');
-        fields.scope = normalizeScope(scope);
-      }
-      if (source !== undefined) {
-        if (typeof source !== 'string') throw new Error('source 必须是字符串');
-        fields.source = source.trim();
-      }
-      if (parsedStatus !== undefined) {
-        fields.status = parsedStatus;
-      } else if (!entryId) {
-        fields.status = 'active';
-      }
-      if (pinned !== undefined) {
-        fields.pinned = formatPinned(pinned);
-      }
-      fields.updatedAt = stamp();
-
-      const result = await service.patchEntry(target.category, target.document, {
-        operation: entryId ? 'update' : 'insert',
-        entryId,
-        expectHash,
-        fields,
-      }, { checkSimilar: allowSimilar !== true });
-
-      const finalStatus = result.status || (entryId ? 'updated' : 'inserted');
-      let supersededResults;
-      const supersedeList = Array.isArray(supersedes)
-        ? supersedes
-        : typeof supersedes === 'string' && supersedes.trim()
-          ? [supersedes.trim()]
-          : [];
-
-      if (
-        supersedeList.length > 0 &&
-        (finalStatus === 'inserted' || finalStatus === 'updated') &&
-        result.entry?.id
-      ) {
-        supersededResults = [];
-        for (const rawOldId of supersedeList) {
-          const oldId = String(rawOldId ?? '').trim();
-          if (!oldId || oldId === result.entry.id) continue;
-          const oldTarget = await findMemoryEntryTarget(oldId);
-          if (!oldTarget) {
-            supersededResults.push({ entryId: oldId, status: 'not_found' });
-            continue;
-          }
-          await service.patchEntry(oldTarget.category, oldTarget.document, {
-            operation: 'update',
-            entryId: oldId,
-            fields: {
-              status: 'superseded',
-              supersededBy: result.entry.id,
-              updatedAt: stamp(),
-            },
-          });
-          supersededResults.push({
-            entryId: oldId,
-            category: oldTarget.category,
-            document: oldTarget.document,
-            status: 'superseded',
-          });
-        }
-      }
-
-      const warnings =
-        finalStatus === 'inserted'
-          ? evaluateWriteWarnings({
-              title: fields.title,
-              content: fields.content,
-              tags: fields.tags,
-            })
-          : [];
-
-      return {
-        ...target,
-        role: extractRoleFromCategory(target.category),
-        ...result,
-        ...(supersededResults ? { superseded: supersededResults } : {}),
-        ...(warnings.length > 0 ? { warnings } : {}),
-        status: finalStatus,
-      };
-    },
-
-    async getContextBrief(args = {}) {
-      const {
-        role,
-        roles,
-        task = '',
-        scope = '',
-        includeOtherRoles = true,
-        includePeerCheckpoints = false,
-        includeSuperseded = false,
-        budgetChars = 4000,
-      } = args;
-
-      if (typeof task !== 'string') throw new Error('task 必须是字符串');
-      if (typeof scope !== 'string') throw new Error('scope 必须是字符串');
-      if (roles !== undefined && !Array.isArray(roles)) {
-        throw new Error('roles 必须是字符串数组');
-      }
-
-      const { entries } = await loadAllMemoryEntries();
-      const checkpoints = await database.listMemoryCheckpoints(getRoot(), { limit: 50 });
-      let semantic = { provider: 'local-hybrid', scores: null };
-      if (task.trim() || scope.trim()) {
-        semantic = await computeSemanticSimilarities({
-          rootDir: getRoot(),
-          database,
-          entries,
-          query: task,
-          scope,
-        });
-      }
-      const brief = buildContextBrief(entries, checkpoints, {
-        role,
-        roles,
-        task,
-        scope,
-        includeOtherRoles: includeOtherRoles !== false,
-        includePeerCheckpoints: includePeerCheckpoints === true,
-        includeSuperseded: includeSuperseded === true,
-        budgetChars,
-        semanticScores: semantic.scores,
-      });
-
-      if (brief.hitIds.length > 0) {
-        await database.recordMemoryHits(getRoot(), brief.hitIds);
-      }
-
-      const rolesAvailable = await listAvailableMemoryRoles();
-      const { hitIds, ...payload } = brief;
-      return {
-        ...payload,
-        retrievalMode: semantic.provider,
-        rolesAvailable,
-        categories: MEMORY_CATEGORIES.map(({ id, label }) => ({ id, label })),
-      };
-    },
-
-    async saveCheckpoint(args = {}) {
-      const {
-        role,
-        taskKey = 'default',
-        goal,
-        completed,
-        currentState,
-        nextSteps,
-        blockers,
-        openFiles,
-        clear = false,
-      } = args;
-
-      const roleInfo = normalizeRole(role);
-      if (typeof taskKey !== 'string' || !taskKey.trim()) {
-        throw new Error('taskKey 必须是非空字符串');
-      }
-
-      if (clear === true) {
-        const res = await database.deleteMemoryCheckpoint(getRoot(), {
-          role: roleInfo.key,
-          taskKey: taskKey.trim(),
-        });
-        notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: taskKey.trim() });
-        return { status: res.deleted ? 'cleared' : 'not_found', ...res };
-      }
-
-      for (const [key, val] of Object.entries({
-        goal,
-        completed,
-        currentState,
-        nextSteps,
-        blockers,
-        openFiles,
-      })) {
-        if (val !== undefined && typeof val !== 'string') {
-          throw new Error(`${key} 必须是字符串`);
-        }
-      }
-
-      const checkpoint = await database.saveMemoryCheckpoint(getRoot(), {
-        role: roleInfo.key,
-        taskKey: taskKey.trim(),
-        goal,
-        completed,
-        currentState,
-        nextSteps,
-        blockers,
-        openFiles,
-      });
-
-      notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: taskKey.trim() });
-      return { status: 'saved', checkpoint };
-    },
-
-    async getCheckpoint(args = {}) {
-      const {
-        role,
-        taskKey,
-        all = false,
-        includePeers = false,
-        limit = 20,
-      } = args;
-
-      if (all === true) {
-        const roleFilter =
-          role !== undefined && String(role).trim()
-            ? normalizeRole(role).key
-            : undefined;
-        const checkpoints = await database.listMemoryCheckpoints(getRoot(), {
-          role: roleFilter,
-          limit,
-        });
-        return { total: checkpoints.length, checkpoints };
-      }
-
-      const roleInfo = normalizeRole(role);
-      const checkpoint = await database.getMemoryCheckpoint(getRoot(), {
-        role: roleInfo.key,
-        taskKey,
-      });
-
-      if (!includePeers) {
-        return { role: roleInfo.key, checkpoint };
-      }
-
-      const allCheckpoints = await database.listMemoryCheckpoints(getRoot(), {
-        limit: 50,
-      });
-      const peerCheckpoints = allCheckpoints.filter(
-        (item) => item.role !== roleInfo.key
-      );
-      return { role: roleInfo.key, checkpoint, peerCheckpoints };
-    },
-
-    async auditMemory(args = {}) {
-      const { role, staleDays = 30, duplicateThreshold = 0.65, codeRoot = '' } = args;
-      const { entries } = await loadAllMemoryEntries();
-      const report = auditMemoryEntries(entries, {
-        role,
-        staleDays,
-        duplicateThreshold,
-        rootDir: getRoot(),
-        codeRoot: typeof codeRoot === 'string' ? codeRoot : '',
-      });
-      const rolesAvailable = await listAvailableMemoryRoles();
-      return {
-        rolesAvailable,
-        ...report,
-      };
     },
 
     async getFileView() {
@@ -1108,91 +550,6 @@ function createWorkspaceService(getRootDir, options = {}) {
         version: target.version,
         items: memory.parseOutline(data.content),
       };
-    },
-
-    async diffVersions(category, document, options = {}) {
-      const { root, versions, target: toTarget } = await versionState(
-        category,
-        document,
-        options.toVersion
-      );
-
-      let fromTarget = null;
-      if (options.fromVersion) {
-        fromTarget = versions.find(
-          (item) => item.version === String(options.fromVersion)
-        );
-        if (!fromTarget) {
-          throw Object.assign(
-            new Error(`版本不存在：${options.fromVersion}`),
-            {
-              code: 'VERSION_NOT_FOUND',
-              recovery: { tool: 'get_info', verbose: true },
-            }
-          );
-        }
-      } else {
-        const index = versions.findIndex(
-          (item) => item.version === toTarget.version
-        );
-        fromTarget = index >= 0 ? versions[index + 1] || null : null;
-        if (!fromTarget) {
-          throw Object.assign(new Error('没有可用于对比的上一版本'), {
-            code: 'NO_PREVIOUS_VERSION',
-            recovery: { tool: 'get_info', verbose: true },
-          });
-        }
-      }
-
-      const [fromContent, toContent] = await Promise.all([
-        files.readMarkdownText(root, fromTarget.filePath),
-        files.readMarkdownText(root, toTarget.filePath),
-      ]);
-
-      const diff = diffLines(fromContent, toContent, {
-        context: options.context,
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        fromVersion: fromTarget.version,
-        toVersion: toTarget.version,
-        ...diff,
-      };
-    },
-
-    async checkTraceability(options = {}) {
-      const root = getRoot();
-      const records = [];
-
-      for await (const {
-        category,
-        document,
-        typeId,
-        latest,
-      } of projectDocuments(root)) {
-        if (typeId === 'project-memory') continue;
-        const config = getEntryConfig(typeId);
-        if (!config) continue;
-
-        const content = await files.readMarkdownText(root, latest.filePath);
-        const entries = entriesView(content, config);
-        for (const entry of entries) {
-          records.push({
-            id: entry.id,
-            typeId,
-            category,
-            document,
-            version: latest.version,
-            title: entry.title,
-            line: entry.line,
-            fields: entry.fields,
-          });
-        }
-      }
-
-      return analyzeTraceability(records, { entryId: options.entryId });
     },
 
     async getEntries(category, document, options = {}) {
@@ -1371,25 +728,20 @@ function createWorkspaceService(getRootDir, options = {}) {
         result = deleteEntry(data.raw, args.entryId, config);
         // skipConfirm 仅供 GUI 调用（GUI 已经弹过确认框）。
         if (caps.typeId === 'project-memory' && options.skipConfirm !== true) {
-          pauseWriteTimeout();
-          let accepted = false;
-          try {
-            accepted = await confirmDelete({
-              category: categoryKey(category),
-              document: safeName(document, '文档'),
-              kind: 'memory-entry',
-              entryId: String(args.entryId),
-              title: result.entry.title,
-            });
-          } finally {
-            resumeWriteTimeout();
-          }
+          const accepted = await confirmWithPause({
+            category: categoryKey(category),
+            document: safeName(document, '文档'),
+            kind: 'memory-entry',
+            entryId: String(args.entryId),
+            title: result.entry.title,
+          });
           if (!accepted) throw new Error('用户取消删除');
         }
       } else {
         throw new Error(`不支持的 operation：${operation}`);
       }
 
+      assertNotTimedOut();
       await files.writeMarkdownContent(
         root,
         target.filePath,
@@ -1480,6 +832,7 @@ function createWorkspaceService(getRootDir, options = {}) {
         args.replaceAll === true
       );
 
+      assertNotTimedOut();
       await files.writeMarkdownContent(
         root,
         target.filePath,
@@ -1499,39 +852,6 @@ function createWorkspaceService(getRootDir, options = {}) {
         version: target.version,
         replaced: result.replaced,
         bytes: Buffer.byteLength(String(args.newString), 'utf8'),
-      };
-    },
-
-    async iterateDocument(category, document) {
-      const root = getRoot();
-      const folder = folderOf(category, document);
-      requireCapability(root, folder, 'iterate');
-
-      const state = await files.getDocumentState(root, folder);
-      const status = state.status || 'baseline';
-      requireStateCapability(
-        root,
-        folder,
-        status,
-        'canIterate',
-        '当前状态不可迭代'
-      );
-
-      const result = await files.iterateFolder(root, folder);
-
-      notify({
-        kind: 'iterate',
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: result.version,
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: result.version,
-        sourceVersion: result.sourceVersion,
-        fileName: result.fileName,
       };
     },
 
@@ -1577,247 +897,6 @@ function createWorkspaceService(getRootDir, options = {}) {
       };
     },
 
-    async getComments(category, document, version) {
-      const { root, target } = await versionState(
-        category,
-        document,
-        version
-      );
-      const data = await files.readMarkdown(root, target.filePath);
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-        fileName: target.fileName,
-        comments: data.comments,
-      };
-    },
-
-    async addComment(category, document, args = {}) {
-      const { root, folder, target, max, status } = await versionState(
-        category,
-        document,
-        args.version
-      );
-      const caps = requireCapability(root, folder, 'comment', status);
-      if (!caps.state.canAddComment) {
-        const allowedStatuses = getTypeForFolderPath(root, folder).rules.addComment;
-        const recovery = { tool: 'get_info', currentStatus: status, allowedStatuses };
-        if (target.version === max.version && caps.state.mcpCanSetStatus &&
-            caps.mcpTools.includes('set_status') && caps.mcpStatusTo.includes('review') &&
-            allowedStatuses.includes('review') && canTransitionStatus(status, 'review')) {
-          recovery.optionalTransition = {
-            when: '仅当本次任务已授权将该文档送审时使用。',
-            tool: 'set_status', arguments: { category, document, status: 'review' },
-          };
-        }
-        throw Object.assign(new Error(`当前状态 ${status} 不可添加评论；允许评论的状态为 ${allowedStatuses.join('、')}。`), {
-          code: 'STATE_NOT_ALLOWED', recovery,
-        });
-      }
-
-      const lineNumber = Math.trunc(Number(args.line));
-      const text = typeof args.text === 'string' ? args.text.trim() : '';
-      if (!Number.isFinite(lineNumber) || lineNumber < 1) {
-        throw new Error('line 需为从 1 开始的行号');
-      }
-      if (!text) throw new Error('评论内容不能为空');
-
-      const data = await files.readMarkdown(root, target.filePath);
-      const lines = (data.content || '').split('\n');
-      const lineCount = Math.max(lines.length, 1);
-      if (lineNumber > lineCount) {
-        throw new Error(`行号超出范围（1-${lineCount}）`);
-      }
-      const line = lineNumber;
-      const sourceLine = lines[line - 1] ?? '';
-      const quote =
-        typeof args.quote === 'string' && args.quote.trim()
-          ? args.quote.trim()
-          : sourceLine.trim().replace(/\s+/g, ' ').slice(0, 60);
-
-      const comments = Array.isArray(data.comments)
-        ? data.comments.slice()
-        : [];
-      const role =
-        typeof args.role === 'string' && args.role.trim()
-          ? args.role.trim()
-          : 'agent';
-      const comment = {
-        id: `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        line,
-        quote,
-        text,
-        role,
-      };
-      comments.push(comment);
-
-      const saved = await files.saveComments(
-        root,
-        target.filePath,
-        comments
-      );
-      const stored =
-        (saved.comments || []).find((item) => item.id === comment.id) ??
-        comment;
-
-      notify({
-        kind: 'comments',
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-        comment: stored,
-        commentCount: comments.length,
-      };
-    },
-
-    async updateComment(category, document, args = {}) {
-      const { root, folder, target, status } = await versionState(
-        category,
-        document,
-        args.version
-      );
-      requireCapability(root, folder, 'comment');
-      requireStateCapability(
-        root,
-        folder,
-        status,
-        'canModifyComment',
-        '当前状态不可修改评论'
-      );
-
-      const data = await files.readMarkdown(root, target.filePath);
-      const comments = Array.isArray(data.comments)
-        ? data.comments.slice()
-        : [];
-      const index = comments.findIndex(
-        (item) => item.id === String(args.commentId)
-      );
-      if (index === -1) throw new Error('评论不存在');
-
-      const comment = { ...comments[index] };
-
-      if (args.line !== undefined) {
-        const lineNumber = Math.trunc(Number(args.line));
-        if (!Number.isFinite(lineNumber) || lineNumber < 1) {
-          throw new Error('line 需为从 1 开始的行号');
-        }
-        const lineCount = Math.max(
-          (data.content || '').split('\n').length,
-          1
-        );
-        if (lineNumber > lineCount) {
-          throw new Error(`行号超出范围（1-${lineCount}）`);
-        }
-        comment.line = lineNumber;
-      }
-
-      if (args.text !== undefined) {
-        const text = String(args.text).trim();
-        if (!text) throw new Error('评论内容不能为空');
-        comment.text = text;
-      }
-
-      if (args.quote !== undefined) {
-        comment.quote = String(args.quote).trim();
-      }
-
-      if (args.role !== undefined) {
-        comment.role = String(args.role).trim();
-      }
-
-      comments[index] = comment;
-      const saved = await files.saveComments(
-        root,
-        target.filePath,
-        comments
-      );
-      const stored =
-        (saved.comments || []).find((item) => item.id === comment.id) ??
-        comment;
-
-      notify({
-        kind: 'comments',
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-        comment: stored,
-        commentCount: comments.length,
-      };
-    },
-
-    async deleteComment(category, document, args = {}) {
-      const { root, folder, target, status } = await versionState(
-        category,
-        document,
-        args.version
-      );
-      requireCapability(root, folder, 'comment');
-      requireStateCapability(
-        root,
-        folder,
-        status,
-        'canModifyComment',
-        '当前状态不可删除评论'
-      );
-
-      const data = await files.readMarkdown(root, target.filePath);
-      const comments = Array.isArray(data.comments) ? data.comments : [];
-      const next = comments.filter(
-        (item) => item.id !== String(args.commentId)
-      );
-      if (next.length === comments.length) {
-        throw new Error('评论不存在');
-      }
-
-      await files.saveComments(root, target.filePath, next);
-
-      notify({
-        kind: 'comments',
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-        commentCount: next.length,
-      };
-    },
-
-    async getStatus(category, document, version) {
-      const { root, target, status } = await versionState(
-        category,
-        document,
-        version
-      );
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: target.version,
-        status,
-        label: statusLabel(status),
-        commentCount: await files.countComments(root, target.filePath),
-        ...(await fileTimes(target.filePath)),
-      };
-    },
-
     async writeSource(category, document, content, version) {
       if (typeof content !== 'string') {
         throw new Error('content 需为字符串');
@@ -1835,6 +914,7 @@ function createWorkspaceService(getRootDir, options = {}) {
       }
       requireCapability(root, folder, 'writeSource');
 
+      assertNotTimedOut();
       await files.writeMarkdownContent(root, target.filePath, content);
 
       notify({
@@ -1857,8 +937,12 @@ function createWorkspaceService(getRootDir, options = {}) {
       const categoryName = categoryKey(category);
 
       if (!document) {
+        if (categoryPath(category).length < 2) {
+          throw new Error('一级目录不支持删除目录');
+        }
         const folder = folderOf(category);
         requireCapability(root, folder, 'delete');
+        await assertRealPathWithinRoot(root, folder);
         let entries;
 
         try {
@@ -1879,6 +963,7 @@ function createWorkspaceService(getRootDir, options = {}) {
         ) {
           throw new Error('用户取消删除');
         }
+        assertNotTimedOut();
 
         await files.deleteDirectory(root, folder);
         notify({
@@ -1918,6 +1003,7 @@ function createWorkspaceService(getRootDir, options = {}) {
       ) {
         throw new Error('用户取消删除');
       }
+      assertNotTimedOut();
 
       await files.deleteDirectory(root, folder);
       notify({
@@ -1937,42 +1023,30 @@ function createWorkspaceService(getRootDir, options = {}) {
       if (!document) throw new Error('缺少文档');
       return service.deleteDirectory(category, document);
     },
-
-    async setStatus(category, document, status) {
-      const { root, folder, max, status: currentStatus } = await versionState(
-        category,
-        document
-      );
-      const caps = requireStateCapability(
-        root,
-        folder,
-        currentStatus,
-        'mcpCanSetStatus',
-        '当前状态不可设置状态'
-      );
-      if (!(caps.mcpStatusTo || []).includes(status)) {
-        throw new Error('状态只能设置为基线或评审');
-      }
-      if (!canTransitionStatus(currentStatus, status)) {
-        throw new Error('状态只能向更高优先级切换，如需编辑请先迭代');
-      }
-      const result = await files.setDocumentState(root, folder, status);
-
-      notify({
-        kind: 'status',
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-      });
-
-      return {
-        category: categoryKey(category),
-        document: safeName(document, '文档'),
-        version: max.version,
-        status: result.status,
-        label: statusLabel(result.status),
-      };
-    },
   };
+
+  const memoryOps = createWorkspaceMemoryOps({
+    getRoot,
+    folderOf,
+    notify,
+    projectDocuments,
+    getEntries: (...args) => service.getEntries(...args),
+    patchEntry: (...args) => service.patchEntry(...args),
+  });
+
+  const reviewOps = createWorkspaceReviewOps({
+    getRoot,
+    folderOf,
+    categoryKey,
+    safeName,
+    versionState,
+    projectDocuments,
+    statusLabel,
+    fileTimes,
+    notify,
+  });
+
+  Object.assign(service, memoryOps, reviewOps);
 
   for (const name of [
     'createFile',

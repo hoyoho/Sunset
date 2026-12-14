@@ -4,8 +4,15 @@ const {
   markdownCell,
   splitCells,
 } = require('./markdown-utils');
+const {
+  normalizeComparableTitle,
+  stringBigrams,
+  diceCoefficient,
+} = require('./text-similarity');
 
 const HEADING_PATTERN = /^##\s+(.+?)\s*$/;
+const TOP_HEADING_PATTERN = /^#\s+\S/;
+const FENCE_OPEN_PATTERN = /^\s*(`{3,}|~{3,})/;
 // 标题相似度阈值：低于它不提示，避免每次插入都冒出无关条目。
 // 0.6 能过滤掉「记忆A / 记忆B」这类只差一个字的短标题。
 const SIMILAR_TITLE_THRESHOLD = 0.6;
@@ -26,21 +33,48 @@ function finalizeEntry(entry) {
 function parseEntryList(lines) {
   const entries = [];
   let current = null;
-  let inFence = false;
+  let fence = null;
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
 
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+    if (fence) {
+      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fence.char &&
+        closeMatch[1].length >= fence.len
+      ) {
+        fence = null;
+      }
       if (current) {
         current.inFieldTable = false;
         current.extraLines.push(line);
       }
       continue;
     }
-    if (inFence) {
-      if (current) current.extraLines.push(line);
+
+    const openMatch = FENCE_OPEN_PATTERN.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1];
+      const info = line.slice(openMatch[0].length);
+      if (!(marker[0] === '`' && info.includes('`'))) {
+        fence = { char: marker[0], len: marker.length };
+        if (current) {
+          current.inFieldTable = false;
+          current.extraLines.push(line);
+        }
+        continue;
+      }
+    }
+
+    if (TOP_HEADING_PATTERN.test(line)) {
+      if (current) {
+        current.endIndex = index;
+        finalizeEntry(current);
+        entries.push(current);
+        current = null;
+      }
       continue;
     }
 
@@ -72,7 +106,7 @@ function parseEntryList(lines) {
         if (cells.length < 2) continue;
 
         const label = cells[0].trim();
-        if (!label || label === '字段' || /^-+$/.test(label)) continue;
+        if (!label || label === '字段' || /^:?-{1,}:?$/.test(label)) continue;
 
         current.fields.push({ label, value: cells[1].trim() });
         current.fieldMap[label] = cells[1].trim();
@@ -95,7 +129,7 @@ function parseEntryList(lines) {
 }
 
 function parseEntries(content) {
-  return parseEntryList(String(content ?? '').split('\n'));
+  return parseEntryList(String(content ?? '').replace(/\r\n?/g, '\n').split('\n'));
 }
 
 // 表格单元格用 <br> 表示换行，读出来还原成真实换行，方便 GUI 和 agent。
@@ -127,7 +161,7 @@ function entryIdOf(entry, config) {
 }
 
 function parseDocument(content) {
-  const lines = String(content ?? '').split('\n');
+  const lines = String(content ?? '').replace(/\r\n?/g, '\n').split('\n');
   return { lines, entries: parseEntryList(lines) };
 }
 
@@ -255,9 +289,15 @@ function findEntryView(content, entryId, config) {
   return entry ? entryView(entry, lines, config) : null;
 }
 
+function sanitizeHeadingTitle(title) {
+  return String(title ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+}
+
 function renderEntry(entry, config) {
   const lines = [
-    `## ${String(entry.title ?? '').trim()}`,
+    `## ${sanitizeHeadingTitle(entry.title)}`,
     '',
     '| 字段 | 内容 |',
     '| --- | --- |',
@@ -292,10 +332,12 @@ function renderEntry(entry, config) {
 }
 
 function nextId(content, prefix) {
-  const pattern = new RegExp(`${prefix}-(\\d+)`, 'g');
+  const escaped = String(prefix).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}-(\\d+)\\b`, 'g');
   let max = 0;
   for (const match of String(content ?? '').matchAll(pattern)) {
-    max = Math.max(max, Number(match[1]));
+    const num = Number(match[1]);
+    if (Number.isSafeInteger(num) && num > max) max = num;
   }
   return `${prefix}-${String(max + 1).padStart(3, '0')}`;
 }
@@ -364,12 +406,14 @@ function updateEntry(content, entryId, patch, config) {
   const entry = findRawEntry(entries, entryId, config);
 
   const values = mergeValues(entry, patch, config);
-  validateFields(values, config, 'update');
-
   const title =
     patch && typeof patch.title === 'string' && patch.title.trim()
-      ? patch.title.trim()
-      : entry.title;
+      ? sanitizeHeadingTitle(patch.title)
+      : sanitizeHeadingTitle(entry.title);
+  if (config.fields.some((field) => field.key === 'title')) {
+    values.title = title;
+  }
+  validateFields(values, config, 'update');
 
   const block = renderEntry(
     {
@@ -410,7 +454,7 @@ function insertEntry(content, fields, config) {
   validateFields(values, config, 'insert');
 
   const title =
-    typeof values.title === 'string' ? values.title.trim() : '';
+    typeof values.title === 'string' ? sanitizeHeadingTitle(values.title) : '';
 
   if (!title) throw new Error('标题不能为空');
 
@@ -464,48 +508,20 @@ function appendEntry(content, entryId, text, config, fieldKey = 'content') {
   return updateEntry(content, entryId, { [fieldKey]: next }, config);
 }
 
-function normalizeTitle(text) {
-  return String(text ?? '')
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, '');
-}
-
-function bigrams(text) {
-  const grams = new Map();
-  for (let index = 0; index < text.length - 1; index += 1) {
-    const gram = text.slice(index, index + 2);
-    grams.set(gram, (grams.get(gram) || 0) + 1);
-  }
-  return grams;
-}
-
-function diceCoefficient(left, right) {
-  let overlap = 0;
-  let total = 0;
-
-  for (const [gram, count] of left) {
-    total += count;
-    overlap += Math.min(count, right.get(gram) || 0);
-  }
-  for (const count of right.values()) total += count;
-
-  return total === 0 ? 0 : (2 * overlap) / total;
-}
-
 // 插入前的查重安全网：标题相似度够高才返回，避免模型重复写同一条记忆。
 function similarEntries(content, title, config, limit = 3) {
-  const target = normalizeTitle(title);
+  const target = normalizeComparableTitle(title);
   if (!target) return [];
 
-  const targetGrams = bigrams(target);
+  const targetGrams = stringBigrams(target);
 
   return addressableEntries(parseEntries(content), config)
     .map((entry) => {
-      const title = normalizeTitle(entry.title);
+      const candidate = normalizeComparableTitle(entry.title);
       return {
         id: entryIdOf(entry, config),
         title: entry.title,
-        score: title === target ? 1 : diceCoefficient(targetGrams, bigrams(title)),
+        score: candidate === target ? 1 : diceCoefficient(targetGrams, stringBigrams(candidate)),
       };
     })
     .filter((item) => item.score >= SIMILAR_TITLE_THRESHOLD)

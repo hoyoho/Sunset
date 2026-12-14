@@ -402,7 +402,7 @@ function findDocumentType(category, document) {
 function getDocumentType(category, document) {
   if (
     typeof category === 'string' &&
-    DOCUMENT_TYPES[category] &&
+    Object.hasOwn(DOCUMENT_TYPES, category) &&
     document === undefined
   ) {
     return DOCUMENT_TYPES[category];
@@ -424,7 +424,7 @@ function getTypeForFolderPath(rootDir, folderPath) {
   }
 
   const [category, document] = relative.split(path.sep).filter(Boolean);
-  return getDocumentType(category, document);
+  return findDocumentType(category, document);
 }
 
 module.exports = {

@@ -168,3 +168,22 @@ test('结构化文档条目经 WYSIWYG 往返后仍与 structured-entries 解析
   assert.deepEqual(nextEntries[0].fields, origEntries[0].fields);
   assert.deepEqual(nextEntries[0].extraLines, origEntries[0].extraLines);
 });
+
+test('WYSIWYG 混排任务列表与含行内格式图片 alt 往返不丢数据', () => {
+  const mixed = [
+    '- [x] 已完成任务',
+    '- 普通列表项',
+    '- [ ] 待办任务',
+  ].join('\n');
+  const mixedDoc = parseMarkdownToDoc(mixed);
+  const mixedOut = serializeDocToMarkdown(mixedDoc);
+  assert.equal(mixedOut.includes('\\[x\\]'), false, '任务复选框不应被转义为字面文本');
+  assert.match(mixedOut, /- \[x\] 已完成任务/);
+  assert.match(mixedOut, /- 普通列表项/);
+  assert.match(mixedOut, /- \[ \] 待办任务/);
+
+  const imgMd = '![前缀 `code` 后缀](pic.png)';
+  const imgDoc = parseMarkdownToDoc(imgMd);
+  const imgOut = serializeDocToMarkdown(imgDoc);
+  assert.ok(imgOut.includes('前缀 code 后缀'), `图片 alt 不应被截断: ${imgOut}`);
+});

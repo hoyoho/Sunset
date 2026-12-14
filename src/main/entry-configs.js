@@ -97,7 +97,7 @@ const ENTRY_CONFIGS = {
 };
 
 function getEntryConfig(typeId) {
-  return ENTRY_CONFIGS[typeId] || null;
+  return Object.hasOwn(ENTRY_CONFIGS, typeId) ? ENTRY_CONFIGS[typeId] : null;
 }
 
 module.exports = { getEntryConfig };

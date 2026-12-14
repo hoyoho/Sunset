@@ -12,7 +12,9 @@ import {
   injectCompactionDirective,
   injectPostCompactionContext,
   injectWritePulse,
+  isCompactionSummaryMessage,
   parseCompactionSummary,
+  textOfMessage,
 } from "./inject";
 
 interface Options {
@@ -61,33 +63,67 @@ function sessionKeyOf(event: unknown): string {
   return "default";
 }
 
-function syncCheckpointAsync(
+function capSet(set: Set<string>, limit = 200): void {
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+function capMap<V>(map: Map<string, V>, limit = 200): void {
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+async function syncCheckpointAsync(
   sunsetUrl: string,
   authToken: string,
-  payload: Record<string, unknown>
-): void {
+  payload: Record<string, unknown>,
+  fingerprint: string,
+  syncedSummaryHashes: Set<string>,
+  inFlightSyncs: Set<string>
+): Promise<void> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
-  fetch(sunsetUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method: "tools/call",
-      params: {
-        name: "save_checkpoint",
-        arguments: payload,
-      },
-    }),
-    signal: AbortSignal.timeout(2500),
-  }).catch(() => {
+  inFlightSyncs.add(fingerprint);
+  try {
+    const response = await fetch(sunsetUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: Date.now(),
+        method: "tools/call",
+        params: {
+          name: "save_checkpoint",
+          arguments: payload,
+        },
+      }),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
+      return;
+    }
+    const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!json || json.error) return;
+    const result = json.result as Record<string, unknown> | undefined;
+    if (result?.isError) return;
+    syncedSummaryHashes.add(fingerprint);
+    capSet(syncedSummaryHashes, 100);
+  } catch {
     // 异步镜像失败绝不阻塞主对话
-  });
+  } finally {
+    inFlightSyncs.delete(fingerprint);
+  }
 }
 
 export default Plugin.define({
@@ -117,12 +153,14 @@ export default Plugin.define({
 
     const pendingRecovery = new Set<string>();
     const syncedSummaryHashes = new Set<string>();
+    const inFlightSyncs = new Set<string>();
     const pulsedBuckets = new Map<string, number>();
 
     // 1. 压缩发生时记录会话，并向压缩器补充保留提示
     await ctx.session.hook("compaction", (event: { messages: unknown[] }) => {
       try {
         pendingRecovery.add(sessionKeyOf(event));
+        capSet(pendingRecovery, 200);
         injectCompactionDirective(
           event.messages,
           DEFAULT_COMPACTION_DIRECTIVE,
@@ -145,22 +183,28 @@ export default Plugin.define({
         // b) 压缩后恢复 & 异步镜像 checkpoint
         if (autoCheckpoint) {
           const parsed = parseCompactionSummary(event.messages);
-          if (parsed && !syncedSummaryHashes.has(parsed.summaryFingerprint)) {
-            syncedSummaryHashes.add(parsed.summaryFingerprint);
-            if (syncedSummaryHashes.size > 100) {
-              const first = syncedSummaryHashes.values().next().value;
-              if (first) syncedSummaryHashes.delete(first);
-            }
-            syncCheckpointAsync(sunsetUrl, authToken, {
-              role: defaultRole,
-              taskKey: "auto-compaction",
-              goal: parsed.goal,
-              completed: parsed.completed,
-              currentState: parsed.currentState,
-              blockers: parsed.blockers,
-              nextSteps: parsed.nextSteps,
-              openFiles: parsed.openFiles,
-            });
+          if (
+            parsed &&
+            !syncedSummaryHashes.has(parsed.summaryFingerprint) &&
+            !inFlightSyncs.has(parsed.summaryFingerprint)
+          ) {
+            void syncCheckpointAsync(
+              sunsetUrl,
+              authToken,
+              {
+                role: defaultRole,
+                taskKey: "auto-compaction",
+                goal: parsed.goal,
+                completed: parsed.completed,
+                currentState: parsed.currentState,
+                blockers: parsed.blockers,
+                nextSteps: parsed.nextSteps,
+                openFiles: parsed.openFiles,
+              },
+              parsed.summaryFingerprint,
+              syncedSummaryHashes,
+              inFlightSyncs
+            );
           }
         }
 
@@ -169,7 +213,16 @@ export default Plugin.define({
           notice: postNotice,
           tag: RECOVERY_TAG,
         });
-        if (force && recovered) {
+        const summaryAlreadyTagged =
+          Array.isArray(event.messages) &&
+          event.messages
+            .slice(0, 3)
+            .some(
+              (msg) =>
+                isCompactionSummaryMessage(msg) &&
+                textOfMessage(msg).includes(RECOVERY_TAG)
+            );
+        if (force && (recovered || summaryAlreadyTagged)) {
           pendingRecovery.delete(key);
         }
 
@@ -187,6 +240,7 @@ export default Plugin.define({
             pulsedBuckets.delete(key);
           } else if (bucket > 0 && bucket > lastBucket) {
             pulsedBuckets.set(key, bucket);
+            capMap(pulsedBuckets, 200);
             injectWritePulse(
               event.messages,
               DEFAULT_WRITE_PULSE_NOTICE,

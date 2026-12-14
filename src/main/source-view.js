@@ -1,4 +1,4 @@
-const { parseOutline } = require('./memory');
+const { parseOutline } = require('./outline');
 
 function normalizeLines(content) {
   const text = String(content ?? '').replace(/\r\n?/g, '\n');
@@ -128,7 +128,7 @@ function readSourceView(content, options = {}) {
     endLine,
     hasMore,
     truncated: false,
-    nextOffset: hasMore ? endLine + 1 : null,
+    nextOffset: hasMore ? endLine - rangeStart + 2 : null,
   };
 }
 

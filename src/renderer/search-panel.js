@@ -422,15 +422,24 @@
       const slice = text.slice(range.start, range.end);
       const replacement = buildReplacementForSlice(slice);
       if (replacement === null) return;
+      const nextCursorPos = range.start + replacement.length;
       editor.replaceRange(range.start, range.end, replacement);
-      runSearch({ keepIndex: true, scroll: false });
+      runSearch({ keepIndex: false, scroll: false });
+      if (searchTotal > 0) {
+        const nextIdx = searchMatches.findIndex((m) => m.start >= nextCursorPos);
+        focusSearchMatch(nextIdx >= 0 ? nextIdx : 0, { scroll: false });
+      }
       searchReplaceInputEl.focus();
     } else if (editor.kind === 'wysiwyg') {
+      const prevIdx = searchIndex;
       const replaced = editor.replaceCurrent((matchedText) =>
         buildReplacementForSlice(matchedText)
       );
       if (replaced) {
-        runSearch({ keepIndex: true, scroll: false });
+        runSearch({ keepIndex: false, scroll: false });
+        if (searchTotal > 0) {
+          focusSearchMatch(Math.min(prevIdx, searchTotal - 1), { scroll: false });
+        }
       }
       searchReplaceInputEl.focus();
     }

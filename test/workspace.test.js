@@ -498,3 +498,66 @@ test('documentService.diffMarkdown 返回版本间行级差异', async () => {
     ctx.cleanup();
   }
 });
+
+test('删除保护拒绝越界 trash_path 且不自动误删 failed 任务的正常目录', async () => {
+  const deleteProtection = require('../src/main/storage/delete-protection');
+  const ctx = createContext();
+  try {
+    await ctx.setup();
+    const keepDir = path.join(ctx.root, '12_综合目录', '保留目录');
+    fs.mkdirSync(keepDir, { recursive: true });
+    fs.writeFileSync(path.join(keepDir, 'note.md'), '重要正文', 'utf8');
+
+    await database.createDeleteTask(ctx.root, {
+      taskId: 'del-evil-root',
+      targetPath: '12_综合目录/保留目录',
+      trashPath: '.',
+      phase: 'moved',
+    });
+    await assert.rejects(
+      deleteProtection.retryDelete(ctx.root, 'del-evil-root'),
+      /路径不安全/
+    );
+    assert.equal(fs.existsSync(ctx.root), true);
+    assert.equal(fs.existsSync(keepDir), true);
+
+    await database.removeDeleteTask(ctx.root, 'del-evil-root');
+    await database.createDeleteTask(ctx.root, {
+      taskId: 'del-failed-keep',
+      targetPath: '12_综合目录/保留目录',
+      trashPath: '.sunset/trash/del-failed-keep/保留目录',
+      phase: 'failed',
+      errorCode: 'EBUSY',
+    });
+
+    await deleteProtection.cleanupTrash(ctx.root);
+    assert.equal(fs.existsSync(keepDir), true);
+    assert.equal(fs.readFileSync(path.join(keepDir, 'note.md'), 'utf8'), '重要正文');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('workspace.getInfo 返回文件时间戳且 deleteDirectory 可安全删除空二级目录', async () => {
+  const ctx = createContext({ confirmDelete: async () => true });
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '12_综合目录/待清理子目录';
+    await service.createDirectory(ctx.root, path.join(ctx.root, '12_综合目录'), '待清理子目录');
+    const created = await service.createMarkdown(
+      ctx.root,
+      path.join(ctx.root, '04_架构设计'),
+      '时间戳验证'
+    );
+    const info = await workspace.getInfo('04_架构设计', '时间戳验证', { verbose: true });
+    assert.match(info.createdAt, /^\d{4}-\d{2}-\d{2}/);
+    assert.match(info.updatedAt, /^\d{4}-\d{2}-\d{2}/);
+    assert.equal(typeof created.filePath, 'string');
+
+    const res = await workspace.deleteDirectory(category);
+    assert.equal(res.deleted, true);
+    assert.equal(fs.existsSync(path.join(ctx.root, category)), false);
+  } finally {
+    ctx.cleanup();
+  }
+});

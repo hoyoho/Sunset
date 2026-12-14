@@ -9,6 +9,7 @@ import {
   injectCompactionDirective,
   injectPostCompactionContext,
   injectWritePulse,
+  isCompactionSummaryMessage,
   parseCompactionSummary,
 } from "./inject.ts";
 
@@ -128,4 +129,44 @@ test("OpenCode 插件：压缩摘要开头保留 RECOVERY_TAG 时仍能正确解
   assert.match(parsed.completed, /mem-58550a76/);
   assert.match(parsed.currentState, /自动退款限额/);
   assert.match(parsed.nextSteps, /500 元限额/);
+});
+
+test("OpenCode 插件：多行摘要段落完整保留且普通 <details><summary> 不误触发压缩识别", () => {
+  const multilineSummary = [
+    "## Objective",
+    "- 目标第一行",
+    "- 目标第二行",
+    "",
+    "## Work State",
+    "### Completed",
+    "- 完成项 A",
+    "- 完成项 B",
+    "### Active",
+    "- 进行中 1",
+    "- 进行中 2",
+    "",
+    "## Next Move",
+    "1. 第一步",
+    "2. 第二步",
+    "",
+    "## Relevant Files",
+    "- src/a.ts",
+    "- src/b.ts",
+  ].join("\n");
+
+  const parsed = parseCompactionSummary([
+    { role: "assistant", content: [{ type: "text", text: multilineSummary }] },
+  ]);
+  assert.ok(parsed);
+  assert.ok(parsed.goal.includes("目标第二行"));
+  assert.ok(parsed.completed.includes("完成项 B"));
+  assert.ok(parsed.currentState.includes("进行中 2"));
+  assert.ok(parsed.nextSteps.includes("2. 第二步"));
+  assert.ok(parsed.openFiles.includes("src/b.ts"));
+
+  const normalUserMsg = {
+    role: "user",
+    content: [{ type: "text", text: "<details><summary>展开日志</summary>\nlog\n</details>" }],
+  };
+  assert.equal(isCompactionSummaryMessage(normalUserMsg), false);
 });

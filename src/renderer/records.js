@@ -132,9 +132,12 @@
     positionMenu(x, y);
   }
 
+  let menuRequestSeq = 0;
+
   async function showContextMenu(node, event, meta = {}) {
     const root = deps.getRootDirectory();
     if (!root) return;
+    const seq = ++menuRequestSeq;
 
     let caps = null;
     try {
@@ -142,6 +145,7 @@
     } catch {
       caps = null;
     }
+    if (seq !== menuRequestSeq || deps.getRootDirectory() !== root) return;
 
     const actions = caps?.actions || [];
     const depth = meta.depth || 0;
@@ -187,12 +191,20 @@
     const snapshot = deps.getCurrentSnapshot();
     const node = deps.getSelectedFolder();
     if (!root || !snapshot || !node) return;
+    const seq = ++menuRequestSeq;
 
     let entries = [];
     try {
       const data = await window.sunset.memoryList(root, snapshot.filePath);
       entries = data.entries || [];
     } catch {
+      return;
+    }
+    if (
+      seq !== menuRequestSeq ||
+      deps.getRootDirectory() !== root ||
+      deps.getCurrentSnapshot()?.filePath !== snapshot.filePath
+    ) {
       return;
     }
 
@@ -203,14 +215,26 @@
         (item) => line >= item.line && line <= item.endLine
       );
     } else if (hint?.title) {
-      entry = entries.find((item) => item.title === hint.title);
+      const matched = entries.filter((item) => item.title === hint.title);
+      const idx =
+        Number.isInteger(hint.headingIndex) && hint.headingIndex >= 0
+          ? hint.headingIndex
+          : 0;
+      entry = matched[idx] || matched[0] || null;
     }
     if (!entry) return;
 
     hideMenu();
     treeContextMenuEl.append(
       menuButton('删除', async () => {
-        if (!window.confirm(`确认删除记忆「${entry.title}」？`)) return;
+        const confirmed = await window.SunsetConfirmModal.confirm({
+          title: '确认删除记忆',
+          message: `确认删除记忆「${entry.title}」？`,
+          detail: '删除后不可恢复。',
+          okLabel: '删除',
+        });
+        if (!confirmed) return;
+        if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) return;
         try {
           await window.sunset.memoryDelete(
             root,
@@ -412,6 +436,9 @@
   }
 
   async function reloadNode(node) {
+    if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) {
+      return;
+    }
     const selected = deps.getSelectedFolder();
     if (selected && selected.path === node.path) {
       await deps.loadFolder(node);
@@ -433,6 +460,9 @@
     hideError();
 
     try {
+      if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) {
+        return;
+      }
       const state = await window.sunset.getDocumentState(root, node.path);
       if ((state.status || 'baseline') !== 'editable') {
         throw new Error('当前状态不可编辑，请先切换为编辑状态');
@@ -473,6 +503,9 @@
     hideError();
 
     try {
+      if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) {
+        return;
+      }
       await window.sunset.memoryAdd(root, target.filePath, values);
 
       closeDialog();

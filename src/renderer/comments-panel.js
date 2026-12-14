@@ -8,11 +8,11 @@
   const commentCancelEl = document.getElementById('comment-cancel');
 
   const commentsStore = new Map();
+  const saveSeqByKey = new Map();
 
   let deps = null;
   let pendingComment = null;
   let editingCommentId = null;
-  let commentSaveSeq = 0;
 
   function storeKey() {
     const snapshot = deps?.getCurrentSnapshot();
@@ -91,27 +91,37 @@
     setTimeout(() => block.classList.remove('flash'), 1200);
   }
 
-  async function persistComments() {
+  async function persistComments(previousSnapshot) {
     const rootDir = deps?.getRootDirectory();
     const snapshot = deps?.getCurrentSnapshot();
     if (!window.sunset || !rootDir || !snapshot) return;
 
-    const seq = ++commentSaveSeq;
     const key = storeKey();
+    const seq = (saveSeqByKey.get(key) || 0) + 1;
+    saveSeqByKey.set(key, seq);
     try {
       const result = await window.sunset.saveComments(
         rootDir,
         snapshot.filePath,
         getComments()
       );
-      if (seq !== commentSaveSeq || key !== storeKey()) return;
+      if (seq !== saveSeqByKey.get(key)) return;
       if (Array.isArray(result?.comments)) {
         commentsStore.set(key, result.comments);
-        renderComments();
-        applyCommentMarkers();
+        if (key === storeKey()) {
+          renderComments();
+          applyCommentMarkers();
+        }
       }
     } catch (error) {
-      if (seq !== commentSaveSeq) return;
+      if (seq !== saveSeqByKey.get(key)) return;
+      if (Array.isArray(previousSnapshot)) {
+        commentsStore.set(key, previousSnapshot);
+        if (key === storeKey()) {
+          renderComments();
+          applyCommentMarkers();
+        }
+      }
       deps.showToast(`保存评论失败：${deps.errorText(error)}`);
     }
   }
@@ -125,11 +135,12 @@
     const list = getComments();
     const index = list.findIndex((item) => item.id === comment.id);
     if (index === -1) return;
+    const previous = list.map((item) => ({ ...item }));
     list.splice(index, 1);
     commentsStore.set(storeKey(), list);
     renderComments();
     applyCommentMarkers();
-    persistComments();
+    persistComments(previous);
   }
 
   function hidePopover() {
@@ -214,6 +225,7 @@
     }
 
     const list = getComments();
+    const previous = list.map((item) => ({ ...item }));
     if (editing) {
       const comment = list.find((item) => item.id === editingCommentId);
       if (!comment) {
@@ -235,7 +247,7 @@
     hidePopover();
     renderComments();
     applyCommentMarkers();
-    persistComments();
+    persistComments(previous);
   }
 
   function renderComments() {

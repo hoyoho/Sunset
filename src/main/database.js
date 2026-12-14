@@ -1,8 +1,13 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { DatabaseSync } = require('node:sqlite');
-const { assertRealPathWithinRoot, isOutsideRoot } = require('./storage/paths');
+const {
+  assertRealPathWithinRoot,
+  isOutsideRoot,
+  pathKey: rootKey,
+} = require('./storage/paths');
 const { stamp } = require('./time');
+const logger = require('./logger');
 
 const META_FOLDER = '.sunset';
 const DATABASE_FILE = 'sunset.db';
@@ -18,6 +23,15 @@ const DELETE_TASK_PHASES = new Set([
 
 const databases = new Map();
 const databasePromises = new Map();
+const dbGenerations = new Map();
+const closeListeners = new Set();
+
+function onDatabaseClose(listener) {
+  if (typeof listener === 'function') {
+    closeListeners.add(listener);
+  }
+  return () => closeListeners.delete(listener);
+}
 
 function normalizeKey(rootDir, folderPath) {
   const root = path.resolve(rootDir);
@@ -28,7 +42,8 @@ function normalizeKey(rootDir, folderPath) {
     throw new Error('路径不在当前目录内');
   }
 
-  return relative.split(path.sep).join('/') || '.';
+  const normalized = relative.split(path.sep).join('/') || '.';
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 const SCHEMA_SQL = `
@@ -111,6 +126,9 @@ const SCHEMA_SQL = `
     PRIMARY KEY (entry_id, provider)
   );
 
+  CREATE INDEX IF NOT EXISTS idx_memory_vectors_provider
+    ON memory_vectors (provider);
+
   CREATE TABLE IF NOT EXISTS embedding_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     enabled INTEGER NOT NULL DEFAULT 0,
@@ -121,12 +139,15 @@ const SCHEMA_SQL = `
   );
 `;
 
-async function openDatabase(root) {
+async function openDatabase(root, key, generation) {
+  await assertRealPathWithinRoot(root, root);
   const metaDir = path.join(root, META_FOLDER);
+  await assertRealPathWithinRoot(root, metaDir);
   await fs.mkdir(metaDir, { recursive: true });
   await assertRealPathWithinRoot(root, metaDir);
 
   const databasePath = path.join(metaDir, DATABASE_FILE);
+  await assertRealPathWithinRoot(root, databasePath);
   const database = new DatabaseSync(databasePath);
 
   try {
@@ -152,19 +173,32 @@ async function openDatabase(root) {
     throw error;
   }
 
-  databases.set(root, database);
+  if ((dbGenerations.get(key) || 0) !== generation) {
+    try {
+      database.close();
+    } catch {
+      // ignore close errors
+    }
+    throw new Error('数据库已关闭');
+  }
+
+  databases.set(key, database);
   return database;
 }
 
 async function ensureDatabase(rootDir) {
   const root = path.resolve(rootDir);
-  if (databases.has(root)) return databases.get(root);
-  if (databasePromises.has(root)) return databasePromises.get(root);
+  const key = rootKey(root);
+  if (databases.has(key)) return databases.get(key);
+  if (databasePromises.has(key)) return databasePromises.get(key);
 
-  const promise = openDatabase(root).finally(() => {
-    databasePromises.delete(root);
+  const generation = dbGenerations.get(key) || 0;
+  const promise = openDatabase(root, key, generation).finally(() => {
+    if (databasePromises.get(key) === promise) {
+      databasePromises.delete(key);
+    }
   });
-  databasePromises.set(root, promise);
+  databasePromises.set(key, promise);
   return promise;
 }
 
@@ -227,15 +261,15 @@ async function setDocumentStatus(rootDir, folderPath, status) {
 async function removeDocumentState(rootDir, folderPath) {
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, folderPath);
-  const escaped = key.replace(/[\\%_]/g, (match) => `\\${match}`);
+  const prefix = `${key}/`;
 
   database
     .prepare(
       `DELETE FROM document_state
        WHERE document_path = ?
-          OR document_path LIKE ? ESCAPE '\\'`
+          OR substr(document_path, 1, ?) = ?`
     )
-    .run(key, `${escaped}/%`);
+    .run(key, prefix.length, prefix);
 }
 
 async function getMcpSettings(rootDir) {
@@ -339,19 +373,26 @@ async function countCommentsForFiles(rootDir, filePaths) {
 
   const database = await ensureDatabase(rootDir);
   const keys = list.map((item) => normalizeKey(rootDir, item));
-  const placeholders = keys.map(() => '?').join(', ');
-  const rows = database
-    .prepare(
-      `SELECT file_path, COUNT(*) AS total
-       FROM document_comments
-       WHERE file_path IN (${placeholders})
-       GROUP BY file_path`
-    )
-    .all(...keys);
+  const uniqueKeys = Array.from(new Set(keys));
+  const totals = new Map();
+  const CHUNK_SIZE = 400;
 
-  const totals = new Map(
-    rows.map((row) => [String(row.file_path ?? ''), Number(row.total) || 0])
-  );
+  for (let i = 0; i < uniqueKeys.length; i += CHUNK_SIZE) {
+    const chunk = uniqueKeys.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = database
+      .prepare(
+        `SELECT file_path, COUNT(*) AS total
+         FROM document_comments
+         WHERE file_path IN (${placeholders})
+         GROUP BY file_path`
+      )
+      .all(...chunk);
+    for (const row of rows) {
+      totals.set(String(row.file_path ?? ''), Number(row.total) || 0);
+    }
+  }
+
   list.forEach((item, index) => {
     result.set(item, totals.get(keys[index]) || 0);
   });
@@ -431,7 +472,11 @@ async function replaceComments(rootDir, filePath, comments) {
 
     database.exec('COMMIT');
   } catch (error) {
-    database.exec('ROLLBACK');
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
     throw error;
   }
 
@@ -441,15 +486,15 @@ async function replaceComments(rootDir, filePath, comments) {
 async function removeComments(rootDir, folderPath) {
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, folderPath);
-  const escaped = key.replace(/[\\%_]/g, (match) => `\\${match}`);
+  const prefix = `${key}/`;
 
   database
     .prepare(
       `DELETE FROM document_comments
        WHERE file_path = ?
-          OR file_path LIKE ? ESCAPE '\\'`
+          OR substr(file_path, 1, ?) = ?`
     )
-    .run(key, `${escaped}/%`);
+    .run(key, prefix.length, prefix);
 }
 
 function mapDeleteTaskRow(row) {
@@ -722,19 +767,23 @@ async function getMemoryStatsMap(rootDir, entryIds) {
       new Set(entryIds.map((id) => String(id ?? '').trim()).filter(Boolean))
     );
     if (ids.length === 0) return map;
-    const placeholders = ids.map(() => '?').join(', ');
-    const rows = database
-      .prepare(
-        `SELECT entry_id, hit_count, last_used_at
-         FROM memory_stats
-         WHERE entry_id IN (${placeholders})`
-      )
-      .all(...ids);
-    for (const row of rows) {
-      map.set(String(row.entry_id), {
-        hitCount: Number(row.hit_count) || 0,
-        lastUsedAt: String(row.last_used_at ?? ''),
-      });
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = database
+        .prepare(
+          `SELECT entry_id, hit_count, last_used_at
+           FROM memory_stats
+           WHERE entry_id IN (${placeholders})`
+        )
+        .all(...chunk);
+      for (const row of rows) {
+        map.set(String(row.entry_id), {
+          hitCount: Number(row.hit_count) || 0,
+          lastUsedAt: String(row.last_used_at ?? ''),
+        });
+      }
     }
     return map;
   }
@@ -768,8 +817,12 @@ async function getMemoryVectors(rootDir, provider) {
         vector: JSON.parse(String(row.vector_json ?? '{}')),
         updatedAt: String(row.updated_at ?? ''),
       });
-    } catch {
-      // ignore corrupted cached vector; will regenerate automatically
+    } catch (error) {
+      logger.warn('database', '解析缓存向量 JSON 失败，将自动重建', {
+        entryId: row.entry_id,
+        provider,
+        error,
+      });
     }
   }
   return map;
@@ -908,19 +961,33 @@ async function setEmbeddingSettings(rootDir, settings = {}) {
 
 function closeDatabase(rootDir) {
   if (typeof rootDir !== 'string' || !rootDir) return;
-  const root = path.resolve(rootDir);
-  const database = databases.get(root);
-  if (!database) return;
+  const key = rootKey(rootDir);
+  dbGenerations.set(key, (dbGenerations.get(key) || 0) + 1);
+  databasePromises.delete(key);
 
-  try {
-    database.close();
-  } catch {
-    // ignore close errors
+  const database = databases.get(key);
+  if (database) {
+    try {
+      database.close();
+    } catch (error) {
+      logger.warn('database', '关闭工作区数据库句柄失败', { error });
+    }
+    databases.delete(key);
   }
-  databases.delete(root);
+
+  for (const listener of closeListeners) {
+    try {
+      listener(key);
+    } catch {
+      // ignore listener errors
+    }
+  }
 }
 
 function closeAllDatabases() {
+  for (const key of new Set([...databases.keys(), ...databasePromises.keys()])) {
+    dbGenerations.set(key, (dbGenerations.get(key) || 0) + 1);
+  }
   for (const database of databases.values()) {
     try {
       database.close();
@@ -930,11 +997,20 @@ function closeAllDatabases() {
   }
   databases.clear();
   databasePromises.clear();
+  for (const listener of closeListeners) {
+    try {
+      listener(null);
+    } catch {
+      // ignore listener errors
+    }
+  }
 }
 
 module.exports = {
   META_FOLDER,
   DATABASE_FILE,
+  rootKey,
+  onDatabaseClose,
   ensureDatabase,
   getDocumentStatus,
   setDocumentStatus,

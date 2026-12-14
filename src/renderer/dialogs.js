@@ -36,23 +36,21 @@ window.SunsetDialogs = (() => {
     if (!wasTop) return;
     const parent = top();
     if (parent) parent.inert = false;
-    if (trigger.isConnected && trigger.getClientRects().length && (!parent || parent.contains(trigger))) {
+    if (trigger?.isConnected && trigger.getClientRects?.().length && (!parent || parent.contains(trigger))) {
       trigger.focus({ preventScroll: true });
     } else if (parent) {
       focusable(parent)[0]?.focus();
     } else {
-      (trigger.closest('.menu')?.querySelector('.menu-trigger') ||
+      (trigger?.closest?.('.menu')?.querySelector('.menu-trigger') ||
         document.querySelector('.tree-row.active, .sidebar-tab.active'))?.focus({ preventScroll: true });
     }
   }
 
   document.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) {
-      event.stopPropagation();
-      return;
-    }
     const dialog = top();
-    if (!dialog || event.key !== 'Tab') return;
+    if (!dialog) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key !== 'Tab') return;
     const nodes = focusable(dialog);
     const edge = event.shiftKey ? nodes[0] : nodes.at(-1);
     if (document.activeElement === edge || !nodes.includes(document.activeElement)) {

@@ -3,6 +3,7 @@ const fs = require('node:fs/promises');
 const database = require('../database');
 const { DEFAULT_FOLDERS } = require('../document-types');
 const { assertRealPathWithinRoot } = require('./paths');
+const { normalizeName } = require('./names');
 
 const ISSUE_FOLDER_NAME = '问题跟踪';
 const ISSUE_DOCUMENTS = ['需求变更', '缺陷记录', '综合问题'];
@@ -10,12 +11,15 @@ const MEMORY_FOLDER_NAME = '项目记忆';
 const SHARED_MEMORY_DIR = '共享';
 
 async function initializeIssueDocuments(rootDir, categoryDir) {
+  await assertRealPathWithinRoot(rootDir, categoryDir);
   for (const name of ISSUE_DOCUMENTS) {
     const folder = path.join(categoryDir, name);
+    await assertRealPathWithinRoot(rootDir, folder);
     await fs.mkdir(folder, { recursive: true });
     await assertRealPathWithinRoot(rootDir, folder);
 
     const target = path.join(folder, `${name}.md`);
+    await assertRealPathWithinRoot(rootDir, target);
     try {
       await fs.writeFile(target, '', { encoding: 'utf8', flag: 'wx' });
     } catch (error) {
@@ -25,7 +29,9 @@ async function initializeIssueDocuments(rootDir, categoryDir) {
 }
 
 async function initializeMemoryDirectories(rootDir, categoryDir) {
+  await assertRealPathWithinRoot(rootDir, categoryDir);
   const sharedDir = path.join(categoryDir, SHARED_MEMORY_DIR);
+  await assertRealPathWithinRoot(rootDir, sharedDir);
   await fs.mkdir(sharedDir, { recursive: true });
   await assertRealPathWithinRoot(rootDir, sharedDir);
 }
@@ -40,6 +46,7 @@ async function initializeFolders(rootDir, folderNames = DEFAULT_FOLDERS) {
   const existed = [];
 
   await fs.mkdir(baseDir, { recursive: true });
+  await assertRealPathWithinRoot(baseDir, baseDir);
 
   let position = 0;
 
@@ -49,9 +56,10 @@ async function initializeFolders(rootDir, folderNames = DEFAULT_FOLDERS) {
 
     position += 1;
     const prefix = String(position).padStart(2, '0');
-    const safeName = path.basename(`${prefix}_${trimmed}`);
+    const safeName = normalizeName(`${prefix}_${trimmed}`, { field: '目录名称' });
 
     const target = path.join(baseDir, safeName);
+    await assertRealPathWithinRoot(baseDir, target);
     let alreadyExists = false;
     try {
       await fs.access(target);

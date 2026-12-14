@@ -12,16 +12,15 @@ function compareVersions(a, b) {
 }
 
 function nextVersion(version) {
-  const parts = version.split('.');
+  const nums = String(version).split('.').map(Number);
 
-  if (parts.length === 2) {
-    const next = Math.round((Number(version) + 0.1) * 10) / 10;
-    return next.toFixed(1);
+  if (nums.length === 2) {
+    const [major, minor] = nums;
+    return minor === 9 ? `${major + 1}.0` : `${major}.${minor + 1}`;
   }
 
-  const nextParts = parts.map(Number);
-  nextParts[nextParts.length - 1] += 1;
-  return nextParts.join('.');
+  nums[nums.length - 1] += 1;
+  return nums.join('.');
 }
 
 module.exports = { compareVersions, nextVersion };

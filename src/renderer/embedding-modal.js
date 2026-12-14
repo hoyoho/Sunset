@@ -14,6 +14,8 @@
 
   let deps = null;
   let busy = false;
+  let hasWorkspace = false;
+  let openSeq = 0;
 
   function showError(message) {
     errorEl.textContent = message;
@@ -26,6 +28,7 @@
   }
 
   function close() {
+    openSeq += 1;
     window.SunsetDialogs.close(modalEl);
     clearError();
   }
@@ -60,37 +63,49 @@
 
   function setBusy(nextBusy) {
     busy = nextBusy;
-    saveBtnEl.disabled = nextBusy;
+    saveBtnEl.disabled = nextBusy || !hasWorkspace;
     testBtnEl.disabled = nextBusy;
   }
 
   async function open() {
+    const seq = ++openSeq;
     clearError();
+    hasWorkspace = false;
     statusEl.textContent = '正在读取 Embedding 设置…';
     enabledEl.checked = false;
     endpointEl.value = '';
     modelEl.value = '';
     apiKeyEl.value = '';
+    apiKeyEl.placeholder = '本机 Ollama / llama-server 留空即可';
     timeoutEl.value = '4000';
+    saveBtnEl.disabled = true;
     updateEnabledText();
     window.SunsetDialogs.open(modalEl);
 
     try {
       const settings = await window.sunset.getEmbeddingSettings();
+      if (seq !== openSeq || modalEl.hidden) return;
+      hasWorkspace = Boolean(settings.hasWorkspace);
       enabledEl.checked = settings.enabled === true;
       endpointEl.value = settings.endpoint || 'http://127.0.0.1:11434/v1/embeddings';
       modelEl.value = settings.model || 'bge-m3';
-      apiKeyEl.value = settings.apiKey || '';
+      apiKeyEl.value = '';
+      apiKeyEl.placeholder = settings.hasApiKey
+        ? '已配置密钥（留空则保持不变）'
+        : '本机 Ollama / llama-server 留空即可';
       timeoutEl.value = String(settings.timeoutMs || 4000);
       updateEnabledText();
       renderStatus(settings);
-      saveBtnEl.disabled = !settings.hasWorkspace;
+      saveBtnEl.disabled = !hasWorkspace;
     } catch (error) {
+      if (seq !== openSeq || modalEl.hidden) return;
       statusEl.textContent = '读取设置失败';
       showError(deps.errorText(error));
     }
 
-    endpointEl.focus();
+    if (seq === openSeq && !modalEl.hidden) {
+      endpointEl.focus();
+    }
   }
 
   async function testConnection() {

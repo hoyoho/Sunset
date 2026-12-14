@@ -13,8 +13,7 @@ const {
   requireStateCapability,
 } = require('./access-policy');
 const { enqueueWrite } = require('./storage/write-queue');
-const { isOutsideRoot } = require('./storage/paths');
-const deleteProtection = require('./storage/delete-protection');
+const { isOutsideRoot, samePath } = require('./storage/paths');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
 const { diffLines } = require('./diff');
@@ -29,6 +28,16 @@ function createDocumentService(getRootDir, options = {}) {
       throw new Error('工作区未打开');
     }
     return root;
+  }
+
+  function assertMatchesActiveRoot(root) {
+    const active = getRootDir();
+    if (typeof active !== 'string' || !active) {
+      throw new Error('工作区未打开');
+    }
+    if (!samePath(root, active)) {
+      throw new Error('目标路径不属于当前活动工作区');
+    }
   }
 
   function folderOfFile(root, filePath) {
@@ -122,16 +131,27 @@ function createDocumentService(getRootDir, options = {}) {
     saveComments: async (rootDir, filePath, comments) => {
       const root = rootOf(rootDir);
       const folder = folderOfFile(root, filePath);
-      requireCapability(root, folder, 'comment');
+      const caps = requireCapability(root, folder, 'comment');
+      if (caps.versioned !== false) {
+        const scan = await files.scanFolder(root, folder);
+        const latest = scan.versions?.[0];
+        if (!latest) throw new Error('未找到文档版本');
+        const resolvedInput = path.isAbsolute(filePath)
+          ? filePath
+          : path.resolve(root, filePath);
+        if (!samePath(resolvedInput, latest.filePath)) {
+          throw new Error('仅最新版本支持修改评论');
+        }
+      }
       const status = await getFolderStatus(root, folder);
-      const caps = getCapabilities(root, folder, status);
+      const stateCaps = getCapabilities(root, folder, status);
       const existing = await files.readMarkdown(root, filePath);
       const oldCount = Array.isArray(existing.comments)
         ? existing.comments.length
         : 0;
       const newCount = Array.isArray(comments) ? comments.length : 0;
       const key = newCount > oldCount ? 'canAddComment' : 'canModifyComment';
-      if (!caps.state || caps.state[key] !== true) {
+      if (!stateCaps.state || stateCaps.state[key] !== true) {
         throw new Error('当前状态不可修改评论');
       }
       return files.saveComments(root, filePath, comments);
@@ -162,6 +182,11 @@ function createDocumentService(getRootDir, options = {}) {
 
     addMemoryEntryByFile: async (rootDir, filePath, fields) => {
       const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
+      const folder = folderOfFile(root, filePath);
+      if (getCapabilities(root, folder).typeId !== 'project-memory') {
+        throw new Error('当前文档不是项目记忆文档');
+      }
       const { category, document } = keyOfFile(root, filePath);
       const result = await workspace.patchEntry(category, document, {
         operation: 'insert',
@@ -172,6 +197,11 @@ function createDocumentService(getRootDir, options = {}) {
 
     updateMemoryEntryByFile: async (rootDir, filePath, entryId, fields) => {
       const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
+      const folder = folderOfFile(root, filePath);
+      if (getCapabilities(root, folder).typeId !== 'project-memory') {
+        throw new Error('当前文档不是项目记忆文档');
+      }
       const { category, document } = keyOfFile(root, filePath);
       const result = await workspace.patchEntry(category, document, {
         operation: 'update',
@@ -183,8 +213,13 @@ function createDocumentService(getRootDir, options = {}) {
 
     deleteMemoryEntryByFile: async (rootDir, filePath, entryId) => {
       const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
+      const folder = folderOfFile(root, filePath);
+      if (getCapabilities(root, folder).typeId !== 'project-memory') {
+        throw new Error('当前文档不是项目记忆文档');
+      }
       const { category, document } = keyOfFile(root, filePath);
-      // GUI 已经用 window.confirm 确认过，这里跳过主进程的二次确认弹框。
+      // GUI 已经用 SunsetConfirmModal 确认过，这里跳过主进程的二次确认弹框。
       const result = await workspace.patchEntry(
         category,
         document,
@@ -199,6 +234,7 @@ function createDocumentService(getRootDir, options = {}) {
 
     addStructuredEntryByFile: async (rootDir, filePath, typeId, fields) => {
       const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
       const folder = folderOfFile(root, filePath);
       const caps = getCapabilities(root, folder);
       if (caps.typeId !== typeId) {
@@ -218,6 +254,7 @@ function createDocumentService(getRootDir, options = {}) {
 
     deleteDirectory: async (rootDir, folderPath) => {
       const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
       const target = path.isAbsolute(folderPath)
         ? folderPath
         : path.resolve(root, folderPath);
@@ -236,12 +273,6 @@ function createDocumentService(getRootDir, options = {}) {
       const category = segments.slice(0, -1).join('/');
       return workspace.deleteDirectory(category, document);
     },
-
-    retryDelete: (rootDir, taskId) =>
-      deleteProtection.retryDelete(rootOf(rootDir), taskId),
-
-    cleanupTrash: (rootDir) =>
-      deleteProtection.cleanupTrash(rootOf(rootDir)),
 
     getDocumentState: (rootDir, folderPath) =>
       files.getDocumentState(rootOf(rootDir), folderPath),
@@ -276,8 +307,6 @@ function createDocumentService(getRootDir, options = {}) {
     'deleteMemoryEntryByFile',
     'addStructuredEntryByFile',
     'setDocumentState',
-    'retryDelete',
-    'cleanupTrash',
   ]) {
     const original = service[name];
     service[name] = (...args) =>

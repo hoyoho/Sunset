@@ -2436,11 +2436,19 @@ html[data-theme='warm'] {
   gap: 4px;
 }
 
-.memory-search-input {
+.memory-search-wrap {
   flex: 1;
   min-width: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.memory-search-input {
+  width: 100%;
+  min-width: 0;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 22px 0 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg);
@@ -2451,6 +2459,33 @@ html[data-theme='warm'] {
 
 .memory-search-input:focus {
   border-color: var(--accent);
+}
+
+.memory-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.memory-search-clear[hidden] {
+  display: none;
+}
+
+.memory-search-clear:hover {
+  color: var(--text);
+  background: var(--bg-hover);
 }
 
 .memory-icon-btn {
@@ -2475,54 +2510,76 @@ html[data-theme='warm'] {
   color: var(--accent);
 }
 
-.memory-pill-bar {
-  display: flex;
-  flex-wrap: wrap;
+.memory-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
 }
 
-.memory-filter-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.memory-type-bar {
-  flex: 1;
-}
-
-.memory-pill {
-  padding: 2px 7px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.4;
-  cursor: pointer;
-}
-
-.memory-pill:hover {
-  color: var(--text);
-  background: var(--bg-hover);
-}
-
-.memory-pill.active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.memory-status-select {
-  height: 22px;
+.memory-filter-select {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
   padding: 0 4px;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg);
   color: var(--text);
   font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+
+.memory-filter-select:hover {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+}
+
+.memory-filter-select:focus {
+  border-color: var(--accent);
+}
+
+.memory-filter-select.is-filtered {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.memory-active-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.memory-active-filters[hidden] {
+  display: none;
+}
+
+.memory-active-filters-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memory-reset-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 2px;
+  white-space: nowrap;
+}
+
+.memory-reset-btn:hover {
+  text-decoration: underline;
 }
 
 .memory-body {
@@ -2655,6 +2712,16 @@ html[data-theme='warm'] {
 .memory-badge.task-badge,
 .memory-badge.status-badge {
   background: var(--overlay-strong);
+  color: var(--text-muted);
+}
+
+.memory-badge.status-badge.status-superseded {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text-muted);
+}
+
+.memory-badge.status-badge.status-archived {
+  background: var(--overlay);
   color: var(--text-muted);
 }
 

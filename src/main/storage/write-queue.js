@@ -1,6 +1,6 @@
-const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { WRITE_TIMEOUT_MS } = require('../constants');
+const { pathKey } = require('./paths');
 
 const tails = new Map();
 const context = new AsyncLocalStorage();
@@ -39,6 +39,7 @@ function createTimeoutController(timeoutMs) {
   function resume() {
     if (settled || timer) return;
     if (remaining <= 0) {
+      timedOut = true;
       settled = true;
       rejectTimeout(timeoutError());
       return;
@@ -75,7 +76,7 @@ function enqueueWrite(rootDir, operation, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs)
     ? options.timeoutMs
     : WRITE_TIMEOUT_MS;
-  const key = path.resolve(String(rootDir || ''));
+  const key = pathKey(rootDir);
 
   // 同一 root 的嵌套写（例如 GUI 门面调用核心 workspace）直接在当前写操作内执行，
   // 否则内层会等待外层 tail，形成死锁。

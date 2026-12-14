@@ -21,7 +21,7 @@ function isMetaPath(rootDir, targetPath) {
   return relative
     .split(path.sep)
     .filter(Boolean)
-    .some((segment) => segment.toLowerCase() === META_DIR_NAME);
+    .some((segment) => segment.replace(/[. ]+$/, '').toLowerCase() === META_DIR_NAME);
 }
 
 function assertNotMetaPath(rootDir, targetPath) {
@@ -69,6 +69,19 @@ async function assertRealPathWithinRoot(rootDir, targetPath) {
       return real;
     } catch (error) {
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        try {
+          const stat = await fs.lstat(probe);
+          if (stat.isSymbolicLink()) {
+            throw new Error('路径不在当前目录内');
+          }
+        } catch (lstatError) {
+          if (
+            lstatError.code !== 'ENOENT' &&
+            lstatError.code !== 'ENOTDIR'
+          ) {
+            throw lstatError;
+          }
+        }
         const parent = path.dirname(probe);
         if (parent === probe) throw new Error('路径不在当前目录内');
         probe = parent;
@@ -88,6 +101,15 @@ function resolveMarkdownPath(rootDir, filePath) {
   return target;
 }
 
+function pathKey(targetPath) {
+  const resolved = path.resolve(String(targetPath || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function samePath(left, right) {
+  return pathKey(left) === pathKey(right);
+}
+
 module.exports = {
   META_DIR_NAME,
   isOutsideRoot,
@@ -96,4 +118,6 @@ module.exports = {
   assertRealPathWithinRoot,
   resolveWithinRoot,
   resolveMarkdownPath,
+  pathKey,
+  samePath,
 };

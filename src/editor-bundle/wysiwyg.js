@@ -550,6 +550,24 @@ export function createWysiwygEditor({
     insertHr: () => {
       const hr = editorSchema.nodes.horizontal_rule.create();
       const para = editorSchema.nodes.paragraph.create();
+      const { $from } = view.state.selection;
+      let tableDepth = -1;
+      for (let d = $from.depth; d > 0; d -= 1) {
+        if ($from.node(d).type === editorSchema.nodes.table) {
+          tableDepth = d;
+          break;
+        }
+      }
+      if (tableDepth > 0) {
+        const afterTable = $from.after(tableDepth);
+        const tr = view.state.tr.insert(afterTable, [hr, para]);
+        tr.setSelection(
+          TextSelection.near(tr.doc.resolve(Math.min(afterTable + hr.nodeSize + 1, tr.doc.content.size))),
+        );
+        view.dispatch(tr.scrollIntoView());
+        view.focus();
+        return;
+      }
       const tr = view.state.tr.replaceSelectionWith(hr);
       const posAfter = tr.selection.to;
       const $after = tr.doc.resolve(posAfter);

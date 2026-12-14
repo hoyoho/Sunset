@@ -10,12 +10,19 @@
   };
 
   const TYPE_FILTERS = [
-    { id: '', label: '全部' },
+    { id: '', label: '全部类型' },
     { id: 'constraint', label: '红线' },
     { id: 'pitfall', label: '踩坑' },
     { id: 'decision', label: '决策' },
     { id: 'fact', label: '事实' },
     { id: 'workflow', label: '流程' },
+  ];
+
+  const STATUS_OPTIONS = [
+    { value: 'active', label: '生效中' },
+    { value: 'superseded', label: '已取代' },
+    { value: 'archived', label: '已归档' },
+    { value: 'all', label: '全部状态' },
   ];
 
   function roleDisplay(role) {
@@ -59,12 +66,19 @@
 
     const header = el('div', 'memory-header');
     const searchRow = el('div', 'memory-search-row');
+    const searchWrap = el('div', 'memory-search-wrap');
     const searchInput = document.createElement('input');
     searchInput.className = 'memory-search-input';
     searchInput.type = 'text';
     searchInput.placeholder = '检索记忆（多词/中英）…';
     searchInput.autocomplete = 'off';
     searchInput.spellcheck = false;
+
+    const searchClearBtn = el('button', 'memory-search-clear', '×');
+    searchClearBtn.type = 'button';
+    searchClearBtn.title = '清空搜索';
+    searchClearBtn.hidden = true;
+    searchWrap.append(searchInput, searchClearBtn);
 
     const refreshBtn = el('button', 'memory-icon-btn', '刷新');
     refreshBtn.type = 'button';
@@ -74,64 +88,90 @@
     auditBtn.type = 'button';
     auditBtn.title = '查看重复/陈旧/缺失元数据体检报告';
 
-    searchRow.append(searchInput, refreshBtn, auditBtn);
+    searchRow.append(searchWrap, refreshBtn, auditBtn);
 
-    const roleBar = el('div', 'memory-pill-bar');
-    const filterRow = el('div', 'memory-filter-row');
-    const typeBar = el('div', 'memory-pill-bar memory-type-bar');
+    const filterGrid = el('div', 'memory-filter-grid');
+
+    const roleSelect = document.createElement('select');
+    roleSelect.className = 'memory-filter-select';
+    roleSelect.title = '按角色筛选';
+    roleSelect.setAttribute('aria-label', '角色筛选');
+
+    const typeSelect = document.createElement('select');
+    typeSelect.className = 'memory-filter-select';
+    typeSelect.title = '按类型筛选';
+    typeSelect.setAttribute('aria-label', '类型筛选');
+    for (const item of TYPE_FILTERS) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = item.label;
+      typeSelect.append(option);
+    }
+
     const statusSelect = document.createElement('select');
-    statusSelect.className = 'memory-status-select';
-    for (const opt of [
-      { value: 'active', label: '生效中' },
-      { value: 'all', label: '全部状态' },
-      { value: 'superseded', label: '已取代' },
-      { value: 'archived', label: '已归档' },
-    ]) {
+    statusSelect.className = 'memory-filter-select';
+    statusSelect.title = '按状态筛选';
+    statusSelect.setAttribute('aria-label', '状态筛选');
+    for (const opt of STATUS_OPTIONS) {
       const option = document.createElement('option');
       option.value = opt.value;
       option.textContent = opt.label;
       statusSelect.append(option);
     }
 
-    filterRow.append(typeBar, statusSelect);
-    header.append(searchRow, roleBar, filterRow);
+    filterGrid.append(roleSelect, typeSelect, statusSelect);
+
+    const activeFiltersBar = el('div', 'memory-active-filters');
+    activeFiltersBar.hidden = true;
+    const activeFiltersText = el('span', 'memory-active-filters-text');
+    const resetFiltersBtn = el('button', 'memory-reset-btn', '重置');
+    resetFiltersBtn.type = 'button';
+    resetFiltersBtn.title = '恢复默认筛选条件';
+    activeFiltersBar.append(activeFiltersText, resetFiltersBtn);
+
+    header.append(searchRow, filterGrid, activeFiltersBar);
 
     const body = el('div', 'memory-body');
     container.append(header, body);
 
-    function renderRolePills() {
-      roleBar.textContent = '';
+    function renderRoleSelect() {
       const roles = [''].concat(state.rolesAvailable || []);
+      roleSelect.replaceChildren();
       for (const r of roles) {
-        const btn = el(
-          'button',
-          `memory-pill${state.role === r ? ' active' : ''}`,
-          r === '' ? '全部角色' : roleDisplay(r)
-        );
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-          state.role = r;
-          refresh();
-        });
-        roleBar.append(btn);
+        const option = document.createElement('option');
+        option.value = r;
+        option.textContent = r === '' ? '全部角色' : roleDisplay(r);
+        roleSelect.append(option);
       }
+      if (!roles.includes(state.role)) {
+        state.role = '';
+      }
+      roleSelect.value = state.role;
+      roleSelect.classList.toggle('is-filtered', Boolean(state.role));
     }
 
-    function renderTypePills() {
-      typeBar.textContent = '';
-      for (const item of TYPE_FILTERS) {
-        const btn = el(
-          'button',
-          `memory-pill${state.type === item.id ? ' active' : ''}`,
-          item.label
-        );
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-          state.type = item.id;
-          refresh();
-        });
-        typeBar.append(btn);
+    function syncFilterControls() {
+      renderRoleSelect();
+      typeSelect.value = state.type;
+      typeSelect.classList.toggle('is-filtered', Boolean(state.type));
+      statusSelect.value = state.status;
+      statusSelect.classList.toggle('is-filtered', state.status !== 'active');
+      searchClearBtn.hidden = !state.query;
+
+      const activeParts = [];
+      if (state.role) activeParts.push(`角色:${roleDisplay(state.role)}`);
+      if (state.type) {
+        const found = TYPE_FILTERS.find((item) => item.id === state.type);
+        activeParts.push(`类型:${found ? found.label : state.type}`);
       }
+      if (state.status !== 'active') {
+        const found = STATUS_OPTIONS.find((item) => item.value === state.status);
+        activeParts.push(`状态:${found ? found.label : state.status}`);
+      }
+
+      activeFiltersBar.hidden = activeParts.length === 0;
+      activeFiltersText.textContent =
+        activeParts.length > 0 ? `筛选：${activeParts.join(' · ')}` : '';
     }
 
     function updateAuditButton() {
@@ -252,8 +292,14 @@
           badges.append(el('span', 'memory-badge type-decision', '语义召回'));
         }
         if (entry.status && entry.status !== 'active') {
+          const statusCls =
+            entry.status === 'superseded' ? 'status-superseded' : 'status-archived';
           badges.append(
-            el('span', 'memory-badge status-badge', entry.status === 'superseded' ? '已取代' : '已归档')
+            el(
+              'span',
+              `memory-badge status-badge ${statusCls}`,
+              entry.status === 'superseded' ? '已取代' : '已归档'
+            )
           );
         }
 
@@ -419,10 +465,11 @@
         staleSec.append(el('div', 'memory-muted-note', '无陈旧未命中条目'));
       } else {
         for (const item of staleEntries.slice(0, 15)) {
+          const reasonLabel = item.reason === 'never_used' ? '从未命中' : '超期未用';
           const link = el(
             'button',
             'memory-audit-link',
-            `[${roleDisplay(item.role)}] ${item.title}`
+            `[${roleDisplay(item.role)}] ${item.title}（${reasonLabel}）`
           );
           link.type = 'button';
           link.addEventListener('click', () => openEntryDocument(item.category, item.document));
@@ -448,8 +495,7 @@
     }
 
     function renderBody() {
-      renderRolePills();
-      renderTypePills();
+      syncFilterControls();
       updateAuditButton();
 
       if (!deps.getRootDirectory?.()) {
@@ -501,6 +547,11 @@
         if (seq !== state.requestSeq) return;
 
         state.rolesAvailable = searchRes.rolesAvailable || ['shared'];
+        if (state.role && !state.rolesAvailable.includes(state.role)) {
+          state.role = '';
+          await refresh();
+          return;
+        }
         state.entries = searchRes.entries || [];
         state.total = searchRes.total || 0;
         state.checkpoints = cpRes.checkpoints || [];
@@ -516,6 +567,7 @@
 
     searchInput.addEventListener('input', () => {
       state.query = searchInput.value;
+      searchClearBtn.hidden = !state.query;
       if (state.searchTimer) clearTimeout(state.searchTimer);
       state.searchTimer = setTimeout(() => {
         state.searchTimer = null;
@@ -523,8 +575,37 @@
       }, 180);
     });
 
+    searchClearBtn.addEventListener('click', () => {
+      if (state.searchTimer) {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = null;
+      }
+      state.query = '';
+      searchInput.value = '';
+      searchClearBtn.hidden = true;
+      searchInput.focus();
+      refresh();
+    });
+
+    roleSelect.addEventListener('change', () => {
+      state.role = roleSelect.value;
+      refresh();
+    });
+
+    typeSelect.addEventListener('change', () => {
+      state.type = typeSelect.value;
+      refresh();
+    });
+
     statusSelect.addEventListener('change', () => {
       state.status = statusSelect.value;
+      refresh();
+    });
+
+    resetFiltersBtn.addEventListener('click', () => {
+      state.role = '';
+      state.type = '';
+      state.status = 'active';
       refresh();
     });
 

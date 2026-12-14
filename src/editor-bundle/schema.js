@@ -247,6 +247,19 @@ const nodes = {
   ...baseTableNodes,
 };
 
+function sanitizeHref(href) {
+  const value = String(href ?? '').trim();
+  if (!value) return '#';
+  if (
+    value.startsWith('#') ||
+    value.startsWith('/') ||
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+  ) {
+    return value;
+  }
+  return /^(https?:|mailto:)/i.test(value) ? value : '#';
+}
+
 const marks = {
   link: {
     attrs: {
@@ -259,14 +272,14 @@ const marks = {
         tag: 'a[href]',
         getAttrs(dom) {
           return {
-            href: dom.getAttribute('href'),
+            href: sanitizeHref(dom.getAttribute('href')),
             title: dom.getAttribute('title'),
           };
         },
       },
     ],
     toDOM(node) {
-      return ['a', { href: node.attrs.href, title: node.attrs.title }, 0];
+      return ['a', { href: sanitizeHref(node.attrs.href), title: node.attrs.title }, 0];
     },
   },
 

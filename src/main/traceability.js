@@ -16,9 +16,20 @@ const REF_FIELDS_BY_TYPE = {
   'commit-record': ['requirement', 'bug', 'testCases', 'trace'],
 };
 
-function extractReferences(record) {
+const UPSTREAM_REF_FIELDS_BY_TYPE = {
+  'system-requirement': ['source'],
+  'allocated-requirement': ['parentSr', 'designTrace', 'dependency'],
+  'test-case': ['source'],
+  'commit-record': ['requirement', 'bug', 'testCases', 'trace'],
+};
+
+const DOWNSTREAM_REF_FIELDS_BY_TYPE = {
+  'system-requirement': ['trace'],
+};
+
+function extractFieldsRefs(record, fieldKeys) {
   const fields = record.fields || {};
-  const keys = REF_FIELDS_BY_TYPE[record.typeId] || Object.keys(fields);
+  const keys = fieldKeys || Object.keys(fields);
   const selfId = String(record.id || '').trim().toUpperCase();
   const refs = new Set();
 
@@ -32,6 +43,19 @@ function extractReferences(record) {
   }
 
   return [...refs];
+}
+
+function extractReferences(record) {
+  return extractFieldsRefs(record, REF_FIELDS_BY_TYPE[record.typeId]);
+}
+
+function extractUpstreamReferences(record) {
+  return extractFieldsRefs(record, UPSTREAM_REF_FIELDS_BY_TYPE[record.typeId]);
+}
+
+function extractDownstreamReferences(record) {
+  const keys = DOWNSTREAM_REF_FIELDS_BY_TYPE[record.typeId];
+  return keys ? extractFieldsRefs(record, keys) : [];
 }
 
 function summarizeRecord(record) {
@@ -54,16 +78,23 @@ function prefixOf(id) {
 function analyzeTraceability(records, options = {}) {
   const byId = new Map();
   const nodes = [];
+  const duplicates = [];
   const byType = {};
 
   for (const raw of Array.isArray(records) ? records : []) {
     const id = String(raw?.id ?? '').trim().toUpperCase();
-    if (!id || byId.has(id)) continue;
+    if (!id) continue;
+    if (byId.has(id)) {
+      duplicates.push(summarizeRecord({ ...raw, id }));
+      continue;
+    }
 
     const node = {
       ...raw,
       id,
       refs: extractReferences({ ...raw, id }),
+      upstreamRefs: extractUpstreamReferences({ ...raw, id }),
+      downstreamRefs: extractDownstreamReferences({ ...raw, id }),
     };
     byId.set(id, node);
     nodes.push(node);
@@ -71,10 +102,17 @@ function analyzeTraceability(records, options = {}) {
   }
 
   const referencedBy = new Map();
+  const addChildEdge = (parentId, childId) => {
+    if (!referencedBy.has(parentId)) referencedBy.set(parentId, []);
+    const list = referencedBy.get(parentId);
+    if (!list.includes(childId)) list.push(childId);
+  };
   for (const node of nodes) {
-    for (const targetId of node.refs) {
-      if (!referencedBy.has(targetId)) referencedBy.set(targetId, []);
-      referencedBy.get(targetId).push(node.id);
+    for (const targetId of node.upstreamRefs) {
+      addChildEdge(targetId, node.id);
+    }
+    for (const childId of node.downstreamRefs) {
+      addChildEdge(node.id, childId);
     }
   }
 
@@ -128,7 +166,7 @@ function analyzeTraceability(records, options = {}) {
 
   const brokenReferences = [];
   for (const node of nodes) {
-    for (const targetId of node.refs) {
+    for (const targetId of [...node.refs, ...node.downstreamRefs]) {
       if (!byId.has(targetId) && STRICT_ID_PREFIXES.has(prefixOf(targetId))) {
         brokenReferences.push({
           sourceId: node.id,
@@ -193,12 +231,14 @@ function analyzeTraceability(records, options = {}) {
       arTotal: arNodes.length,
       tcTotal: tcNodes.length,
       brokenReferenceCount: brokenReferences.length,
+      duplicateCount: duplicates.length,
     },
     orphans: {
       srWithoutAr,
       srWithoutTc,
     },
     brokenReferences,
+    ...(duplicates.length > 0 ? { duplicates } : {}),
   };
 }
 
