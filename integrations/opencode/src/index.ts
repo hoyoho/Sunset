@@ -16,6 +16,7 @@ import {
   injectPostCompactionContext,
   injectWritePulse,
   isCompactionSummaryMessage,
+  isEnrichedRecoveryMessage,
   parseCompactionSummary,
   textOfMessage,
 } from "./inject";
@@ -406,17 +407,23 @@ export default Plugin.define({
         });
         if (!response.ok) {
           await response.body?.cancel?.().catch(() => {});
-          markEndpointHealth(endpoint.url, false);
+          if (
+            response.status === 401 ||
+            response.status === 403 ||
+            response.status >= 500
+          ) {
+            markEndpointHealth(endpoint.url, false);
+          }
           return { ok: false, data: null };
         }
         const json = (await response.json().catch(() => null)) as Record<
           string,
           unknown
         > | null;
-        markEndpointHealth(endpoint.url, true);
         if (!json || json.error) return { ok: false, data: null };
         const result = json.result as Record<string, unknown> | undefined;
         if (result?.isError) return { ok: false, data: null };
+        markEndpointHealth(endpoint.url, true);
 
         const content = result?.content;
         if (Array.isArray(content) && content[0] && typeof content[0] === "object") {
@@ -521,11 +528,14 @@ export default Plugin.define({
 
     function getArchiveState(key: string): ArchiveState {
       let state = archiveStates.get(key);
-      if (!state) {
-        state = createArchiveState();
+      if (state) {
+        archiveStates.delete(key);
         archiveStates.set(key, state);
-        capMap(archiveStates, 50);
+        return state;
       }
+      state = createArchiveState();
+      archiveStates.set(key, state);
+      capMap(archiveStates, 50);
       return state;
     }
 
@@ -537,6 +547,19 @@ export default Plugin.define({
       if (!result.compactChunk && !result.rewound) return;
       const safeSession = sanitizeSessionId(key);
       enqueueArchive(key, async () => {
+        const fullRes = await callSunsetTool(
+          endpoint,
+          "archive_session",
+          {
+            sessionId: safeSession,
+            document: "transcript_full",
+            mode: result.mode,
+            format: "jsonl",
+            content: result.fullChunk,
+          },
+          3000
+        );
+        if (!fullRes.ok) return;
         await callSunsetTool(
           endpoint,
           "archive_session",
@@ -546,18 +569,6 @@ export default Plugin.define({
             mode: result.mode,
             format: "jsonl",
             content: result.compactChunk,
-          },
-          3000
-        );
-        await callSunsetTool(
-          endpoint,
-          "archive_session",
-          {
-            sessionId: safeSession,
-            document: "transcript_full",
-            mode: result.mode,
-            format: "jsonl",
-            content: result.fullChunk,
           },
           3000
         );
@@ -665,37 +676,40 @@ export default Plugin.define({
       return null;
     }
 
-    async function syncCheckpointAsync(
+    function syncCheckpointAsync(
       endpoint: ResolvedSunsetEndpoint,
       payload: Record<string, unknown>,
       fingerprint: string,
       sessionKey?: string,
       epoch?: number
-    ): Promise<void> {
+    ): void {
       inFlightSyncs.add(fingerprint);
-      try {
-        const { ok } = await callSunsetTool(
-          endpoint,
-          "save_checkpoint",
-          payload,
-          2500
-        );
-        if (ok) {
-          syncedSummaryHashes.add(fingerprint);
-          capSet(syncedSummaryHashes, 100);
-          if (sessionKey !== undefined && epoch !== undefined) {
-            const history = (sessionCompactionCheckpoints.get(sessionKey) || []).filter(
-              (item) => item.epoch !== epoch
-            );
-            history.push({ epoch, fingerprint, payload });
-            history.sort((a, b) => a.epoch - b.epoch);
-            sessionCompactionCheckpoints.set(sessionKey, history);
-            capMap(sessionCompactionCheckpoints, 50);
+      enqueueArchive(sessionKey || "default", async () => {
+        try {
+          const { ok } = await callSunsetTool(
+            endpoint,
+            "save_checkpoint",
+            payload,
+            2500
+          );
+          if (ok) {
+            syncedSummaryHashes.add(fingerprint);
+            capSet(syncedSummaryHashes, 100);
+            briefCache.delete(`${endpoint.url}|${defaultRole}`);
+            if (sessionKey !== undefined && epoch !== undefined) {
+              const history = (sessionCompactionCheckpoints.get(sessionKey) || []).filter(
+                (item) => item.epoch !== epoch
+              );
+              history.push({ epoch, fingerprint, payload });
+              history.sort((a, b) => a.epoch - b.epoch);
+              sessionCompactionCheckpoints.set(sessionKey, history);
+              capMap(sessionCompactionCheckpoints, 50);
+            }
           }
+        } finally {
+          inFlightSyncs.delete(fingerprint);
         }
-      } finally {
-        inFlightSyncs.delete(fingerprint);
-      }
+      });
     }
 
     const initialDir = resolveProjectDir(ctx);
@@ -812,21 +826,13 @@ export default Plugin.define({
         const force = pendingRecovery.has(key);
 
         // a) 捕获原始全文（在截断和折叠之前执行），并拿到各消息对应的精确行号
+        const archiveState = getArchiveState(key);
         const messageLines = archiveTurnsAsync(key, endpoint, messages);
 
-        // b) 执行确定性超长输出截断 & 按固定块折叠旧轮次（均直指 transcript_full 精确行号）
+        // b) 执行按固定块折叠旧轮次 & 确定性超长输出截断（均直指 transcript_full 精确行号）
         let prunedCount = 0;
         let foldedCount = 0;
         if (archiveEnabled) {
-          if (outputTruncateChars > 0) {
-            const pruneRes = pruneOversizedToolOutputs(messages, {
-              sessionId: safeSession,
-              thresholdChars: outputTruncateChars,
-              messageLines,
-            });
-            prunedCount = pruneRes.prunedCount;
-          }
-
           if (foldOldOutputsEnabled) {
             foldedCount = foldOldToolOutputs(messages, {
               sessionId: safeSession,
@@ -834,7 +840,18 @@ export default Plugin.define({
               chunkSize: foldChunkSize,
               isCompactionSummary: isCompactionSummaryMessage,
               messageLines,
+              toolCallLabels: archiveState.toolCallLabels,
             });
+          }
+
+          if (outputTruncateChars > 0) {
+            const pruneRes = pruneOversizedToolOutputs(messages, {
+              sessionId: safeSession,
+              thresholdChars: outputTruncateChars,
+              messageLines,
+              toolCallLabels: archiveState.toolCallLabels,
+            });
+            prunedCount = pruneRes.prunedCount;
           }
         }
 
@@ -846,7 +863,7 @@ export default Plugin.define({
             !syncedSummaryHashes.has(parsed.summaryFingerprint) &&
             !inFlightSyncs.has(parsed.summaryFingerprint)
           ) {
-            void syncCheckpointAsync(
+            syncCheckpointAsync(
               endpoint,
               {
                 role: defaultRole,
@@ -861,13 +878,17 @@ export default Plugin.define({
               },
               parsed.summaryFingerprint,
               key,
-              getArchiveState(key).epoch
+              archiveState.epoch
             );
           }
         }
 
         const cachedBrief = briefCache.get(`${endpoint.url}|${defaultRole}`)?.brief;
-        const postNotice =
+        const customDirective =
+          typeof options.directive === "string" && options.directive.trim()
+            ? options.directive.trim()
+            : "";
+        let postNotice =
           autoBriefEnabled && cachedBrief
             ? formatContextBriefNotice(cachedBrief, {
                 tag: RECOVERY_TAG,
@@ -875,6 +896,9 @@ export default Plugin.define({
                 isRecovery: true,
               })
             : buildFallbackPostNotice(options, archiveRef);
+        if (autoBriefEnabled && cachedBrief && customDirective) {
+          postNotice = `${postNotice}\n\n> 自定义恢复指令：${customDirective}`;
+        }
 
         const recovered = injectPostCompactionContext(messages, {
           force,
@@ -887,7 +911,8 @@ export default Plugin.define({
             .some(
               (msg) =>
                 isCompactionSummaryMessage(msg) &&
-                textOfMessage(msg).includes(RECOVERY_TAG)
+                (textOfMessage(msg).includes(postNotice) ||
+                  isEnrichedRecoveryMessage(textOfMessage(msg)))
             );
         if (force && (recovered || summaryAlreadyTagged)) {
           pendingRecovery.delete(key);
@@ -1013,7 +1038,10 @@ export default Plugin.define({
       return "";
     };
 
-    const scheduleSessionEventSync = (sid: string, kind: "idle" | "update"): void => {
+    const scheduleSessionEventSync = (
+      sid: string,
+      kind: "idle" | "revert" | "update"
+    ): void => {
       const prevTimer = pendingEventTimers.get(sid);
       if (prevTimer) clearTimeout(prevTimer);
       const timer = setTimeout(() => {
@@ -1028,7 +1056,12 @@ export default Plugin.define({
             if (!fetched) return;
 
             if (fetched.isModelContext) {
-              archiveTurnsAsync(sid, sessionCtx.endpoint, fetched.messages, true);
+              archiveTurnsAsync(
+                sid,
+                sessionCtx.endpoint,
+                fetched.messages,
+                kind === "revert"
+              );
             } else if (kind === "idle" && fetched.messages.length > 0) {
               const lastMsg = fetched.messages[fetched.messages.length - 1];
               const res = collectTrailingAssistantTurn(lastMsg, getArchiveState(sid));
@@ -1066,11 +1099,13 @@ export default Plugin.define({
         const isIdle =
           evType === "session.idle" ||
           (evType === "session.status" && statusStr === "idle");
-        const isUpdate =
-          evType === "session.updated" ||
+        const isRevert =
           evType === "session.reverted" ||
           evType === "session.rewound" ||
-          evType === "message.removed" ||
+          evType === "message.removed";
+        const isUpdate =
+          isRevert ||
+          evType === "session.updated" ||
           evType === "session.diff";
 
         if (!isIdle && !isUpdate) return;
@@ -1078,9 +1113,36 @@ export default Plugin.define({
 
         const sid = extractEventSessionId(props, ev);
         if (!sid || sid === "default") return;
-        scheduleSessionEventSync(sid, isIdle ? "idle" : "update");
+        scheduleSessionEventSync(
+          sid,
+          isIdle ? "idle" : isRevert ? "revert" : "update"
+        );
       } catch {
         // event handler 容错
+      }
+    };
+
+    const eventTeardowns: Array<() => void> = [];
+    const registerTeardown = (handle: unknown): void => {
+      if (typeof handle === "function") {
+        eventTeardowns.push(() => {
+          try {
+            (handle as () => void)();
+          } catch {
+            // ignore teardown error
+          }
+        });
+      } else {
+        const rec = asRecord(handle);
+        if (rec && typeof rec.unsubscribe === "function") {
+          eventTeardowns.push(() => {
+            try {
+              (rec.unsubscribe as () => void)();
+            } catch {
+              // ignore teardown error
+            }
+          });
+        }
       }
     };
 
@@ -1117,6 +1179,7 @@ export default Plugin.define({
               });
             }
           }
+          registerTeardown(sub);
 
           const stream = isAsyncIterable(sub)
             ? sub
@@ -1125,15 +1188,26 @@ export default Plugin.define({
               : null;
 
           if (stream) {
+            const retFn = asRecord(stream)?.return;
+            if (typeof retFn === "function") {
+              eventTeardowns.push(() => {
+                try {
+                  void Promise.resolve((retFn as () => unknown).call(stream)).catch(() => {});
+                } catch {
+                  // ignore teardown error
+                }
+              });
+            }
             for await (const ev of stream) {
               if (abortController.signal.aborted) break;
               handleRuntimeEvent(ev);
             }
           } else if (!usedCallback && sub === undefined) {
             try {
-              subscribeFn.call(eventBus, (rawEv: unknown) => {
+              const cbHandle = subscribeFn.call(eventBus, (rawEv: unknown) => {
                 handleRuntimeEvent(rawEv);
               });
+              registerTeardown(cbHandle);
             } catch {
               // 忽略不支持回调模式的宿主版本
             }
@@ -1150,6 +1224,9 @@ export default Plugin.define({
         clearTimeout(timer);
       }
       pendingEventTimers.clear();
+      while (eventTeardowns.length > 0) {
+        eventTeardowns.pop()?.();
+      }
     };
   },
 });

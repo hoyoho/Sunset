@@ -2,8 +2,10 @@ export const RECOVERY_TAG = "[SUNSET_MEMORY_RECOVERY]";
 export const COLD_START_TAG = "[SUNSET_MEMORY_INIT]";
 export const WRITE_PULSE_TAG = "[SUNSET_MEMORY_SYNC]";
 
+const COMPACTION_DIRECTIVE_HEADER = "【必须原样保留在压缩摘要的最开头】";
+
 export const DEFAULT_COMPACTION_DIRECTIVE = [
-  "【必须原样保留在压缩摘要的最开头】",
+  COMPACTION_DIRECTIVE_HEADER,
   `${RECOVERY_TAG} 会话上下文已压缩。如果压缩后尚未调用 Sunset 的 \`get_context_brief\`，请在执行任何修改或判断前先以当前角色调用它恢复项目红线、踩坑记录与 checkpoint。`,
 ].join("\n");
 
@@ -62,6 +64,56 @@ function hasInjectedTag(text: string, tag: string): boolean {
   return new RegExp(`(?:^|\\n)\\s*${escaped}(?:\\s|$)`).test(text);
 }
 
+export function isEnrichedRecoveryMessage(text: string): boolean {
+  if (!text) return false;
+  return (
+    text.includes("插件自动注入的 Sunset") ||
+    text.includes("工作现场已自动镜像至 Sunset") ||
+    text.includes("会话归档（JSONL")
+  );
+}
+
+function stripBareCompactionDirective(text: string, tag: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (trimmed === COMPACTION_DIRECTIVE_HEADER) return false;
+      if (trimmed.startsWith(tag) && !isEnrichedRecoveryMessage(trimmed)) {
+        return false;
+      }
+      return true;
+    })
+    .join("\n")
+    .trim();
+}
+
+function replaceBareDirectiveAndAppend(
+  message: unknown,
+  tag: string,
+  notice: string
+): boolean {
+  if (!message || typeof message !== "object") return false;
+  const record = message as Record<string, unknown>;
+  if (Array.isArray(record.content)) {
+    for (const part of record.content) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      if (typeof p.text === "string" && p.text.includes(tag)) {
+        p.text = stripBareCompactionDirective(p.text, tag);
+      }
+    }
+    record.content.push({ type: "text", text: notice });
+    return true;
+  }
+  if (typeof record.content === "string") {
+    const cleaned = stripBareCompactionDirective(record.content, tag);
+    record.content = cleaned ? `${cleaned}\n\n${notice}` : notice;
+    return true;
+  }
+  return false;
+}
+
 /**
  * 判断一条消息是否是 OpenCode V2 压缩生成的上下文摘要消息。
  */
@@ -72,15 +124,21 @@ export function isCompactionSummaryMessage(message: unknown): boolean {
   if (!text) return false;
   if (
     (text.includes("## Objective") && text.includes("## Work State")) ||
-    (text.includes("## Important Context") && text.includes("## Next Move"))
+    (text.includes("## Important Context") && text.includes("## Next Move")) ||
+    text.includes("<conversation-checkpoint>")
   ) {
     return true;
   }
-  if (record.role === "user") return false;
+  if (record.role === "user" || /<details\b/i.test(text)) return false;
   return /<summary>[\s\S]*?<\/summary>/i.test(text);
 }
 
-function extractMarkdownSection(text: string, heading: string, level: 2 | 3): string {
+function extractMarkdownSection(
+  text: string,
+  heading: string,
+  level: 2 | 3,
+  maxChars = 1800
+): string {
   const hashes = "#".repeat(level);
   const stopPattern = level === 3 ? "(?:^###?\\s|(?![\\s\\S]))" : "(?:^##\\s|(?![\\s\\S]))";
   const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -94,7 +152,10 @@ function extractMarkdownSection(text: string, heading: string, level: 2 | 3): st
   if (!body || /^-\s*\(none\)$|^\(none\)$|^1\.\s*\(none\)$/i.test(body)) {
     return "";
   }
-  return body.slice(0, 600);
+  if (body.length <= maxChars) return body;
+  const suffix = "\n…（已截断，完整内容见会话归档）";
+  const keep = Math.max(100, maxChars - suffix.length);
+  return `${body.slice(0, keep).trimEnd()}${suffix}`;
 }
 
 function simpleHash(text: string): string {
@@ -149,24 +210,64 @@ export function parseCompactionSummary(
 export function countToolsSinceLastMemoryWrite(messages: unknown[]): number {
   if (!Array.isArray(messages)) return 0;
   let count = 0;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
+  const writeCallIds = new Set<string>();
+  const callIdOf = (p: Record<string, unknown>): string => {
+    for (const key of ["id", "toolCallId", "tool_use_id"]) {
+      const val = p[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return "";
+  };
+  const isMemoryWriteName = (rawName: unknown): boolean => {
+    const lower = String(rawName ?? "").toLowerCase();
+    return lower.includes("save_memory") || lower.includes("save_checkpoint");
+  };
+  const isExecuteMemoryWrite = (part: Record<string, unknown>): boolean => {
+    const rawName = String(part.toolName ?? part.name ?? "").trim().toLowerCase();
+    if (rawName !== "execute") return false;
+    const argVal = part.input !== undefined ? part.input : part.args;
+    if (!argVal || typeof argVal !== "object" || Array.isArray(argVal)) return false;
+    const code = (argVal as Record<string, unknown>).code;
+    return (
+      typeof code === "string" &&
+      /\btools\.[A-Za-z0-9_-]+\.(?:save_memory|save_checkpoint)\b/i.test(code)
+    );
+  };
+
+  for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
-    const content = (msg as Record<string, unknown>).content;
-    if (!Array.isArray(content)) continue;
-    for (let j = content.length - 1; j >= 0; j -= 1) {
-      const part = content[j];
+    const m = msg as Record<string, unknown>;
+    const content = m.content;
+    if (!Array.isArray(content)) {
+      if (m.role === "tool") {
+        const callId = callIdOf(m);
+        if (isMemoryWriteName(m.name) || (callId && writeCallIds.has(callId))) {
+          count = 0;
+        } else {
+          count += 1;
+        }
+      }
+      continue;
+    }
+    for (const part of content) {
       if (!part || typeof part !== "object") continue;
       const p = part as Record<string, unknown>;
-      const name = String(p.toolName ?? p.name ?? "").toLowerCase();
-      if (
-        (p.type === "tool-call" || p.type === "tool-result") &&
-        (name.includes("save_memory") || name.includes("save_checkpoint"))
-      ) {
-        return count;
-      }
-      if (p.type === "tool-result") {
-        count += 1;
+      const pType = String(p.type ?? "").toLowerCase();
+      const isCall =
+        pType === "tool-call" || pType === "tool_use" || pType === "tool-use";
+      const isResult = pType === "tool-result" || pType === "tool_result";
+      const callId = callIdOf(p);
+      if (isCall) {
+        if (isMemoryWriteName(p.toolName ?? p.name) || isExecuteMemoryWrite(p)) {
+          if (callId) writeCallIds.add(callId);
+          count = 0;
+        }
+      } else if (isResult) {
+        if (isMemoryWriteName(p.toolName ?? p.name) || (callId && writeCallIds.has(callId))) {
+          count = 0;
+        } else {
+          count += 1;
+        }
       }
     }
   }
@@ -251,7 +352,16 @@ export function injectPostCompactionContext(
   for (let i = 0; i < scanLimit; i += 1) {
     const msg = messages[i];
     if (!isCompactionSummaryMessage(msg)) continue;
-    if (hasInjectedTag(textOfMessage(msg), tag)) return false;
+    const existing = textOfMessage(msg);
+    if (existing.includes(notice) || isEnrichedRecoveryMessage(existing)) {
+      return false;
+    }
+    if (hasInjectedTag(existing, tag)) {
+      if (existing.includes("会话上下文已压缩。")) {
+        return replaceBareDirectiveAndAppend(msg, tag, notice);
+      }
+      return false;
+    }
     return appendTextToMessage(msg, notice);
   }
 

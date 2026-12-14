@@ -51,7 +51,6 @@
       status: 'active',
       mode: 'list', // 'list' | 'audit'
       checkpointsOpen: true,
-      loading: false,
       rolesAvailable: ['shared'],
       entries: [],
       total: 0,
@@ -229,13 +228,22 @@
         clearBtn.title = '清除该工作现场';
         clearBtn.addEventListener('click', async (event) => {
           event.stopPropagation();
+          const roleLabel = `${roleDisplay(cp.role)} / ${cp.taskKey || 'default'}`;
+          const confirmed = window.SunsetConfirmModal?.confirm
+            ? await window.SunsetConfirmModal.confirm({
+                title: '清除工作现场',
+                message: `确定要清除「${roleLabel}」的 Checkpoint 吗？`,
+                detail: cp.goal ? `目标：${cp.goal}` : '',
+              })
+            : window.confirm(`确定要清除「${roleLabel}」的 Checkpoint 吗？`);
+          if (!confirmed) return;
           try {
             await window.sunset.memorySaveCheckpoint({
               role: cp.role,
               taskKey: cp.taskKey,
               clear: true,
             });
-            deps.showToast?.(`已清除 ${roleDisplay(cp.role)} / ${cp.taskKey} 的工作现场`);
+            deps.showToast?.(`已清除 ${roleLabel} 的工作现场`);
             refresh();
           } catch (error) {
             deps.showToast?.(`清除失败：${deps.errorText?.(error) || error.message}`);
@@ -246,9 +254,11 @@
         card.append(top);
 
         if (cp.goal) card.append(el('div', 'memory-cp-line', `目标：${cp.goal}`));
+        if (cp.completed) card.append(el('div', 'memory-cp-line', `已完成：${cp.completed}`));
         if (cp.currentState) card.append(el('div', 'memory-cp-line', `状态：${cp.currentState}`));
         if (cp.nextSteps) card.append(el('div', 'memory-cp-line', `下一步：${cp.nextSteps}`));
         if (cp.blockers) card.append(el('div', 'memory-cp-line blocker', `阻塞：${cp.blockers}`));
+        if (cp.openFiles) card.append(el('div', 'memory-cp-line', `关注文件：${cp.openFiles}`));
         if (cp.archiveRef) {
           const archiveRow = el('div', 'memory-cp-archive-row');
           const archiveBtn = el(
@@ -367,6 +377,8 @@
         const foot = el('div', 'memory-card-foot');
         const parts = [];
         if (entry.scope) parts.push(`@${entry.scope}`);
+        if (entry.source) parts.push(`来源:${entry.source}`);
+        if (entry.supersededBy) parts.push(`被 ${entry.supersededBy} 取代`);
         parts.push(entry.document);
         if (Array.isArray(entry.tags) && entry.tags.length > 0) {
           parts.push(`#${entry.tags.slice(0, 3).join(' #')}`);
@@ -548,7 +560,6 @@
       }
 
       const seq = ++state.requestSeq;
-      state.loading = true;
       try {
         const searchArgs = {
           query: state.query,
@@ -561,11 +572,16 @@
         if (state.type) {
           searchArgs.type = state.type;
         }
+        const cpArgs = state.role
+          ? { all: true, role: state.role, limit: 30 }
+          : { all: true, limit: 30 };
 
         const [searchRes, cpRes, auditRes] = await Promise.all([
           window.sunset.memorySearch(searchArgs),
-          window.sunset.memoryCheckpoints({ all: true, limit: 30 }),
-          window.sunset.memoryAudit(state.role ? { role: state.role } : {}),
+          window.sunset.memoryCheckpoints(cpArgs),
+          state.mode === 'audit'
+            ? window.sunset.memoryAudit(state.role ? { role: state.role } : {})
+            : Promise.resolve(state.audit),
         ]);
 
         if (seq !== state.requestSeq) return;
@@ -579,13 +595,13 @@
         state.entries = searchRes.entries || [];
         state.total = searchRes.total || 0;
         state.checkpoints = cpRes.checkpoints || [];
-        state.audit = auditRes || null;
+        if (state.mode === 'audit') {
+          state.audit = auditRes || null;
+        }
         renderBody();
       } catch (error) {
         if (seq !== state.requestSeq) return;
         renderEmpty(`加载记忆失败：${deps.errorText?.(error) || error.message}`);
-      } finally {
-        if (seq === state.requestSeq) state.loading = false;
       }
     }
 
@@ -627,6 +643,13 @@
     });
 
     resetFiltersBtn.addEventListener('click', () => {
+      if (state.searchTimer) {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = null;
+      }
+      state.query = '';
+      searchInput.value = '';
+      searchClearBtn.hidden = true;
       state.role = '';
       state.type = '';
       state.status = 'active';
@@ -636,7 +659,11 @@
     refreshBtn.addEventListener('click', () => refresh());
     auditBtn.addEventListener('click', () => {
       state.mode = state.mode === 'audit' ? 'list' : 'audit';
-      renderBody();
+      if (state.mode === 'audit') {
+        refresh();
+      } else {
+        renderBody();
+      }
     });
 
     renderBody();

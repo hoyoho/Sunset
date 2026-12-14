@@ -624,3 +624,147 @@ test('本地语义概念匹配不误召回短子串且 audit_memory 拦截越界
     audit.sourceMissing.some((item) => item.title === '越界路径证据校验')
   );
 });
+
+test('审阅回归：checkpoint 参数校验、save_memory tags 数组与 supersedes 不自阻、brief scoped/archived 语义', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  async function callExpectError(name, args = {}) {
+    const response = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert.equal(response.result.isError, true);
+    return JSON.parse(response.result.content[0].text);
+  }
+
+  // 1. save_checkpoint 拒绝未知参数（如 progress/notes）与全空新建
+  const unknownCp = await callExpectError('save_checkpoint', {
+    role: 'DEV',
+    progress: 'done',
+    notes: 'none',
+  });
+  assert.match(unknownCp.message, /未知参数/);
+
+  const emptyCp = await callExpectError('save_checkpoint', { role: 'DEV' });
+  assert.match(emptyCp.message, /至少需要提供一个内容字段/);
+
+  const blankNewCp = await callExpectError('save_checkpoint', { role: 'DEV', goal: '   ' });
+  assert.match(blankNewCp.message, /不能全部为空/);
+
+  // 正常写入后，允许通过 blockers: "" 清空单个旧字段
+  await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 't1',
+    goal: '修复编译失败',
+    blockers: '等待 CI 凭据',
+  });
+  const { data: updatedCp } = await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 't1',
+    blockers: '',
+  });
+  assert.equal(updatedCp.checkpoint.goal, '修复编译失败');
+  assert.equal(updatedCp.checkpoint.blockers, '');
+
+  // 2. save_memory 支持 tags 数组，且 supersedes 相同标题不自阻（含跨文档及同文档）
+  const { data: firstMem } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'src/main/mcp',
+    title: 'MCP 鉴权令牌生成时机',
+    content: '旧结论：仅保存后生成令牌。',
+    tags: ['mcp', 'authToken', 'mcp'],
+  });
+  assert.equal(firstMem.status, 'inserted');
+
+  const { data: replacementMem } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'src/main/mcp',
+    title: 'MCP 鉴权令牌生成时机',
+    content: '新结论：切换到非本机 IP 时即预览生成令牌，保存即落库。',
+    tags: ['mcp', 'preview-token'],
+    supersedes: firstMem.entry.id,
+  });
+  assert.equal(replacementMem.status, 'inserted');
+  assert.equal(replacementMem.superseded[0].status, 'superseded');
+
+  // 插入已被 supersede 的相似标题不再误报相似阻断
+  const { data: archivedMem } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'src/main/mcp',
+    title: '已归档约束样本',
+    content: '仅用于测试 archived 过滤。',
+    status: 'archived',
+  });
+  assert.equal(archivedMem.status, 'inserted');
+
+  await ctx.call('save_memory', {
+    role: 'ARCH',
+    type: 'constraint',
+    scope: 'other/module',
+    title: '无关模块约束',
+    content: '属于 other/module。',
+  });
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'other/module',
+    title: '无关模块决策',
+    content: '属于 other/module。',
+  });
+
+  // 3. get_context_brief: includeSuperseded=true 仍排除 archived，且带出 status/supersededBy；
+  //    仅传 scope 不传 task 时有效按 scope 过滤（不放行其他角色红线与无关模块决策）
+  const { data: brief } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    scope: 'src/main/mcp',
+    includeSuperseded: true,
+  });
+  assert.equal(brief.retrievalMode, 'local-hybrid');
+  const allReturned = [...brief.constraints, ...brief.pitfalls, ...brief.relevant];
+  assert.ok(allReturned.every((item) => item.status !== 'archived'));
+  const oldReturned = allReturned.find((item) => item.id === firstMem.entry.id);
+  assert.ok(oldReturned);
+  assert.equal(oldReturned.status, 'superseded');
+  assert.equal(oldReturned.supersededBy, replacementMem.entry.id);
+  assert.equal(
+    allReturned.some((item) => item.title === '无关模块约束' || item.title === '无关模块决策'),
+    false
+  );
+
+  // 空 task/scope 时 retrievalMode 准确报 lexical-only
+  const { data: bareBrief } = await ctx.call('get_context_brief', { role: 'DEV' });
+  assert.equal(bareBrief.retrievalMode, 'lexical-only');
+
+  // 4. searchMemory recordHits: false 不增加 hitCount；默认 recordHits: true 则会记录命中
+  const firstNoHit = await ctx.workspace.searchMemory({
+    query: '预览生成令牌',
+    recordHits: false,
+  });
+  const baselineHits = firstNoHit.entries.find(
+    (entry) => entry.id === replacementMem.entry.id
+  )?.hitCount;
+  const secondNoHit = await ctx.workspace.searchMemory({
+    query: '预览生成令牌',
+    recordHits: false,
+  });
+  const hitTarget = secondNoHit.entries.find(
+    (entry) => entry.id === replacementMem.entry.id
+  );
+  assert.ok(firstNoHit.total >= 1 && hitTarget);
+  assert.equal(hitTarget.hitCount, baselineHits);
+
+  await ctx.call('search_memory', { query: '预览生成令牌' });
+  const afterRecorded = await ctx.workspace.searchMemory({
+    query: '预览生成令牌',
+    recordHits: false,
+  });
+  const afterTarget = afterRecorded.entries.find(
+    (entry) => entry.id === replacementMem.entry.id
+  );
+  assert.equal(afterTarget.hitCount, baselineHits + 1);
+});

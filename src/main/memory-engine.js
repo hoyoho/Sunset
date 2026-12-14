@@ -557,6 +557,8 @@ function compactBriefItem(entry, maxContentChars = 600) {
   if (entry.scope) item.scope = entry.scope;
   if (entry.source) item.source = entry.source;
   if (entry.pinned) item.pinned = true;
+  if (entry.status && entry.status !== 'active') item.status = entry.status;
+  if (entry.supersededBy) item.supersededBy = entry.supersededBy;
   if (entry.tags.length > 0) item.tags = entry.tags;
   if (truncated) item.truncated = true;
   return item;
@@ -616,6 +618,7 @@ function buildContextBrief(entries, checkpoints, options = {}) {
 
   // Filter candidate entries
   const eligible = entries.filter((entry) => {
+    if (entry.status === 'archived') return false;
     if (!includeSuperseded && entry.status !== 'active') return false;
     if (allowedRoles) return allowedRoles.has(entry.role);
     if (!includeOtherRoles) {
@@ -626,7 +629,8 @@ function buildContextBrief(entries, checkpoints, options = {}) {
 
   const tokens = tokenizeQuery(task);
   const hasTask = Boolean(task.trim());
-  const hasSemanticIntent = Boolean(task.trim() || scope.trim());
+  const hasScope = Boolean(scope.trim());
+  const hasSemanticIntent = Boolean(hasTask || hasScope);
   const scoredAll = eligible.map((entry) => {
     const res = scoreMemoryEntry(entry, { query: task, tokens, roleKey, scope });
     const semanticSim = semanticScores ? Number(semanticScores.get(entry.id) || 0) : 0;
@@ -639,7 +643,7 @@ function buildContextBrief(entries, checkpoints, options = {}) {
     );
     return {
       entry,
-      queryMatched: hasTask ? (res.matched || semanticMatched) : true,
+      queryMatched: hasTask ? (res.matched || semanticMatched) : (!hasScope || semanticMatched),
       scopeMatched: baseRes.scopeMatched,
       score,
     };
@@ -765,7 +769,7 @@ function extractSourceFilePaths(sourceText) {
       .replace(/#L?\d+(?:-L?\d+)?$/i, '')
       .replace(/:\d+(?::\d+)?$/, '')
       .trim();
-    if (!cleaned) continue;
+    if (!cleaned || /[\s\u4e00-\u9fff]/.test(cleaned)) continue;
     // 只把明确的绝对路径或带路径分隔符/常见源码后缀的视为文件证据
     const looksLikePath =
       cleaned.startsWith('/') ||
@@ -784,10 +788,18 @@ function extractSourceFilePaths(sourceText) {
 function findGlobalSimilarMemories(entries, draft = {}, options = {}) {
   const {
     excludeId = '',
+    excludeIds = [],
     titleThreshold = 0.6,
     tokenThreshold = 0.58,
     limit = 3,
   } = options;
+
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean)
+  );
+  if (excludeId) excludeSet.add(String(excludeId).trim());
 
   const draftTitle = String(draft.title ?? '').trim();
   const draftContent = String(draft.content ?? '').trim();
@@ -798,7 +810,7 @@ function findGlobalSimilarMemories(entries, draft = {}, options = {}) {
 
   for (const entry of entries) {
     if (entry.status !== 'active') continue;
-    if (excludeId && entry.id === excludeId) continue;
+    if (excludeSet.has(entry.id)) continue;
 
     const tScore = titleSimilarity(draftTitle, entry.title);
     let score = tScore;
@@ -1045,6 +1057,8 @@ function auditMemoryEntries(entries, options = {}) {
       id: entry.id,
       role: entry.role,
       title: entry.title,
+      category: entry.category,
+      document: entry.document,
       supersededBy: entry.supersededBy,
       replacementExists: entry.supersededBy ? entryById.has(entry.supersededBy) : false,
     }));

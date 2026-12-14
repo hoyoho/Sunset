@@ -149,6 +149,20 @@ test('OpenCode 插件可编译为单文件并支持全局/工程安装、幂等�
     const projRes = await installPlugin({ mode: 'project', projectDir });
     assert.equal(projRes.packageRef, './.opencode/plugins/sunset-memory-compaction');
     assert.equal(fs.existsSync(path.join(projectDir, 'opencode.jsonc')), true);
+
+    // 工程配置位于 .opencode/opencode.jsonc 时能直接复用而不重复生成根目录配置
+    const nestedProj = path.join(tmpRoot, 'nested-repo');
+    const nestedCfgDir = path.join(nestedProj, '.opencode');
+    fs.mkdirSync(nestedCfgDir, { recursive: true });
+    const nestedCfgPath = path.join(nestedCfgDir, 'opencode.jsonc');
+    fs.writeFileSync(nestedCfgPath, '{\n  "plugins": []\n}\n', 'utf8');
+    const nestedRes = await installPlugin({ mode: 'project', projectDir: nestedProj });
+    assert.equal(nestedRes.configPath, nestedCfgPath);
+    assert.equal(fs.existsSync(path.join(nestedProj, 'opencode.jsonc')), false);
+
+    // 参数校验：非法 --url 和空 --pulse-interval 直接拦截
+    assert.throws(() => parseArgs(['--url', 'ftp://bad.host']), /仅支持 http/);
+    assert.throws(() => parseArgs(['--pulse-interval', '']), /非负整数/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

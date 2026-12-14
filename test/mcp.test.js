@@ -694,4 +694,39 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
   assert.equal(statusRes.status, 'editable');
   assert.ok(statusRes.createdAt);
   assert.ok(statusRes.updatedAt);
+
+  // read_source 若误将子目录放进 document（包含 /），返回 INVALID_DOCUMENT_PATH 及精准拆分建议
+  const badPathReply = await ctx.service.dispatch({
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'read_source',
+      arguments: {
+        category: '13_会话历史',
+        document: 'mcp-jsonl-1/transcript',
+      },
+    },
+  });
+  assert.equal(badPathReply.result.isError, true);
+  const badPayload = JSON.parse(badPathReply.result.content[0].text);
+  assert.equal(badPayload.code, 'INVALID_DOCUMENT_PATH');
+  assert.deepEqual(badPayload.recovery, {
+    category: '13_会话历史/mcp-jsonl-1',
+    document: 'transcript',
+  });
+
+  // tools/list 针对 13_会话历史 应包含 archive_session，传非法 category 应返回 -32602
+  const sessionToolsRes = await ctx.service.dispatch({
+    id: 3,
+    method: 'tools/list',
+    params: { category: '13_会话历史' },
+  });
+  assert.ok(sessionToolsRes.result.tools.some((item) => item.name === 'archive_session'));
+
+  const invalidCatToolsRes = await ctx.service.dispatch({
+    id: 4,
+    method: 'tools/list',
+    params: { category: '../bad' },
+  });
+  assert.equal(invalidCatToolsRes.error.code, -32602);
 });

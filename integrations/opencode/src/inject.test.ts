@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   COLD_START_TAG,
+  DEFAULT_COMPACTION_DIRECTIVE,
   RECOVERY_TAG,
   WRITE_PULSE_TAG,
   countToolsSinceLastMemoryWrite,
@@ -1063,4 +1064,135 @@ test("OpenCode 插件：V2 ctx.session.context 消息归一化与空消息全量
   assert.equal(cleared.rewoundCompactions, 1);
   assert.equal(cleared.epoch, 0);
   assert.equal(state.nextStepIndex, 0);
+});
+
+test("OpenCode 插件审阅回归：裸恢复指令升级注入、1800截断提示、execute脉冲归零与Anthropic工具名回填", () => {
+  // 1. compaction 保留了裸 DEFAULT_COMPACTION_DIRECTIVE 时，injectPostCompactionContext 应升级为完整简报而非短路跳过
+  const enrichedNotice = formatContextBriefNotice(
+    {
+      checkpoint: {
+        role: "DEV",
+        taskKey: "auto-compaction",
+        goal: "修复压缩恢复漏注入",
+        archiveRef: "13_会话历史/old_sess/transcript",
+      },
+      constraints: [{ role: "shared", title: "保持契约", content: "先读简报再改动" }],
+    },
+    {
+      tag: RECOVERY_TAG,
+      archiveRef: "13_会话历史/cur_sess/transcript",
+      isRecovery: true,
+    }
+  );
+  // archiveRef 优先当前会话路径，而非旧 checkpoint 路径
+  assert.ok(enrichedNotice.includes("先查 compact 版 `13_会话历史/cur_sess/transcript`"));
+  assert.ok(enrichedNotice.includes("关联归档"));
+
+  const postMsgs = [
+    {
+      role: "user",
+      content: `${DEFAULT_COMPACTION_DIRECTIVE}\n\n${SAMPLE_SUMMARY}`,
+    },
+  ];
+  assert.equal(
+    injectPostCompactionContext(postMsgs, { force: true, notice: enrichedNotice }),
+    true
+  );
+  assert.ok(String(postMsgs[0].content).includes("保持契约"));
+  // 第二次幂等跳过
+  assert.equal(
+    injectPostCompactionContext(postMsgs, { force: false, notice: enrichedNotice }),
+    false
+  );
+
+  // 2. parseCompactionSummary 支持超过 600 字符至 1800 字符，超限显式标记截断
+  const list700 = Array.from({ length: 20 }, (_, i) => `- src/module_${i}/long_file_name_${"a".repeat(25)}.ts`).join("\n");
+  const list2000 = Array.from({ length: 60 }, (_, i) => `- src/module_${i}/long_file_name_${"b".repeat(25)}.ts`).join("\n");
+  assert.ok(list700.length > 700 && list700.length < 1800);
+  const parsed700 = parseCompactionSummary([
+    {
+      role: "user",
+      content: `## Objective\n- obj\n\n## Work State\n### Completed\n${list700}\n### Active\n- working\n\n## Next Move\n1. next\n\n## Relevant Files\n${list2000}`,
+    },
+  ]);
+  assert.ok(parsed700);
+  assert.ok(parsed700.completed.length > 700);
+  assert.ok(!parsed700.completed.includes("已截断"));
+  assert.ok(parsed700.openFiles.includes("已截断，完整内容见会话归档"));
+
+  // 3. 助手消息中的普通 <details><summary> 不误判为压缩摘要
+  assert.equal(
+    isCompactionSummaryMessage({
+      role: "assistant",
+      content: "<details><summary>展开日志</summary>\nlog details\n</details>",
+    }),
+    false
+  );
+
+  // 4. execute code-mode 与 Anthropic tool_use 写入 Sunset 时脉冲计数归零
+  const pulseMsgs = [
+    {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "tu_1", name: "execute", input: { code: "await tools.sunset.save_memory({ title: 'k', content: 'v' })" } },
+      ],
+    },
+    { type: "tool-result", role: "tool", content: [{ type: "tool_result", tool_use_id: "tu_2", content: "ok" }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_3", content: "ok2" }] },
+  ];
+  assert.equal(countToolsSinceLastMemoryWrite(pulseMsgs), 2);
+  const afterSave = [
+    ...pulseMsgs,
+    {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "tu_4", name: "execute", input: { code: "await tools.sunset.save_checkpoint({ goal: 'g' })" } },
+      ],
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_4", content: "saved" }] },
+  ];
+  assert.equal(countToolsSinceLastMemoryWrite(afterSave), 0);
+
+  // 5. Anthropic tool_result 通过 toolCallLabels 识别 Sunset 回读且低阈值不出现负数截断，同时保留多模态非文本块
+  const anthRecall = "LINE\n".repeat(300) + JSON.stringify({
+    matches: [{ category: "13_会话历史/s1", document: "transcript", line: 1, text: "hit" }],
+  });
+  const anthMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "call_recall", name: "read_source", input: {} },
+        { type: "tool_use", id: "call_shell", name: "shell", input: { cmd: "dir" } },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "call_recall", content: anthRecall },
+        {
+          type: "tool_result",
+          tool_use_id: "call_shell",
+          content: [
+            { type: "text", text: "Z".repeat(2500) },
+            { type: "image", source: { type: "base64", data: "abc" } },
+          ],
+        },
+      ],
+    },
+  ];
+  const anthState = createArchiveState();
+  collectUnarchivedTurns(anthMsgs, anthState);
+  const prunedAnth = pruneOversizedToolOutputs(anthMsgs, {
+    sessionId: "anth-sess",
+    thresholdChars: 1200,
+    toolCallLabels: anthState.toolCallLabels,
+  });
+  // read_source 回读受保护不被截断；shell 被截断且无负数字符统计，且 image 块保留
+  assert.equal(prunedAnth.prunedCount, 1);
+  const userContent = anthMsgs[1].content as Array<Record<string, unknown>>;
+  assert.equal(String(userContent[0].content).includes(ARCHIVED_OUTPUT_MARKER), false);
+  const shellContent = userContent[1].content as Array<Record<string, unknown>>;
+  assert.equal(shellContent.length, 2);
+  assert.equal(shellContent[1].type, "image");
+  assert.ok(!String(shellContent[0].text).includes("已截断 -"));
 });

@@ -171,6 +171,7 @@ function createWorkspaceMemoryOps(ctx) {
         status = 'active',
         pinnedOnly = false,
         hybrid = true,
+        recordHits = true,
       } = args;
       if (typeof query !== 'string' || !Number.isInteger(limit) || limit < 1 || limit > 100) {
         throw new Error('query 必须是字符串，limit 必须是 1 到 100 的整数');
@@ -201,7 +202,7 @@ function createWorkspaceMemoryOps(ctx) {
         limit,
         semanticScores: semantic.scores,
       });
-      if (query.trim() && result.hitIds.length > 0) {
+      if (recordHits !== false && query.trim() && result.hitIds.length > 0) {
         await enqueueWrite(getRoot(), () =>
           database.recordMemoryHits(getRoot(), result.hitIds)
         ).catch((error) => {
@@ -262,10 +263,27 @@ function createWorkspaceMemoryOps(ctx) {
       const isExplicitTarget = Boolean(category && document);
 
       const fields = {};
-      for (const key of ['title', 'content', 'tags']) {
+      for (const key of ['title', 'content']) {
         if (args[key] === undefined) continue;
         if (typeof args[key] !== 'string') throw new Error(`${key} 必须是字符串`);
         fields[key] = args[key];
+      }
+      if (args.tags !== undefined) {
+        if (typeof args.tags === 'string') {
+          fields.tags = args.tags;
+        } else if (Array.isArray(args.tags)) {
+          const tagItems = [];
+          for (const item of args.tags) {
+            if (typeof item !== 'string') {
+              throw new Error('tags 数组元素必须是字符串');
+            }
+            const trimmed = item.trim();
+            if (trimmed) tagItems.push(trimmed);
+          }
+          fields.tags = tagItems.join(', ');
+        } else {
+          throw new Error('tags 必须是字符串或字符串数组');
+        }
       }
       if (!entryId && !String(fields.title ?? '').trim()) {
         throw new Error('缺少标题 title');
@@ -294,27 +312,40 @@ function createWorkspaceMemoryOps(ctx) {
       }
       fields.updatedAt = stamp();
 
+      const supersedeList = (
+        Array.isArray(supersedes)
+          ? supersedes
+          : typeof supersedes === 'string' && supersedes.trim()
+            ? [supersedes.trim()]
+            : []
+      )
+        .map((id) => String(id ?? '').trim())
+        .filter(Boolean);
+
       // 全局跨角色/跨文档查重（新建条目且未传 allowSimilar 时拦截，避免多角色重复写入）
       if (
         !entryId &&
         allowSimilar !== true &&
         typeof args.title === 'string' &&
         args.title.trim() &&
-        (!isExplicitTarget || checkGlobalSimilar === true)
+        (!isExplicitTarget || checkGlobalSimilar === true) &&
+        (hasRoleArg || hasTypeArg || autoCreate === true || checkGlobalSimilar === true)
       ) {
         const { entries: existingEntries } = await loadAllMemoryEntries();
-        const globalSimilar = findGlobalSimilarMemories(existingEntries, {
-          title: args.title,
-          content: args.content,
-        });
+        const globalSimilar = findGlobalSimilarMemories(
+          existingEntries,
+          {
+            title: args.title,
+            content: args.content,
+          },
+          { excludeIds: supersedeList }
+        );
         if (globalSimilar.length > 0) {
-          if (hasRoleArg || hasTypeArg || autoCreate === true || checkGlobalSimilar === true) {
-            return {
-              status: 'similar_entries',
-              similar: globalSimilar,
-              hint: '全库（跨角色/跨文档）已存在相似生效记忆，未写入。如为同一主题请传 entryId 更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
-            };
-          }
+          return {
+            status: 'similar_entries',
+            similar: globalSimilar,
+            hint: '全库（跨角色/跨文档）已存在相似生效记忆，未写入。如为同一主题请传 entryId 更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
+          };
         }
       }
 
@@ -373,16 +404,14 @@ function createWorkspaceMemoryOps(ctx) {
           expectHash,
           fields,
         },
-        { checkSimilar: allowSimilar !== true }
+        {
+          checkSimilar: allowSimilar !== true,
+          excludeIds: supersedeList,
+        }
       );
 
       const finalStatus = result.status || (entryId ? 'updated' : 'inserted');
       let supersededResults;
-      const supersedeList = Array.isArray(supersedes)
-        ? supersedes
-        : typeof supersedes === 'string' && supersedes.trim()
-          ? [supersedes.trim()]
-          : [];
 
       if (
         supersedeList.length > 0 &&
@@ -455,7 +484,7 @@ function createWorkspaceMemoryOps(ctx) {
 
       const { entries } = await loadAllMemoryEntries();
       const checkpoints = await database.listMemoryCheckpoints(getRoot(), { limit: 50 });
-      let semantic = { provider: 'local-hybrid', scores: null };
+      let semantic = { provider: 'lexical-only', scores: null };
       if (task.trim() || scope.trim()) {
         semantic = await computeSemanticSimilarities({
           rootDir: getRoot(),
@@ -496,6 +525,27 @@ function createWorkspaceMemoryOps(ctx) {
     },
 
     async saveCheckpoint(args = {}) {
+      const ALLOWED_KEYS = new Set([
+        'role',
+        'taskKey',
+        'goal',
+        'completed',
+        'currentState',
+        'nextSteps',
+        'blockers',
+        'openFiles',
+        'archiveRef',
+        'clear',
+      ]);
+      const unknownKeys = Object.keys(args || {}).filter(
+        (key) => args[key] !== undefined && !ALLOWED_KEYS.has(key)
+      );
+      if (unknownKeys.length > 0) {
+        throw new Error(
+          `save_checkpoint 包含未知参数：${unknownKeys.join('、')}；合法字段为：role, taskKey, goal, completed, currentState, nextSteps, blockers, openFiles, archiveRef, clear`
+        );
+      }
+
       const {
         role,
         taskKey = 'default',
@@ -513,17 +563,18 @@ function createWorkspaceMemoryOps(ctx) {
       if (typeof taskKey !== 'string' || !taskKey.trim()) {
         throw new Error('taskKey 必须是非空字符串');
       }
+      const normalizedTaskKey = taskKey.trim();
 
       if (clear === true) {
         const res = await database.deleteMemoryCheckpoint(getRoot(), {
           role: roleInfo.key,
-          taskKey: taskKey.trim(),
+          taskKey: normalizedTaskKey,
         });
-        notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: taskKey.trim() });
+        notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: normalizedTaskKey });
         return { status: res.deleted ? 'cleared' : 'not_found', ...res };
       }
 
-      for (const [key, val] of Object.entries({
+      const contentFields = {
         goal,
         completed,
         currentState,
@@ -531,15 +582,36 @@ function createWorkspaceMemoryOps(ctx) {
         blockers,
         openFiles,
         archiveRef,
-      })) {
+      };
+      for (const [key, val] of Object.entries(contentFields)) {
         if (val !== undefined && typeof val !== 'string') {
           throw new Error(`${key} 必须是字符串`);
         }
       }
 
+      const providedValues = Object.values(contentFields).filter(
+        (val) => val !== undefined
+      );
+      if (providedValues.length === 0) {
+        throw new Error(
+          'save_checkpoint 至少需要提供一个内容字段（goal / completed / currentState / nextSteps / blockers / openFiles / archiveRef）；如需清除请传 clear=true'
+        );
+      }
+      if (providedValues.every((val) => !val.trim())) {
+        const existing = await database.getMemoryCheckpoint(getRoot(), {
+          role: roleInfo.key,
+          taskKey: normalizedTaskKey,
+        });
+        if (!existing) {
+          throw new Error(
+            '新建 checkpoint 时内容字段不能全部为空；如需清除请传 clear=true'
+          );
+        }
+      }
+
       const checkpoint = await database.saveMemoryCheckpoint(getRoot(), {
         role: roleInfo.key,
-        taskKey: taskKey.trim(),
+        taskKey: normalizedTaskKey,
         goal,
         completed,
         currentState,
@@ -549,7 +621,7 @@ function createWorkspaceMemoryOps(ctx) {
         archiveRef,
       });
 
-      notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: taskKey.trim() });
+      notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: normalizedTaskKey });
       return { status: 'saved', checkpoint };
     },
 

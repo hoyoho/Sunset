@@ -1,4 +1,5 @@
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs/promises');
@@ -54,13 +55,17 @@ function defaultIp() {
   return '127.0.0.1';
 }
 
-function isLoopbackIp(ip) {
-  const value = String(ip ?? '').trim().toLowerCase();
+function isLoopbackHost(host) {
+  const value = String(host ?? '').trim().toLowerCase();
   if (!value) return false;
   if (value === 'localhost' || value === '::1' || value === '[::1]') {
     return true;
   }
   return /^(::ffff:)?127(\.\d{1,3}){3}$/.test(value);
+}
+
+function isLoopbackIp(ip) {
+  return isLoopbackHost(ip);
 }
 
 function generateAuthToken() {
@@ -107,12 +112,7 @@ function isLocalOrigin(origin, localIps = []) {
   }
 
   const host = url.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '[::1]' ||
-    /^127(\.\d{1,3}){3}$/.test(host)
-  ) {
+  if (isLoopbackHost(host)) {
     return true;
   }
 
@@ -128,12 +128,7 @@ function isAllowedHostHeader(hostHeader, localIps = []) {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '[::1]' ||
-    /^127(\.\d{1,3}){3}$/.test(host)
-  ) {
+  if (isLoopbackHost(host)) {
     return true;
   }
   return localIps.some((ip) => String(ip).toLowerCase() === host);
@@ -216,133 +211,19 @@ class McpService {
     this.error = null;
     this.queue = Promise.resolve();
     this.workspace = options.workspace || null;
-    this.tools = createToolDefinitions({
-      searchProject: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.searchProject(args);
-      },
-      getFileView: () => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getFileView();
-      },
-      getInfo: (category, document, options) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getInfo(category, document, options);
-      },
-      getOutline: (category, document, version) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getOutline(category, document, version);
-      },
-      diffVersions: (category, document, options) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.diffVersions(category, document, options);
-      },
-      checkTraceability: (options) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.checkTraceability(options);
-      },
-      getEntries: (category, document, options) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getEntries(category, document, options);
-      },
-      getContextBrief: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getContextBrief(args);
-      },
-      searchMemory: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.searchMemory(args);
-      },
-      saveMemory: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.saveMemory(args);
-      },
-      saveCheckpoint: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.saveCheckpoint(args);
-      },
-      getCheckpoint: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getCheckpoint(args);
-      },
-      auditMemory: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.auditMemory(args);
-      },
-      createFile: (category, name) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.createFile(category, name);
-      },
-      createDirectory: (category, name) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.createDirectory(category, name);
-      },
-      patchEntry: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.patchEntry(category, document, args);
-      },
-      patchSource: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.patchSource(category, document, args);
-      },
-      iterateDocument: (category, document) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.iterateDocument(category, document);
-      },
-      readSource: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.readSource(category, document, args);
-      },
-      searchSource: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.searchSource(category, document, args);
-      },
-      getComments: (category, document, version) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getComments(category, document, version);
-      },
-      addComment: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.addComment(category, document, args);
-      },
-      updateComment: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.updateComment(category, document, args);
-      },
-      deleteComment: (category, document, args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.deleteComment(category, document, args);
-      },
-      getStatus: (category, document, version) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.getStatus(category, document, version);
-      },
-      setStatus: (category, document, status) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.setStatus(category, document, status);
-      },
-      writeSource: (category, document, content, version) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.writeSource(
-          category,
-          document,
-          content,
-          version
-        );
-      },
-      deleteDirectory: (category, document) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.deleteDirectory(category, document);
-      },
-      deleteFile: (category, document) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.deleteFile(category, document);
-      },
-      archiveSession: (args) => {
-        if (!this.workspace) throw new Error('工作区服务未连接');
-        return this.workspace.archiveSession(args);
-      },
-    });
+    const workspaceProxy = new Proxy(
+      {},
+      {
+        get: (_target, prop) => {
+          if (typeof prop !== 'string') return undefined;
+          return (...args) => {
+            if (!this.workspace) throw new Error('工作区服务未连接');
+            return this.workspace[prop](...args);
+          };
+        },
+      }
+    );
+    this.tools = createToolDefinitions(workspaceProxy);
   }
 
   enqueue(task) {
@@ -593,7 +474,7 @@ class McpService {
     const enabledValue = enabled !== false;
 
     if (!trimmedIp) throw new Error('请输入监听 IP');
-    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(trimmedIp)) {
+    if (!net.isIPv4(trimmedIp)) {
       throw new Error('监听 IP 需为 IPv4 地址');
     }
     if (
@@ -789,7 +670,7 @@ class McpService {
         : '2025-03-26',
       capabilities: { tools: {} },
       serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
-      instructions: 'Sunset是一套集多角色AI记忆管理、文档管理、代码配置管理于一体的工具包。新会话冷启动或收到上下文压缩恢复提示（如 [SUNSET_MEMORY_RECOVERY]）时，先以当前角色调用 get_context_brief 恢复红线约束、踩坑记录与工作现场 checkpoint；阶段里程碑或阻塞时用 save_checkpoint 更新进度；跨任务可复用的约束/踩坑/决策/事实/流程用 save_memory（传 role 与 type 自动分目录建档）。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info 可查看最新版本的字段和 suggestedTools。写入超时先读取目标确认结果。',
+      instructions: 'Sunset是一套集多角色AI记忆管理、文档管理、代码配置管理于一体的工具包。新会话冷启动或收到上下文压缩恢复提示（如 [SUNSET_MEMORY_RECOVERY]）时，先以当前角色调用 get_context_brief 恢复红线约束、踩坑记录与工作现场 checkpoint；阶段里程碑或阻塞时用 save_checkpoint 更新进度；跨任务可复用的约束/踩坑/决策/事实/流程用 save_memory（传 role 与 type 自动分目录建档）。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info(category, document?) 可查看指定目录或最新文档的字段和 suggestedTools。写入超时先读取目标确认结果。',
     };
   }
 
@@ -828,7 +709,12 @@ class McpService {
           this.workspace &&
           typeof this.workspace.getTypeInfo === 'function'
         ) {
-          const info = this.workspace.getTypeInfo(category, params?.document);
+          let info;
+          try {
+            info = this.workspace.getTypeInfo(category, params?.document);
+          } catch (error) {
+            throw new RpcError(-32602, error?.message || '无效的 category 参数');
+          }
           if (Array.isArray(info?.mcpTools) && info.mcpTools.length > 0) {
             const allowed = new Set(info.mcpTools);
             tools = tools.filter((tool) => allowed.has(tool.name));

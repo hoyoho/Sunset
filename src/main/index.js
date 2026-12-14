@@ -639,7 +639,10 @@ if (!gotSingleInstanceLock) {
   );
 
   ipcMain.handle('memory:search', (_event, args) =>
-    documents.workspace.searchMemory(args)
+    documents.workspace.searchMemory({
+      ...(args && typeof args === 'object' ? args : {}),
+      recordHits: false,
+    })
   );
 
   ipcMain.handle('memory:save', (_event, args) =>

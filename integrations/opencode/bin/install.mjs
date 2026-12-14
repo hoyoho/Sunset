@@ -151,15 +151,29 @@ export function parseArgs(argv) {
     } else if (token === '--role') {
       args.role = nextValue();
     } else if (token === '--url') {
-      args.sunsetUrl = nextValue();
+      const rawUrl = nextValue().trim();
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        throw new Error('--url 必须是合法的 http:// 或 https:// 地址');
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error('--url 仅支持 http:// 或 https:// 协议');
+      }
+      args.sunsetUrl = rawUrl;
     } else if (token === '--token') {
       args.authToken = nextValue();
     } else if (token === '--pulse-interval') {
-      const raw = Number(nextValue());
-      if (!Number.isFinite(raw) || raw < 0) {
+      const rawText = nextValue().trim();
+      if (!rawText) {
         throw new Error('--pulse-interval 必须是非负整数');
       }
-      args.pulseInterval = Math.floor(raw);
+      const raw = Number(rawText);
+      if (!Number.isInteger(raw) || raw < 0) {
+        throw new Error('--pulse-interval 必须是非负整数');
+      }
+      args.pulseInterval = raw;
     } else if (token === '--no-auto-checkpoint') {
       args.autoCheckpoint = false;
     } else if (token === '--no-cold-start') {
@@ -218,12 +232,23 @@ function resolveTarget(opts) {
   };
 }
 
-function findConfigFile(baseDir) {
-  const jsoncPath = path.join(baseDir, 'opencode.jsonc');
-  if (fs.existsSync(jsoncPath)) return jsoncPath;
-  const jsonPath = path.join(baseDir, 'opencode.json');
-  if (fs.existsSync(jsonPath)) return jsonPath;
-  return jsoncPath;
+function findConfigFile(baseDir, mode = 'global') {
+  const candidates =
+    mode === 'project'
+      ? [
+          path.join(baseDir, 'opencode.jsonc'),
+          path.join(baseDir, 'opencode.json'),
+          path.join(baseDir, '.opencode', 'opencode.jsonc'),
+          path.join(baseDir, '.opencode', 'opencode.json'),
+        ]
+      : [
+          path.join(baseDir, 'opencode.jsonc'),
+          path.join(baseDir, 'opencode.json'),
+        ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 function isSunsetPluginEntry(entry) {
@@ -260,8 +285,22 @@ function buildOptionsPatch(opts) {
 
 async function resolveArtifactSource(packageRoot, dryRun) {
   const distFile = path.join(packageRoot, 'dist', 'index.mjs');
-  if (fs.existsSync(distFile)) {
-    return { kind: 'dist', distFile };
+  const srcIndex = path.join(packageRoot, 'src', 'index.ts');
+  const srcInject = path.join(packageRoot, 'src', 'inject.ts');
+  const srcEndpoint = path.join(packageRoot, 'src', 'endpoint.ts');
+  const srcArchive = path.join(packageRoot, 'src', 'archive.ts');
+  const srcFiles = [srcIndex, srcInject, srcEndpoint, srcArchive];
+
+  const hasDist = fs.existsSync(distFile);
+  let distStale = false;
+  if (hasDist) {
+    const distMtime = fs.statSync(distFile).mtimeMs;
+    distStale = srcFiles.some(
+      (file) => fs.existsSync(file) && fs.statSync(file).mtimeMs > distMtime
+    );
+    if (!distStale) {
+      return { kind: 'dist', distFile };
+    }
   }
 
   const repoBuildScript = path.resolve(
@@ -281,25 +320,25 @@ async function resolveArtifactSource(packageRoot, dryRun) {
         }
       }
     } catch {
-      // Fallback to copying TypeScript sources if esbuild is unavailable
+      // Fallback to copying TypeScript sources or existing dist if esbuild is unavailable
     }
   }
 
-  const srcIndex = path.join(packageRoot, 'src', 'index.ts');
-  const srcInject = path.join(packageRoot, 'src', 'inject.ts');
-  const srcEndpoint = path.join(packageRoot, 'src', 'endpoint.ts');
-  const srcArchive = path.join(packageRoot, 'src', 'archive.ts');
-  if (fs.existsSync(srcIndex) && fs.existsSync(srcInject)) {
+  if (srcFiles.every((file) => fs.existsSync(file))) {
     return {
       kind: 'ts',
       srcIndex,
       srcInject,
-      srcEndpoint: fs.existsSync(srcEndpoint) ? srcEndpoint : null,
-      srcArchive: fs.existsSync(srcArchive) ? srcArchive : null,
+      srcEndpoint,
+      srcArchive,
     };
   }
 
-  throw new Error('未找到可用的插件产物（dist/index.mjs 或 src/index.ts）');
+  if (hasDist) {
+    return { kind: 'dist', distFile };
+  }
+
+  throw new Error('未找到可用的插件产物（dist/index.mjs 或完整 src/*.ts）');
 }
 
 export async function installPlugin(rawOptions = {}) {
@@ -339,23 +378,20 @@ export async function installPlugin(rawOptions = {}) {
       fs.copyFileSync(artifact.distFile, path.join(target.pluginDir, 'index.mjs'));
       fs.rmSync(path.join(target.pluginDir, 'src'), { recursive: true, force: true });
     } else {
+      fs.rmSync(path.join(target.pluginDir, 'index.mjs'), { force: true });
       const srcOut = path.join(target.pluginDir, 'src');
       fs.mkdirSync(srcOut, { recursive: true });
       fs.copyFileSync(artifact.srcIndex, path.join(srcOut, 'index.ts'));
       fs.copyFileSync(artifact.srcInject, path.join(srcOut, 'inject.ts'));
-      if (artifact.srcEndpoint) {
-        fs.copyFileSync(artifact.srcEndpoint, path.join(srcOut, 'endpoint.ts'));
-      }
-      if (artifact.srcArchive) {
-        fs.copyFileSync(artifact.srcArchive, path.join(srcOut, 'archive.ts'));
-      }
+      fs.copyFileSync(artifact.srcEndpoint, path.join(srcOut, 'endpoint.ts'));
+      fs.copyFileSync(artifact.srcArchive, path.join(srcOut, 'archive.ts'));
     }
   }
 
   let configPath = null;
   let configUpdated = false;
   if (opts.writeConfig) {
-    configPath = findConfigFile(target.baseDir);
+    configPath = findConfigFile(target.baseDir, target.mode);
     const config = fs.existsSync(configPath)
       ? parseJsonc(fs.readFileSync(configPath, 'utf8'))
       : {};
@@ -413,7 +449,7 @@ export function setPluginEnabled(rawOptions = {}) {
   };
   const enabled = Boolean(opts.enabled);
   const target = resolveTarget(opts);
-  const configPath = findConfigFile(target.baseDir);
+  const configPath = findConfigFile(target.baseDir, target.mode);
 
   if (!fs.existsSync(configPath)) {
     throw new Error(`未找到配置文件：${configPath}`);
@@ -472,7 +508,7 @@ export function uninstallPlugin(rawOptions = {}) {
   let configPath = null;
   let removedFromConfig = false;
   if (opts.writeConfig) {
-    configPath = findConfigFile(target.baseDir);
+    configPath = findConfigFile(target.baseDir, target.mode);
     if (fs.existsSync(configPath)) {
       const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
       if (Array.isArray(config.plugins)) {
@@ -565,9 +601,15 @@ async function main() {
   console.log('下一步：执行 opencode reload 并用 opencode plugin list 确认加载。');
 }
 
-const isMain =
-  process.argv[1] &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+let resolvedEntryHref = '';
+if (process.argv[1]) {
+  try {
+    resolvedEntryHref = pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    resolvedEntryHref = pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+const isMain = Boolean(resolvedEntryHref && resolvedEntryHref === import.meta.url);
 
 if (isMain) {
   main().catch((error) => {

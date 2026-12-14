@@ -95,6 +95,7 @@ const GENERAL_MCP_TOOLS = [
 const SESSION_ARCHIVE_MCP_TOOLS = [
   ...SPECIFICATION_MCP_TOOLS,
   'get_status',
+  'archive_session',
 ];
 
 module.exports = {

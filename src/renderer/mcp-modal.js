@@ -16,6 +16,7 @@
   let deps = null;
   let savingMcp = false;
   let persistedToken = '';
+  let persistedSettings = null;
   let currentToken = '';
   let copiedInSession = false;
   let openSeq = 0;
@@ -81,6 +82,7 @@
     mcpPortEl.value = '';
     mcpEnabledEl.checked = false;
     persistedToken = '';
+    persistedSettings = null;
     currentToken = '';
     copiedInSession = false;
     updateMcpEnabledText();
@@ -94,13 +96,18 @@
         ['0.0.0.0', '0.0.0.0（全部网卡）'],
         ['127.0.0.1', '127.0.0.1（本机）'],
       ]);
-      const ips = status.ipOptions || [];
+      const ips = [...(status.ipOptions || [])];
+      if (status.ip && !ips.includes(status.ip)) {
+        ips.push(status.ip);
+      }
 
       mcpIpEl.replaceChildren();
       for (const ip of ips) {
         const option = document.createElement('option');
         option.value = ip;
-        option.textContent = labels.get(ip) ?? ip;
+        option.textContent =
+          labels.get(ip) ??
+          (status.ipOptions?.includes(ip) ? ip : `${ip}（当前不可用）`);
         mcpIpEl.append(option);
       }
 
@@ -110,6 +117,11 @@
       // 主进程会保留启用意图，但 UI 必须显示为关闭，避免假开启。
       mcpEnabledEl.checked = status.running === true;
       persistedToken = status.authToken || '';
+      persistedSettings = {
+        ip: mcpIpEl.value.trim(),
+        port: Number(status.port ?? mcpPortEl.value),
+        enabled: status.enabled !== false,
+      };
       currentToken = persistedToken;
       updateMcpEnabledText();
       syncTokenField();
@@ -127,10 +139,14 @@
 
   async function save(options = {}) {
     if (savingMcp) return;
+    const seq = openSeq;
 
-    const ip = mcpIpEl.value.trim();
-    const port = Number(mcpPortEl.value);
-    const enabled = mcpEnabledEl.checked;
+    const usePersisted = options.usePersistedTarget && persistedSettings;
+    const ip = usePersisted ? persistedSettings.ip : mcpIpEl.value.trim();
+    const port = usePersisted ? persistedSettings.port : Number(mcpPortEl.value);
+    const enabled = usePersisted
+      ? persistedSettings.enabled
+      : mcpEnabledEl.checked;
 
     if (!ip) {
       showMcpError('请选择监听 IP');
@@ -143,7 +159,7 @@
 
     const hadPersistedToken = Boolean(persistedToken);
     const isNonLoopback = !isLoopbackSelection(ip);
-    const saveOptions = { ...options };
+    const { usePersistedTarget: _omit, ...saveOptions } = options;
     if (!saveOptions.regenerateToken && isNonLoopback && !hadPersistedToken) {
       if (!currentToken) {
         currentToken = generatePreviewToken();
@@ -162,7 +178,13 @@
         enabled,
         saveOptions
       );
+      if (seq !== openSeq || mcpModalEl.hidden) return;
       persistedToken = status.authToken || '';
+      persistedSettings = {
+        ip: status.ip || ip,
+        port: Number(status.port ?? port),
+        enabled: status.enabled !== false,
+      };
       currentToken = persistedToken;
       syncTokenField();
 
@@ -188,7 +210,11 @@
         renderStatus(status);
         mcpTokenEl.focus();
         mcpTokenEl.select();
-        deps.showToast('MCP 服务已启动，可直接复制访问令牌');
+        deps.showToast(
+          status.running
+            ? 'MCP 服务已启动，可直接复制访问令牌'
+            : 'MCP 配置已保存，可直接复制访问令牌'
+        );
         return;
       }
 
@@ -199,6 +225,7 @@
           : 'MCP 服务已停止'
       );
     } catch (error) {
+      if (seq !== openSeq || mcpModalEl.hidden) return;
       showMcpError(deps.errorText(error));
     } finally {
       savingMcp = false;
@@ -227,7 +254,7 @@
       deps.showToast('已刷新待保存的 MCP 访问令牌');
       return;
     }
-    save({ regenerateToken: true });
+    save({ regenerateToken: true, usePersistedTarget: true });
   }
 
   function bindEvents() {

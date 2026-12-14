@@ -313,9 +313,32 @@ function createWorkspaceService(getRootDir, options = {}) {
 
   function folderOf(category, document) {
     const root = getRoot();
-    let folder = path.join(root, ...categoryPath(category));
+    const prefixSegments = categoryPath(category);
+    let folder = path.join(root, ...prefixSegments);
 
     if (document) {
+      if (typeof document === 'string' && /[\\/]/.test(document)) {
+        const parts = document
+          .split(/[\\/]+/)
+          .map((part) => part.trim())
+          .filter(Boolean);
+        const recovery =
+          parts.length >= 2
+            ? {
+                category: [...prefixSegments, ...parts.slice(0, -1)].join('/'),
+                document: parts[parts.length - 1],
+              }
+            : undefined;
+        throw Object.assign(
+          new Error(
+            '文档名不能包含路径分隔符（/ 或 \\）；多级目录请将前缀目录放入 category，document 仅传最后一段文档名'
+          ),
+          {
+            code: 'INVALID_DOCUMENT_PATH',
+            ...(recovery ? { recovery } : {}),
+          }
+        );
+      }
       folder = path.join(folder, safeName(document, '文档'));
     }
 
@@ -682,6 +705,14 @@ function createWorkspaceService(getRootDir, options = {}) {
       const config = getEntryConfig(caps.typeId);
       if (!config) throw new Error('当前文件类型缺少条目配置');
 
+      if (
+        args.fields !== undefined &&
+        (typeof args.fields !== 'object' ||
+          args.fields === null ||
+          Array.isArray(args.fields))
+      ) {
+        throw new Error('fields 必须是对象');
+      }
       const data = await files.assertWritableLatest(root, target.filePath);
       const operation = String(args.operation || 'update');
       const fields = { ...(args.fields || {}) };
@@ -718,7 +749,10 @@ function createWorkspaceService(getRootDir, options = {}) {
         if (Object.keys(fields).length === 0) {
           throw new Error('缺少 fields');
         }
-        similar = similarEntries(data.raw, fields.title, config);
+        similar = similarEntries(data.raw, fields.title, config, 3, {
+          excludeIds: options.excludeIds,
+          skipInactive: caps.typeId === 'project-memory',
+        });
         result = insertEntry(data.raw, fields, config);
         if (options.checkSimilar && similar.length > 0) {
           return {

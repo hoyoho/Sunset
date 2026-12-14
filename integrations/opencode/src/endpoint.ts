@@ -7,8 +7,7 @@ export const DEFAULT_SUNSET_MCP_URL = "http://127.0.0.1:3927/mcp";
 export type EndpointReason =
   | "ok"
   | "mcp_disabled"
-  | "unconfigured"
-  | "plugin_disabled";
+  | "unconfigured";
 
 export interface ResolvedSunsetEndpoint {
   active: boolean;

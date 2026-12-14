@@ -7,7 +7,8 @@ const VIEW_KEY_SCHEMA = {
   },
   document: {
     type: 'string',
-    description: '文档名称（文件视图的二级目录）',
+    description:
+      '最后一级文档名称（不含 /；多级子目录前缀请放入 category，如 category="13_会话历史/ses_xxx", document="transcript"）',
   },
 };
 
@@ -252,7 +253,14 @@ function createToolDefinitions(workspace) {
             type: 'boolean',
             description: '是否置顶为高优红线（常驻 get_context_brief）',
           },
-          tags: { type: 'string', description: '逗号分隔标签（建议填 2-5 个同义词或症状关键词提升召回）' },
+          tags: {
+            oneOf: [
+              { type: 'string' },
+              { type: 'array', items: { type: 'string' } },
+            ],
+            description:
+              '标签（逗号分隔字符串或字符串数组，建议填 2-5 个同义词或症状关键词提升召回）',
+          },
           entryId: { type: 'string', description: '更新已有条目时传入，支持自动跨文档定位' },
           expectHash: { type: 'string', description: '乐观锁 hash，更新时推荐传入' },
           supersedes: {
@@ -270,7 +278,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_checkpoint',
       description:
-        '保存或覆盖当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储；任务彻底结束可传 clear=true 清理。',
+        '保存或按字段增量更新当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储：未传字段保持原值，传 "" 可清空单个旧字段（如 blockers=""），传 clear=true 删除整条 checkpoint；不接受未定义参数或全空新建。',
       inputSchema: {
         type: 'object',
         properties: {

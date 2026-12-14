@@ -7,7 +7,7 @@ const STRIP_NOTICE_TAGS = [
   "[SUNSET_MEMORY_SYNC]",
 ];
 
-const MAX_RETAINED_REPLACE_BYTES = 1_200_000;
+const MAX_RETAINED_REPLACE_BYTES = 1_400_000;
 const COMPACT_CONTENT_MAX_CHARS = 3000;
 const COMPACT_HEAD_CHARS = 1200;
 const COMPACT_TAIL_CHARS = 800;
@@ -28,10 +28,7 @@ export interface ArchivedTurnEntry {
 
 export interface ArchiveState {
   epoch: number;
-  lastLength: number;
   nextStepIndex: number;
-  nextTurn: number;
-  archivedKeys: Set<string>;
   committedEpochs: ArchivedTurnEntry[][];
   committedCount: number;
   currentEpochTurns: ArchivedTurnEntry[];
@@ -92,10 +89,7 @@ export interface ContextBriefLike {
 export function createArchiveState(): ArchiveState {
   return {
     epoch: 0,
-    lastLength: 0,
     nextStepIndex: 0,
-    nextTurn: 1,
-    archivedKeys: new Set<string>(),
     committedEpochs: [],
     committedCount: 0,
     currentEpochTurns: [],
@@ -231,46 +225,19 @@ function isSunsetRecallToolOutput(label: string, raw: string): boolean {
   return false;
 }
 
-function formatToolResultBodyForArchive(label: string, raw: string): string {
-  const discovery = detectToolDiscoveryText(raw);
-  if (discovery.isDiscovery) {
-    return `_已省略工具签名发现列表（共 ${discovery.count} 个工具）_`;
-  }
-  const trimmed = raw.trim();
-  if (
-    label.trim().toLowerCase() === "execute" &&
-    trimmed.startsWith("{") &&
-    trimmed.includes("\"tools.") &&
-    trimmed.includes("\"signature\"")
-  ) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const cloned: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
-        let replaced = false;
-        for (const [k, v] of Object.entries(cloned)) {
-          const sub = detectToolDiscoveryObject(v);
-          if (sub.isDiscovery) {
-            cloned[k] = `[omitted ${sub.count} tool signatures]`;
-            replaced = true;
-          }
-        }
-        if (replaced) {
-          return `\`\`\`text\n${JSON.stringify(cloned)}\n\`\`\``;
-        }
-      }
-    } catch {
-      // fall through to raw text
-    }
-  }
-  return `\`\`\`text\n${raw}\n\`\`\``;
-}
-
-interface ToolTextHandle {
-  text: string;
-  getRaw: () => string;
-  setText: (nextText: string) => void;
-  label: string;
+function replaceTextPartsPreservingMedia(
+  items: unknown[],
+  nextText: string
+): unknown[] {
+  const nonText = items.filter(
+    (part) =>
+      !(
+        part &&
+        typeof part === "object" &&
+        typeof (part as Record<string, unknown>).text === "string"
+      )
+  );
+  return [{ type: "text", text: nextText }, ...nonText];
 }
 
 function wrapStructuredValue(
@@ -321,7 +288,7 @@ function wrapStructuredValue(
       text: joined,
       getRaw: () => joined,
       setText: (nextText: string) => {
-        valObj.value = [{ type: "text", text: nextText }];
+        valObj.value = replaceTextPartsPreservingMedia(valObj.value as unknown[], nextText);
       },
       label,
     };
@@ -333,7 +300,10 @@ function wrapStructuredValue(
       text: raw,
       getRaw: () => raw,
       setText: (nextText: string) => {
-        block[propName] = { type: "text", value: nextText };
+        block[propName] = {
+          type: valType === "error-json" ? "error-text" : "text",
+          value: nextText,
+        };
       },
       label,
     };
@@ -342,20 +312,21 @@ function wrapStructuredValue(
   return null;
 }
 
-function serializeToolBlockText(block: Record<string, unknown>): ToolTextHandle | null {
+function serializeToolBlockText(
+  block: Record<string, unknown>,
+  toolCallLabels?: Map<string, ToolCallDescriptor>
+): ToolTextHandle | null {
   const bType = String(block.type ?? "").toLowerCase();
   if (bType !== "tool_result" && bType !== "tool-result") return null;
 
+  const callId = getToolBlockCallId(block);
+  const regLabel = callId ? toolCallLabels?.get(callId)?.name : undefined;
   const toolName =
     typeof block.name === "string" && block.name.trim()
       ? block.name.trim()
       : typeof block.toolName === "string" && block.toolName.trim()
         ? block.toolName.trim()
-        : typeof block.tool_use_id === "string" && block.tool_use_id.trim()
-          ? block.tool_use_id.trim()
-          : typeof block.toolCallId === "string" && block.toolCallId.trim()
-            ? block.toolCallId.trim()
-            : "tool_result";
+        : regLabel || (callId || "tool_result");
 
   if (typeof block.content === "string") {
     const raw = block.content;
@@ -382,7 +353,7 @@ function serializeToolBlockText(block: Record<string, unknown>): ToolTextHandle 
       text: joined,
       getRaw: () => joined,
       setText: (nextText: string) => {
-        block.content = [{ type: "text", text: nextText }];
+        block.content = replaceTextPartsPreservingMedia(block.content as unknown[], nextText);
       },
       label: toolName,
     };
@@ -397,7 +368,10 @@ function serializeToolBlockText(block: Record<string, unknown>): ToolTextHandle 
   return null;
 }
 
-function collectToolBlocksFromMessage(message: unknown): ToolTextHandle[] {
+function collectToolBlocksFromMessage(
+  message: unknown,
+  toolCallLabels?: Map<string, ToolCallDescriptor>
+): ToolTextHandle[] {
   if (!message || typeof message !== "object") return [];
   const msg = message as Record<string, unknown>;
   const results: ToolTextHandle[] = [];
@@ -405,17 +379,24 @@ function collectToolBlocksFromMessage(message: unknown): ToolTextHandle[] {
   if (Array.isArray(msg.content)) {
     for (const part of msg.content) {
       if (!part || typeof part !== "object") continue;
-      const handle = serializeToolBlockText(part as Record<string, unknown>);
+      const handle = serializeToolBlockText(part as Record<string, unknown>, toolCallLabels);
       if (handle) results.push(handle);
     }
     if (results.length > 0) return results;
   }
 
   if (msg.role === "tool") {
+    const callId =
+      typeof msg.tool_call_id === "string" && msg.tool_call_id.trim()
+        ? msg.tool_call_id.trim()
+        : typeof msg.toolCallId === "string" && msg.toolCallId.trim()
+          ? msg.toolCallId.trim()
+          : "";
+    const regLabel = callId ? toolCallLabels?.get(callId)?.name : undefined;
     const toolLabel =
       typeof msg.name === "string" && msg.name.trim()
         ? msg.name.trim()
-        : "tool";
+        : regLabel || "tool";
     if (typeof msg.content === "string") {
       const raw = msg.content;
       results.push({
@@ -440,7 +421,7 @@ function collectToolBlocksFromMessage(message: unknown): ToolTextHandle[] {
           text: joined,
           getRaw: () => joined,
           setText: (nextText: string) => {
-            msg.content = [{ type: "text", text: nextText }];
+            msg.content = replaceTextPartsPreservingMedia(msg.content as unknown[], nextText);
           },
           label: toolLabel,
         });
@@ -637,12 +618,14 @@ interface BuiltMessageRecordPair {
 function looksLikeCompactionMessage(msg: unknown, text: string): boolean {
   if (
     (text.includes("## Objective") && text.includes("## Work State")) ||
+    (text.includes("## Important Context") && text.includes("## Next Move")) ||
     text.includes("<conversation-checkpoint>")
   ) {
     return true;
   }
   const role = String((msg as Record<string, unknown>)?.role ?? "");
-  return role !== "user" && /<summary>[\s\S]*?<\/summary>/i.test(text);
+  if (role === "user" || /<details\b/i.test(text)) return false;
+  return /<summary>[\s\S]*?<\/summary>/i.test(text);
 }
 
 function buildMessageRecordPair(
@@ -746,14 +729,11 @@ function buildMessageRecordPair(
     return null;
   }
 
-  const isStub =
-    contentText.includes(ARCHIVED_OUTPUT_MARKER) ||
-    contentText.includes(FOLDED_TURN_MARKER) ||
-    toolResults.some(
-      (r) =>
-        r.content.includes(ARCHIVED_OUTPUT_MARKER) ||
-        r.content.includes(FOLDED_TURN_MARKER)
-    );
+  const isStub = toolResults.some(
+    (r) =>
+      r.content.includes(ARCHIVED_OUTPUT_MARKER) ||
+      r.content.includes(FOLDED_TURN_MARKER)
+  );
 
   const isCompaction =
     role === "user" &&
@@ -933,9 +913,7 @@ export function collectUnarchivedTurns(
       state.currentEpochTurns = [];
       state.epoch = 0;
       state.nextStepIndex = 0;
-      state.nextTurn = 1;
       state.retainedBytes = 0;
-      state.lastLength = 0;
       return {
         compactChunk: "",
         fullChunk: "",
@@ -1010,13 +988,22 @@ export function collectUnarchivedTurns(
     let bytes = 0;
     for (const ep of state.committedEpochs) {
       for (const turn of ep) {
-        bytes += turn.compactLine.length + turn.fullLine.length + 2;
+        bytes += utf8ByteLength(turn.fullLine) + 1;
       }
     }
     for (const turn of state.currentEpochTurns) {
-      bytes += turn.compactLine.length + turn.fullLine.length + 2;
+      bytes += utf8ByteLength(turn.fullLine) + 1;
     }
     return bytes;
+  };
+
+  const dropRetainedBuffers = (): void => {
+    state.canReplace = false;
+    state.committedEpochs = [];
+    for (const turn of state.currentEpochTurns) {
+      turn.compactLine = "";
+      turn.fullLine = "";
+    }
   };
 
   const timestamp = options?.nowIso || new Date().toISOString();
@@ -1030,19 +1017,17 @@ export function collectUnarchivedTurns(
       if (item.pair.isStub) continue;
       const stepIndex = state.nextStepIndex;
       state.nextStepIndex += 1;
-      state.nextTurn = state.nextStepIndex + 1;
       const { compactLine, fullLine } = item.pair.serializePair(stepIndex, timestamp);
       state.currentEpochTurns.push({
         role: item.pair.role,
         baseSig: item.pair.baseSig,
-        compactLine,
-        fullLine,
+        compactLine: state.canReplace ? compactLine : "",
+        fullLine: state.canReplace ? fullLine : "",
       });
       if (state.canReplace) {
-        state.retainedBytes += compactLine.length + fullLine.length + 2;
+        state.retainedBytes += utf8ByteLength(fullLine) + 1;
         if (state.retainedBytes > MAX_RETAINED_REPLACE_BYTES) {
-          state.canReplace = false;
-          state.committedEpochs = [];
+          dropRetainedBuffers();
         }
       }
       compactLines.push(compactLine);
@@ -1059,7 +1044,6 @@ export function collectUnarchivedTurns(
       state.retainedBytes = recalcRetainedBytes();
     }
     const added = appendIncomingRange(tailItems);
-    state.lastLength = messages.length;
     const messageLines = buildMessageLines();
 
     if (state.canReplace) {
@@ -1110,7 +1094,6 @@ export function collectUnarchivedTurns(
   // 1. 正常增量追加：当前周期前缀完全匹配
   if (matchPrefix === state.currentEpochTurns.length) {
     const added = appendIncomingRange(incoming.slice(matchPrefix));
-    state.lastLength = messages.length;
     const compactChunk = added.compactLines.join("\n");
     const fullChunk = added.fullLines.join("\n");
     return {
@@ -1148,7 +1131,6 @@ export function collectUnarchivedTurns(
           0
         );
         state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
-        state.nextTurn = state.nextStepIndex + 1;
         return finalizeRewindResult(incoming.slice(k), rewoundCompactions);
       }
     }
@@ -1160,7 +1142,6 @@ export function collectUnarchivedTurns(
       state.currentEpochTurns = [];
       state.epoch = 0;
       state.nextStepIndex = 0;
-      state.nextTurn = 1;
       state.retainedBytes = 0;
       return finalizeRewindResult(incoming, rewoundCompactions);
     }
@@ -1175,7 +1156,6 @@ export function collectUnarchivedTurns(
     state.currentEpochTurns = [];
     state.epoch += 1;
     const added = appendIncomingRange(incoming);
-    state.lastLength = messages.length;
     const compactChunk = added.compactLines.join("\n");
     const fullChunk = added.fullLines.join("\n");
     return {
@@ -1194,7 +1174,6 @@ export function collectUnarchivedTurns(
   // 4. 同周期内 Rewind 同步裁剪（方案 B）
   state.currentEpochTurns = state.currentEpochTurns.slice(0, matchPrefix);
   state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
-  state.nextTurn = state.nextStepIndex + 1;
   return finalizeRewindResult(incoming.slice(matchPrefix), 0);
 }
 
@@ -1227,20 +1206,23 @@ export function collectTrailingAssistantTurn(
 
   const stepIndex = state.nextStepIndex;
   state.nextStepIndex += 1;
-  state.nextTurn = state.nextStepIndex + 1;
   const timestamp = options?.nowIso || new Date().toISOString();
   const { compactLine, fullLine } = pair.serializePair(stepIndex, timestamp);
   state.currentEpochTurns.push({
     role: pair.role,
     baseSig: pair.baseSig,
-    compactLine,
-    fullLine,
+    compactLine: state.canReplace ? compactLine : "",
+    fullLine: state.canReplace ? fullLine : "",
   });
   if (state.canReplace) {
-    state.retainedBytes += compactLine.length + fullLine.length + 2;
+    state.retainedBytes += utf8ByteLength(fullLine) + 1;
     if (state.retainedBytes > MAX_RETAINED_REPLACE_BYTES) {
       state.canReplace = false;
       state.committedEpochs = [];
+      for (const turn of state.currentEpochTurns) {
+        turn.compactLine = "";
+        turn.fullLine = "";
+      }
     }
   }
 
@@ -1269,6 +1251,7 @@ export function pruneOversizedToolOutputs(
     headChars?: number;
     tailChars?: number;
     messageLines?: Map<unknown, number>;
+    toolCallLabels?: Map<string, ToolCallDescriptor>;
   }
 ): {
   prunedCount: number;
@@ -1281,15 +1264,20 @@ export function pruneOversizedToolOutputs(
   const safeSession = sanitizeSessionId(options.sessionId);
   const thresholdChars = Math.max(1000, options.thresholdChars ?? 16000);
   const protectedCap = Math.max(thresholdChars * 4, 64000);
-  const headChars = Math.max(200, options.headChars ?? 1800);
-  const tailChars = Math.max(200, options.tailChars ?? 1200);
+  const previewBudget = Math.max(400, thresholdChars - 400);
+  let headChars = Math.max(200, options.headChars ?? 1800);
+  let tailChars = Math.max(200, options.tailChars ?? 1200);
+  if (headChars + tailChars > previewBudget) {
+    headChars = Math.max(200, Math.floor(previewBudget * 0.6));
+    tailChars = Math.max(150, previewBudget - headChars);
+  }
   const category = `13_会话历史/${safeSession}`;
 
   let prunedCount = 0;
 
   for (const msg of messages) {
     const lineNo = options.messageLines?.get(msg);
-    for (const block of collectToolBlocksFromMessage(msg)) {
+    for (const block of collectToolBlocksFromMessage(msg, options.toolCallLabels)) {
       const raw = block.getRaw();
       if (
         raw.length <= thresholdChars ||
@@ -1306,6 +1294,7 @@ export function pruneOversizedToolOutputs(
       const head = raw.slice(0, headChars).trimEnd();
       const tail = raw.slice(-tailChars).trimStart();
       const totalLines = raw.split("\n").length;
+      const omitted = Math.max(0, raw.length - head.length - tail.length);
       const locTag = lineNo ? `line:${lineNo}` : `hash:${hash}`;
       const pointer = lineNo
         ? `[Sunset 回读指引] 完整原文位于 transcript_full 第 ${lineNo} 行（step_index=${lineNo - 1}），可用 read_source(category="${category}", document="transcript_full", offset=${lineNo}, limit=1) 读取完整该步，或用 search_source(category="${category}", document="transcript_full", query="关键词") 精确检索片段。`
@@ -1314,7 +1303,7 @@ export function pruneOversizedToolOutputs(
       const stub = [
         head,
         "",
-        `... [${ARCHIVED_OUTPUT_MARKER} ${locTag} | 原文共 ${raw.length} 字符 / ${totalLines} 行，已截断 ${raw.length - head.length - tail.length} 字符]`,
+        `... [${ARCHIVED_OUTPUT_MARKER} ${locTag} | 原文共 ${raw.length} 字符 / ${totalLines} 行，已截断 ${omitted} 字符]`,
         pointer,
         "",
         tail,
@@ -1341,6 +1330,7 @@ export function foldOldToolOutputs(
     minFoldChars?: number;
     isCompactionSummary?: (message: unknown) => boolean;
     messageLines?: Map<unknown, number>;
+    toolCallLabels?: Map<string, ToolCallDescriptor>;
   }
 ): number {
   if (!Array.isArray(messages) || messages.length === 0) return 0;
@@ -1361,7 +1351,7 @@ export function foldOldToolOutputs(
     const msg = messages[i];
     if (options.isCompactionSummary?.(msg)) continue;
     const lineNo = options.messageLines?.get(msg);
-    for (const block of collectToolBlocksFromMessage(msg)) {
+    for (const block of collectToolBlocksFromMessage(msg, options.toolCallLabels)) {
       const raw = block.getRaw();
       if (
         raw.length < minFoldChars ||
@@ -1406,8 +1396,8 @@ export function formatContextBriefNotice(
 
   const cp = brief?.checkpoint;
   const effectiveArchiveRef =
-    (typeof cp?.archiveRef === "string" && cp.archiveRef.trim()) ||
     options.archiveRef ||
+    (typeof cp?.archiveRef === "string" && cp.archiveRef.trim()) ||
     "";
 
   if (cp && (cp.goal || cp.completed || cp.currentState || cp.nextSteps || cp.blockers)) {
@@ -1418,6 +1408,9 @@ export function formatContextBriefNotice(
     if (cp.blockers) lines.push(`- **阻塞点**：${cp.blockers}`);
     if (cp.nextSteps) lines.push(`- **下一步**：${cp.nextSteps}`);
     if (cp.openFiles) lines.push(`- **关注文件**：${cp.openFiles}`);
+    if (cp.archiveRef && options.archiveRef && cp.archiveRef !== options.archiveRef) {
+      lines.push(`- **关联归档**：${cp.archiveRef}`);
+    }
   }
 
   const appendSection = (heading: string, items: BriefEntryLike[] | undefined, maxItems: number) => {

@@ -509,13 +509,30 @@ function appendEntry(content, entryId, text, config, fieldKey = 'content') {
 }
 
 // 插入前的查重安全网：标题相似度够高才返回，避免模型重复写同一条记忆。
-function similarEntries(content, title, config, limit = 3) {
+function similarEntries(content, title, config, limit = 3, options = {}) {
   const target = normalizeComparableTitle(title);
   if (!target) return [];
 
   const targetGrams = stringBigrams(target);
+  const excludeSet = new Set(
+    (Array.isArray(options.excludeIds) ? options.excludeIds : [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean)
+  );
+  const skipInactive = options.skipInactive === true;
 
   return addressableEntries(parseEntries(content), config)
+    .filter((entry) => {
+      const id = entryIdOf(entry, config);
+      if (excludeSet.has(id)) return false;
+      if (skipInactive) {
+        const status = String(valuesOf(entry, config).status ?? '')
+          .trim()
+          .toLowerCase();
+        if (status === 'superseded' || status === 'archived') return false;
+      }
+      return true;
+    })
     .map((entry) => {
       const candidate = normalizeComparableTitle(entry.title);
       return {
