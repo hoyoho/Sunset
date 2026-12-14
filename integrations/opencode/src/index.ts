@@ -16,6 +16,35 @@ import {
   parseCompactionSummary,
   textOfMessage,
 } from "./inject";
+import { resolveSunsetEndpoint } from "./endpoint";
+
+function resolveProjectDir(ctx: unknown, event: unknown): string {
+  const ev =
+    event && typeof event === "object"
+      ? (event as Record<string, unknown>)
+      : undefined;
+  const c =
+    ctx && typeof ctx === "object"
+      ? (ctx as Record<string, unknown>)
+      : undefined;
+  const project =
+    c?.project && typeof c.project === "object"
+      ? (c.project as Record<string, unknown>)
+      : undefined;
+
+  for (const candidate of [
+    ev?.directory,
+    ev?.cwd,
+    c?.directory,
+    c?.worktree,
+    project?.worktree,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return process.cwd();
+}
 
 interface Options {
   /** 自定义压缩后恢复提示。 */
@@ -136,12 +165,6 @@ export default Plugin.define({
       typeof options.role === "string" && options.role.trim()
         ? options.role.trim()
         : "shared";
-    const sunsetUrl =
-      typeof options.sunsetUrl === "string" && options.sunsetUrl.trim()
-        ? options.sunsetUrl.trim()
-        : "http://127.0.0.1:3927/mcp";
-    const authToken =
-      typeof options.authToken === "string" ? options.authToken.trim() : "";
     const autoCheckpoint = options.autoCheckpoint !== false;
     const coldStartEnabled = options.coldStart !== false;
     const pulseInterval =
@@ -188,9 +211,13 @@ export default Plugin.define({
             !syncedSummaryHashes.has(parsed.summaryFingerprint) &&
             !inFlightSyncs.has(parsed.summaryFingerprint)
           ) {
+            const endpoint = resolveSunsetEndpoint({
+              projectDir: resolveProjectDir(ctx, event),
+              options,
+            });
             void syncCheckpointAsync(
-              sunsetUrl,
-              authToken,
+              endpoint.url,
+              endpoint.authToken,
               {
                 role: defaultRole,
                 taskKey: "auto-compaction",

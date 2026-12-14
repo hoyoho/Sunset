@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { buildOpencodePlugin } from '../../../scripts/build-opencode-plugin.mjs';
+import {
+  stripJsonc,
+  parseJsonc,
+  parseArgs,
+  installPlugin,
+  uninstallPlugin,
+} from './install.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+test('stripJsonc 与 parseJsonc 正确处理注释、尾逗号与字符串中的 URL', () => {
+  const raw = `{
+    // 顶部注释
+    "mcp": {
+      "sunset": { "url": "http://127.0.0.1:3927/mcp" } /* 行内块注释 */
+    },
+    "plugins": [
+      "existing-plugin",
+    ],
+  }`;
+  const parsed = parseJsonc(raw);
+  assert.equal(parsed.mcp.sunset.url, 'http://127.0.0.1:3927/mcp');
+  assert.deepEqual(parsed.plugins, ['existing-plugin']);
+  assert.ok(!stripJsonc(raw).includes('顶部注释'));
+});
+
+test('parseArgs 正确解析安装与卸载参数', () => {
+  const opts = parseArgs([
+    '--project',
+    './my-app',
+    '--role',
+    'DEV',
+    '--url',
+    'http://127.0.0.1:4000/mcp',
+    '--pulse-interval',
+    '20',
+    '--no-cold-start',
+  ]);
+  assert.equal(opts.mode, 'project');
+  assert.equal(opts.projectDir, './my-app');
+  assert.equal(opts.role, 'DEV');
+  assert.equal(opts.sunsetUrl, 'http://127.0.0.1:4000/mcp');
+  assert.equal(opts.pulseInterval, 20);
+  assert.equal(opts.coldStart, false);
+});
+
+test('OpenCode 插件可编译为单文件并支持全局/工程安装、幂等更新与卸载', async () => {
+  const { outFile } = await buildOpencodePlugin({ pluginRoot: PLUGIN_ROOT });
+  assert.equal(fs.existsSync(outFile), true);
+  const bundleCode = fs.readFileSync(outFile, 'utf8');
+  assert.match(bundleCode, /from\s+["']@opencode\/plugin["']/);
+  assert.match(bundleCode, /sunset-memory-compaction/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-oc-install-'));
+  try {
+    const configDir = path.join(tmpRoot, 'global-config');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(configDir, 'opencode.jsonc'),
+      `{\n  // 保留用户已有配置\n  "theme": "dark",\n  "plugins": ["other-plugin"]\n}\n`,
+      'utf8'
+    );
+
+    const installed = await installPlugin({
+      mode: 'global',
+      configDir,
+      role: 'DEV',
+      sunsetUrl: 'http://127.0.0.1:3927/mcp',
+    });
+    assert.equal(installed.artifactKind, 'dist');
+    assert.equal(fs.existsSync(path.join(installed.pluginDir, 'index.mjs')), true);
+    assert.equal(fs.existsSync(path.join(installed.pluginDir, 'package.json')), true);
+
+    const pkgManifest = JSON.parse(
+      fs.readFileSync(path.join(installed.pluginDir, 'package.json'), 'utf8')
+    );
+    assert.equal(pkgManifest.main, './index.mjs');
+
+    const cfgAfterFirst = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'opencode.jsonc'), 'utf8')
+    );
+    assert.equal(cfgAfterFirst.theme, 'dark');
+    assert.equal(cfgAfterFirst.plugins.length, 2);
+    assert.equal(cfgAfterFirst.plugins[0], 'other-plugin');
+    assert.deepEqual(cfgAfterFirst.plugins[1], {
+      package: './plugins/sunset-memory-compaction',
+      options: { role: 'DEV', sunsetUrl: 'http://127.0.0.1:3927/mcp' },
+    });
+
+    // 幂等重复安装更新选项而不产生重复条目
+    await installPlugin({
+      mode: 'global',
+      configDir,
+      role: 'ARCH',
+    });
+    const cfgAfterSecond = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'opencode.jsonc'), 'utf8')
+    );
+    assert.equal(cfgAfterSecond.plugins.length, 2);
+    assert.equal(cfgAfterSecond.plugins[1].options.role, 'ARCH');
+    assert.equal(
+      cfgAfterSecond.plugins[1].options.sunsetUrl,
+      'http://127.0.0.1:3927/mcp'
+    );
+
+    const uninstalled = uninstallPlugin({ mode: 'global', configDir });
+    assert.equal(uninstalled.removedDir, true);
+    assert.equal(uninstalled.removedFromConfig, true);
+    assert.equal(fs.existsSync(installed.pluginDir), false);
+    const cfgAfterUninstall = JSON.parse(
+      fs.readFileSync(path.join(configDir, 'opencode.jsonc'), 'utf8')
+    );
+    assert.deepEqual(cfgAfterUninstall.plugins, ['other-plugin']);
+
+    // 工程级安装检查
+    const projectDir = path.join(tmpRoot, 'biz-repo');
+    fs.mkdirSync(projectDir, { recursive: true });
+    const projRes = await installPlugin({ mode: 'project', projectDir });
+    assert.equal(projRes.packageRef, './.opencode/plugins/sunset-memory-compaction');
+    assert.equal(fs.existsSync(path.join(projectDir, 'opencode.jsonc')), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

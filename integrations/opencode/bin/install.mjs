@@ -1,0 +1,501 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PACKAGE_ROOT = path.resolve(__dirname, '..');
+const PLUGIN_DIR_NAME = 'sunset-memory-compaction';
+const PLUGIN_PKG_NAME = 'opencode-sunset-memory-compaction';
+
+export function stripJsonc(input) {
+  const text = String(input ?? '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') {
+        inLineComment = false;
+        out += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      } else if (ch === '\n' || ch === '\r') {
+        out += ch;
+      }
+      continue;
+    }
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  // Remove trailing commas outside strings
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+
+  return cleaned;
+}
+
+export function parseJsonc(text) {
+  const trimmed = stripJsonc(text).trim();
+  if (!trimmed) return {};
+  const parsed = JSON.parse(trimmed);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('opencode 配置文件根节点必须是 JSON 对象');
+  }
+  return parsed;
+}
+
+export function parseArgs(argv) {
+  const args = {
+    mode: 'global',
+    projectDir: '',
+    configDir: '',
+    role: '',
+    sunsetUrl: '',
+    authToken: '',
+    pulseInterval: undefined,
+    autoCheckpoint: undefined,
+    coldStart: undefined,
+    writeConfig: true,
+    dryRun: false,
+    uninstall: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    const nextValue = () => {
+      if (i + 1 >= argv.length) {
+        throw new Error(`参数 ${token} 缺少值`);
+      }
+      i += 1;
+      return argv[i];
+    };
+
+    if (token === '--global' || token === '-g') {
+      args.mode = 'global';
+    } else if (token === '--project' || token === '-p') {
+      args.mode = 'project';
+      args.projectDir = nextValue();
+    } else if (token === '--config-dir') {
+      args.configDir = nextValue();
+    } else if (token === '--role') {
+      args.role = nextValue();
+    } else if (token === '--url') {
+      args.sunsetUrl = nextValue();
+    } else if (token === '--token') {
+      args.authToken = nextValue();
+    } else if (token === '--pulse-interval') {
+      const raw = Number(nextValue());
+      if (!Number.isFinite(raw) || raw < 0) {
+        throw new Error('--pulse-interval 必须是非负整数');
+      }
+      args.pulseInterval = Math.floor(raw);
+    } else if (token === '--no-auto-checkpoint') {
+      args.autoCheckpoint = false;
+    } else if (token === '--no-cold-start') {
+      args.coldStart = false;
+    } else if (token === '--no-config') {
+      args.writeConfig = false;
+    } else if (token === '--dry-run') {
+      args.dryRun = true;
+    } else if (token === '--uninstall') {
+      args.uninstall = true;
+    } else if (token === '--help' || token === '-h') {
+      args.help = true;
+    } else {
+      throw new Error(`未知参数：${token}`);
+    }
+  }
+
+  return args;
+}
+
+function defaultGlobalConfigDir(env = process.env) {
+  if (env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.trim()) {
+    return path.join(path.resolve(env.XDG_CONFIG_HOME.trim()), 'opencode');
+  }
+  return path.join(os.homedir(), '.config', 'opencode');
+}
+
+function resolveTarget(opts) {
+  if (opts.mode === 'project') {
+    if (!opts.projectDir || !opts.projectDir.trim()) {
+      throw new Error('--project 需要指定目标工程目录');
+    }
+    const baseDir = path.resolve(opts.projectDir.trim());
+    return {
+      mode: 'project',
+      baseDir,
+      pluginDir: path.join(baseDir, '.opencode', 'plugins', PLUGIN_DIR_NAME),
+      packageRef: `./.opencode/plugins/${PLUGIN_DIR_NAME}`,
+    };
+  }
+
+  const baseDir = opts.configDir && opts.configDir.trim()
+    ? path.resolve(opts.configDir.trim())
+    : defaultGlobalConfigDir();
+  return {
+    mode: 'global',
+    baseDir,
+    pluginDir: path.join(baseDir, 'plugins', PLUGIN_DIR_NAME),
+    packageRef: `./plugins/${PLUGIN_DIR_NAME}`,
+  };
+}
+
+function findConfigFile(baseDir) {
+  const jsoncPath = path.join(baseDir, 'opencode.jsonc');
+  if (fs.existsSync(jsoncPath)) return jsoncPath;
+  const jsonPath = path.join(baseDir, 'opencode.json');
+  if (fs.existsSync(jsonPath)) return jsonPath;
+  return jsoncPath;
+}
+
+function isSunsetPluginEntry(entry) {
+  if (typeof entry === 'string') {
+    return (
+      entry.includes(PLUGIN_DIR_NAME) ||
+      entry.includes(PLUGIN_PKG_NAME) ||
+      entry.endsWith('integrations/opencode') ||
+      entry.endsWith('integrations\\opencode')
+    );
+  }
+  if (entry && typeof entry === 'object' && typeof entry.package === 'string') {
+    return (
+      entry.package.includes(PLUGIN_DIR_NAME) ||
+      entry.package.includes(PLUGIN_PKG_NAME) ||
+      entry.package.endsWith('integrations/opencode') ||
+      entry.package.endsWith('integrations\\opencode')
+    );
+  }
+  return false;
+}
+
+function buildOptionsPatch(opts) {
+  const patch = {};
+  if (opts.role && opts.role.trim()) patch.role = opts.role.trim();
+  if (opts.sunsetUrl && opts.sunsetUrl.trim()) patch.sunsetUrl = opts.sunsetUrl.trim();
+  if (opts.authToken && opts.authToken.trim()) patch.authToken = opts.authToken.trim();
+  if (opts.pulseInterval !== undefined) patch.pulseInterval = opts.pulseInterval;
+  if (opts.autoCheckpoint === false) patch.autoCheckpoint = false;
+  if (opts.coldStart === false) patch.coldStart = false;
+  return patch;
+}
+
+async function resolveArtifactSource(packageRoot, dryRun) {
+  const distFile = path.join(packageRoot, 'dist', 'index.mjs');
+  if (fs.existsSync(distFile)) {
+    return { kind: 'dist', distFile };
+  }
+
+  const repoBuildScript = path.resolve(
+    packageRoot,
+    '..',
+    '..',
+    'scripts',
+    'build-opencode-plugin.mjs'
+  );
+  if (!dryRun && fs.existsSync(repoBuildScript)) {
+    try {
+      const mod = await import(pathToFileURL(repoBuildScript).href);
+      if (typeof mod.buildOpencodePlugin === 'function') {
+        await mod.buildOpencodePlugin({ pluginRoot: packageRoot });
+        if (fs.existsSync(distFile)) {
+          return { kind: 'dist', distFile };
+        }
+      }
+    } catch {
+      // Fallback to copying TypeScript sources if esbuild is unavailable
+    }
+  }
+
+  const srcIndex = path.join(packageRoot, 'src', 'index.ts');
+  const srcInject = path.join(packageRoot, 'src', 'inject.ts');
+  const srcEndpoint = path.join(packageRoot, 'src', 'endpoint.ts');
+  if (fs.existsSync(srcIndex) && fs.existsSync(srcInject)) {
+    return {
+      kind: 'ts',
+      srcIndex,
+      srcInject,
+      srcEndpoint: fs.existsSync(srcEndpoint) ? srcEndpoint : null,
+    };
+  }
+
+  throw new Error('未找到可用的插件产物（dist/index.mjs 或 src/index.ts）');
+}
+
+export async function installPlugin(rawOptions = {}) {
+  const opts = {
+    mode: 'global',
+    writeConfig: true,
+    dryRun: false,
+    ...rawOptions,
+  };
+  const packageRoot = opts.packageRoot ? path.resolve(opts.packageRoot) : PACKAGE_ROOT;
+  const target = resolveTarget(opts);
+  const rootPkg = JSON.parse(
+    fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')
+  );
+  const artifact = await resolveArtifactSource(packageRoot, opts.dryRun);
+
+  const entryPath = artifact.kind === 'dist' ? './index.mjs' : './src/index.ts';
+  const manifest = {
+    name: PLUGIN_PKG_NAME,
+    version: rootPkg.version || '1.0.0',
+    private: true,
+    type: 'module',
+    description: rootPkg.description || '',
+    main: entryPath,
+    exports: { '.': entryPath },
+    peerDependencies: rootPkg.peerDependencies || { '@opencode/plugin': '>=0.1.0' },
+  };
+
+  if (!opts.dryRun) {
+    fs.mkdirSync(target.pluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(target.pluginDir, 'package.json'),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      'utf8'
+    );
+    if (artifact.kind === 'dist') {
+      fs.copyFileSync(artifact.distFile, path.join(target.pluginDir, 'index.mjs'));
+      fs.rmSync(path.join(target.pluginDir, 'src'), { recursive: true, force: true });
+    } else {
+      const srcOut = path.join(target.pluginDir, 'src');
+      fs.mkdirSync(srcOut, { recursive: true });
+      fs.copyFileSync(artifact.srcIndex, path.join(srcOut, 'index.ts'));
+      fs.copyFileSync(artifact.srcInject, path.join(srcOut, 'inject.ts'));
+      if (artifact.srcEndpoint) {
+        fs.copyFileSync(artifact.srcEndpoint, path.join(srcOut, 'endpoint.ts'));
+      }
+    }
+  }
+
+  let configPath = null;
+  let configUpdated = false;
+  if (opts.writeConfig) {
+    configPath = findConfigFile(target.baseDir);
+    const config = fs.existsSync(configPath)
+      ? parseJsonc(fs.readFileSync(configPath, 'utf8'))
+      : {};
+    const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+    const optionsPatch = buildOptionsPatch(opts);
+    const existingIdx = list.findIndex(isSunsetPluginEntry);
+
+    if (existingIdx >= 0) {
+      const prev = list[existingIdx];
+      const prevOpts =
+        prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
+          ? prev.options
+          : {};
+      const mergedOpts = { ...prevOpts, ...optionsPatch };
+      list[existingIdx] =
+        Object.keys(mergedOpts).length > 0
+          ? { package: target.packageRef, options: mergedOpts }
+          : { package: target.packageRef };
+      // Deduplicate any extra historical entries
+      for (let i = list.length - 1; i > existingIdx; i -= 1) {
+        if (isSunsetPluginEntry(list[i])) list.splice(i, 1);
+      }
+    } else {
+      list.push(
+        Object.keys(optionsPatch).length > 0
+          ? { package: target.packageRef, options: optionsPatch }
+          : { package: target.packageRef }
+      );
+    }
+
+    config.plugins = list;
+    configUpdated = true;
+    if (!opts.dryRun) {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    }
+  }
+
+  return {
+    mode: target.mode,
+    pluginDir: target.pluginDir,
+    packageRef: target.packageRef,
+    artifactKind: artifact.kind,
+    configPath,
+    configUpdated,
+    dryRun: Boolean(opts.dryRun),
+  };
+}
+
+export function uninstallPlugin(rawOptions = {}) {
+  const opts = {
+    mode: 'global',
+    writeConfig: true,
+    dryRun: false,
+    ...rawOptions,
+  };
+  const target = resolveTarget(opts);
+  const removedDir = fs.existsSync(target.pluginDir);
+
+  if (!opts.dryRun && removedDir) {
+    fs.rmSync(target.pluginDir, { recursive: true, force: true });
+  }
+
+  let configPath = null;
+  let removedFromConfig = false;
+  if (opts.writeConfig) {
+    configPath = findConfigFile(target.baseDir);
+    if (fs.existsSync(configPath)) {
+      const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
+      if (Array.isArray(config.plugins)) {
+        const filtered = config.plugins.filter((item) => !isSunsetPluginEntry(item));
+        if (filtered.length !== config.plugins.length) {
+          removedFromConfig = true;
+          config.plugins = filtered;
+          if (!opts.dryRun) {
+            fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    mode: target.mode,
+    pluginDir: target.pluginDir,
+    removedDir,
+    configPath,
+    removedFromConfig,
+    dryRun: Boolean(opts.dryRun),
+  };
+}
+
+function printHelp() {
+  console.log(`Sunset OpenCode V2 插件安装器
+
+用法：
+  sunset-opencode-plugin [--global | --project <dir>] [选项]
+
+安装位置：
+  --global, -g              安装到 OpenCode 全局目录（默认：~/.config/opencode）
+  --project, -p <dir>       安装到指定工程的 <dir>/.opencode 目录
+  --config-dir <dir>        自定义全局 OpenCode 配置目录（覆盖 ~/.config/opencode）
+
+插件选项：
+  --role <name>             写入默认角色（如 DEV / ARCH / TEST）
+  --url <sunsetUrl>         写入 Sunset MCP 地址（默认 http://127.0.0.1:3927/mcp）
+  --token <authToken>       写入 Sunset MCP Bearer Token
+  --pulse-interval <n>      设置写入脉冲步数阈值（0 表示关闭）
+  --no-auto-checkpoint      关闭压缩自动镜像 checkpoint
+  --no-cold-start           关闭首轮冷启动提示
+
+其它参数：
+  --no-config               仅复制插件文件，不修改 opencode.jsonc
+  --uninstall               卸载插件并从 opencode.jsonc 移除配置项
+  --dry-run                 仅打印将要执行的操作，不写入文件
+  --help, -h                显示帮助`);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    printHelp();
+    return;
+  }
+
+  if (args.uninstall) {
+    const res = uninstallPlugin(args);
+    const prefix = res.dryRun ? '[dry-run] ' : '';
+    console.log(`${prefix}插件目录：${res.pluginDir}（${res.removedDir ? '已清理' : '不存在'}）`);
+    if (res.configPath) {
+      console.log(
+        `${prefix}配置文件：${res.configPath}（${res.removedFromConfig ? '已移除配置项' : '未包含插件配置'}）`
+      );
+    }
+    return;
+  }
+
+  const res = await installPlugin(args);
+  const prefix = res.dryRun ? '[dry-run] ' : '';
+  console.log(`${prefix}已安装 Sunset OpenCode 插件（${res.artifactKind === 'dist' ? '已编译单文件' : '源码回退'}）：`);
+  console.log(`  插件目录：${res.pluginDir}`);
+  if (res.configUpdated && res.configPath) {
+    console.log(`  配置已更新：${res.configPath}（"package": "${res.packageRef}"）`);
+  }
+  console.log('下一步：执行 opencode reload 并用 opencode plugin list 确认加载。');
+}
+
+const isMain =
+  process.argv[1] &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  main().catch((error) => {
+    console.error(`安装失败：${error?.message || error}`);
+    process.exitCode = 1;
+  });
+}

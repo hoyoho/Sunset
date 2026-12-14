@@ -4,13 +4,21 @@
   "private": true,
   "type": "module",
   "description": "OpenCode V2 plugin: inject Sunset memory recovery directive during session compaction.",
+  "main": "./dist/index.mjs",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./dist/index.mjs"
+  },
+  "bin": {
+    "sunset-opencode-plugin": "./bin/install.mjs"
   },
   "files": [
-    "src"
+    "dist",
+    "bin",
+    "README.md"
   ],
   "scripts": {
+    "build": "node ../../scripts/build-opencode-plugin.mjs",
+    "install:global": "node ./bin/install.mjs --global",
     "test": "node --test"
   },
   "peerDependencies": {

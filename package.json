@@ -16,7 +16,9 @@
     "dev": "npm run vendor && electron .",
     "pack": "npm run vendor && electron-builder --dir --config.electronDist=node_modules/electron/dist",
     "build": "npm run vendor && electron-builder --win --config.electronDist=node_modules/electron/dist",
-    "build:rpm": "npm run vendor && electron-builder --linux rpm --publish never --config.electronDist=node_modules/electron/dist"
+    "build:rpm": "npm run vendor && electron-builder --linux rpm --publish never --config.electronDist=node_modules/electron/dist",
+    "opencode:build": "node scripts/build-opencode-plugin.mjs",
+    "opencode:install": "node integrations/opencode/bin/install.mjs --global"
   },
   "build": {
     "appId": "com.sunset.app",

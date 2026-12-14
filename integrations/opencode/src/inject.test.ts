@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   COLD_START_TAG,
   RECOVERY_TAG,
@@ -12,6 +15,10 @@ import {
   isCompactionSummaryMessage,
   parseCompactionSummary,
 } from "./inject.ts";
+import {
+  DEFAULT_SUNSET_MCP_URL,
+  resolveSunsetEndpoint,
+} from "./endpoint.ts";
 
 const SAMPLE_SUMMARY = `## Objective
 - Fix payment gateway retry backoff and verify sandbox v2.
@@ -169,4 +176,114 @@ test("OpenCode 插件：多行摘要段落完整保留且普通 <details><summar
     content: [{ type: "text", text: "<details><summary>展开日志</summary>\nlog\n</details>" }],
   };
   assert.equal(isCompactionSummaryMessage(normalUserMsg), false);
+});
+
+test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离 Bearer Token", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sunset-endpoint-"));
+  try {
+    const globalDir = path.join(tmpRoot, "global-opencode");
+    const repoDir = path.join(tmpRoot, "project-a");
+    const subDir = path.join(repoDir, "packages", "web");
+    const outsideDir = path.join(tmpRoot, "project-no-cfg");
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(globalDir, "opencode.jsonc"),
+      JSON.stringify({
+        mcp: {
+          sunset: {
+            url: "http://192.168.1.10:3927/mcp",
+            headers: { Authorization: "Bearer global-secret" },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      path.join(repoDir, "opencode.jsonc"),
+      `{
+        // 工程独立端口
+        "mcp": {
+          "sunset": {
+            "type": "remote",
+            "url": "http://127.0.0.1:3928/mcp",
+            "enabled": true,
+          }
+        }
+      }`,
+      "utf8"
+    );
+
+    // 1. 子目录向上查找到工程 opencode.jsonc，并覆盖全局 URL / 不泄露全局 Token
+    const fromSub = resolveSunsetEndpoint({
+      projectDir: subDir,
+      options: {
+        sunsetUrl: "http://127.0.0.1:3999/mcp",
+        authToken: "global-opt-token",
+      },
+      env: { SUNSET_MCP_URL: "http://127.0.0.1:4001/mcp" },
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromSub.source, "project");
+    assert.equal(fromSub.url, "http://127.0.0.1:3928/mcp");
+    assert.equal(fromSub.authToken, "");
+
+    // 2. .opencode/opencode.jsonc 中的 Bearer Token 被正确提取，且禁用项被忽略
+    const repoB = path.join(tmpRoot, "project-b");
+    fs.mkdirSync(path.join(repoB, ".opencode"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoB, ".opencode", "opencode.jsonc"),
+      JSON.stringify({
+        mcp: {
+          sunset_disabled: { url: "http://127.0.0.1:5000/mcp", enabled: false },
+          sunset: {
+            url: "http://10.0.0.5:3930/mcp",
+            headers: { authorization: "Bearer proj-b-token" },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const fromRepoB = resolveSunsetEndpoint({
+      projectDir: repoB,
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromRepoB.source, "project");
+    assert.equal(fromRepoB.url, "http://10.0.0.5:3930/mcp");
+    assert.equal(fromRepoB.authToken, "proj-b-token");
+
+    // 3. 无工程配置时按 环境变量 -> options -> 全局配置 -> 默认 顺序回退
+    const fromEnv = resolveSunsetEndpoint({
+      projectDir: outsideDir,
+      options: { sunsetUrl: "http://127.0.0.1:3999/mcp" },
+      env: { SUNSET_MCP_URL: "http://127.0.0.1:4001/mcp", SUNSET_MCP_TOKEN: "env-tok" },
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromEnv.source, "env");
+    assert.equal(fromEnv.url, "http://127.0.0.1:4001/mcp");
+    assert.equal(fromEnv.authToken, "env-tok");
+
+    const fromGlobal = resolveSunsetEndpoint({
+      projectDir: outsideDir,
+      env: {},
+      globalConfigDir: globalDir,
+    });
+    assert.equal(fromGlobal.source, "global");
+    assert.equal(fromGlobal.url, "http://192.168.1.10:3927/mcp");
+    assert.equal(fromGlobal.authToken, "global-secret");
+
+    const fromDefault = resolveSunsetEndpoint({
+      projectDir: outsideDir,
+      env: {},
+      globalConfigDir: path.join(tmpRoot, "empty-global"),
+    });
+    assert.equal(fromDefault.source, "default");
+    assert.equal(fromDefault.url, DEFAULT_SUNSET_MCP_URL);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
