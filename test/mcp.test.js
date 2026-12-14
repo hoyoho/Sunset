@@ -354,15 +354,19 @@ test('MCP HTTP 错误语义', async (t) => {
 
 test('MCP 非本机监听要求 Bearer Token 鉴权并支持重置', async (t) => {
   const ctx = await createContext(2);
+  let activeService = ctx.service;
   t.after(async () => {
-    await ctx.service.stop();
+    await activeService.stop();
     ctx.cleanup();
   });
 
-  const status = await ctx.service.updateSettings('0.0.0.0', ctx.port, true);
+  const previewToken = 'A1B2C3D4E5F6'.repeat(4).toLowerCase();
+  const status = await ctx.service.updateSettings('0.0.0.0', ctx.port, true, {
+    authToken: previewToken.toUpperCase(),
+  });
   assert.equal(status.running, true);
   assert.equal(status.authRequired, true);
-  assert.ok(typeof status.authToken === 'string' && status.authToken.length >= 32);
+  assert.equal(status.authToken, previewToken);
   assert.ok(!status.endpoint.includes('0.0.0.0'));
 
   const noAuth = await request(ctx.port, {
@@ -391,22 +395,39 @@ test('MCP 非本机监听要求 Bearer Token 鉴权并支持重置', async (t) =
   const ok = await request(ctx.port, {
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${status.authToken}`,
+      Authorization: `Bearer ${previewToken}`,
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
   });
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.json.result, {});
 
-  const rotated = await ctx.service.updateSettings('0.0.0.0', ctx.port, true, {
+  // 模拟重启服务与来回切换本机/非本机 IP：已写入 sunset.db 的令牌保持不变
+  await activeService.stop();
+  activeService = createMcpService({ rootDir: ctx.root, workspace: ctx.workspace });
+  const restarted = await activeService.startFromSettings();
+  assert.equal(restarted.running, true);
+  assert.equal(restarted.authToken, previewToken);
+
+  const loopback = await activeService.updateSettings('127.0.0.1', ctx.port, true);
+  assert.equal(loopback.authRequired, false);
+  assert.equal(loopback.authToken, previewToken);
+
+  const restored = await activeService.updateSettings('0.0.0.0', ctx.port, true, {
+    authToken: 'f'.repeat(48),
+  });
+  assert.equal(restored.authRequired, true);
+  assert.equal(restored.authToken, previewToken);
+
+  const rotated = await activeService.updateSettings('0.0.0.0', ctx.port, true, {
     regenerateToken: true,
   });
-  assert.notEqual(rotated.authToken, status.authToken);
+  assert.notEqual(rotated.authToken, previewToken);
 
   const staleAuth = await request(ctx.port, {
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${status.authToken}`,
+      Authorization: `Bearer ${previewToken}`,
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
   });

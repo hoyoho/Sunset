@@ -608,8 +608,14 @@ class McpService {
       this.settings?.authToken ||
       (await database.getMcpSettings(this.rootDir))?.authToken ||
       '';
-    if (options?.regenerateToken === true || (!isLoopbackIp(trimmedIp) && !authToken)) {
+    if (options?.regenerateToken === true) {
       authToken = generateAuthToken();
+    } else if (!isLoopbackIp(trimmedIp) && !authToken) {
+      const candidate =
+        typeof options?.authToken === 'string' ? options.authToken.trim() : '';
+      authToken = /^[0-9a-f]{32,128}$/i.test(candidate)
+        ? candidate.toLowerCase()
+        : generateAuthToken();
     }
 
     const settings = {
@@ -660,7 +666,7 @@ class McpService {
         ? `http://${displayHostFor(this.ip)}:${this.port}/mcp`
         : null,
       authRequired,
-      authToken: authRequired ? (this.settings?.authToken || null) : null,
+      authToken: this.settings?.authToken || null,
       error: this.error || (hasSettings ? null : '未打开工程目录'),
       rootDir: this.rootDir,
       ipOptions: detectIps(),

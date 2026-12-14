@@ -15,8 +15,16 @@
 
   let deps = null;
   let savingMcp = false;
+  let persistedToken = '';
   let currentToken = '';
+  let copiedInSession = false;
   let openSeq = 0;
+
+  function generatePreviewToken() {
+    const bytes = new Uint8Array(24);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
 
   function showMcpError(message) {
     mcpErrorEl.textContent = message;
@@ -44,8 +52,12 @@
     mcpTokenFieldEl.hidden = !show;
     if (!show) return;
 
-    mcpTokenEl.value = currentToken || '';
-    mcpTokenEl.placeholder = currentToken ? '' : '保存后自动生成';
+    if (!currentToken) {
+      currentToken = persistedToken || generatePreviewToken();
+    }
+
+    mcpTokenEl.value = currentToken;
+    mcpTokenEl.placeholder = '';
     mcpTokenCopyEl.disabled = !currentToken;
     mcpTokenRegenerateEl.disabled = savingMcp;
   }
@@ -68,7 +80,9 @@
     mcpIpEl.replaceChildren();
     mcpPortEl.value = '';
     mcpEnabledEl.checked = false;
+    persistedToken = '';
     currentToken = '';
+    copiedInSession = false;
     updateMcpEnabledText();
     syncTokenField();
     window.SunsetDialogs.open(mcpModalEl);
@@ -95,7 +109,8 @@
       // 开关表示「服务是否真的在运行」：自动启动失败（如端口冲突）时
       // 主进程会保留启用意图，但 UI 必须显示为关闭，避免假开启。
       mcpEnabledEl.checked = status.running === true;
-      currentToken = status.authToken || '';
+      persistedToken = status.authToken || '';
+      currentToken = persistedToken;
       updateMcpEnabledText();
       syncTokenField();
       renderStatus(status);
@@ -126,13 +141,29 @@
       return;
     }
 
+    const hadPersistedToken = Boolean(persistedToken);
+    const isNonLoopback = !isLoopbackSelection(ip);
+    const saveOptions = { ...options };
+    if (!saveOptions.regenerateToken && isNonLoopback && !hadPersistedToken) {
+      if (!currentToken) {
+        currentToken = generatePreviewToken();
+      }
+      saveOptions.authToken = currentToken;
+    }
+
     savingMcp = true;
     mcpSaveEl.disabled = true;
     mcpTokenRegenerateEl.disabled = true;
 
     try {
-      const status = await window.sunset.saveMcpSettings(ip, port, enabled, options);
-      currentToken = status.authToken || '';
+      const status = await window.sunset.saveMcpSettings(
+        ip,
+        port,
+        enabled,
+        saveOptions
+      );
+      persistedToken = status.authToken || '';
+      currentToken = persistedToken;
       syncTokenField();
 
       if (status.error) {
@@ -144,10 +175,20 @@
         return;
       }
 
-      if (options.regenerateToken) {
+      if (saveOptions.regenerateToken) {
+        copiedInSession = false;
         mcpErrorEl.hidden = true;
         renderStatus(status);
         deps.showToast('已重置 MCP 访问令牌');
+        return;
+      }
+
+      if (isNonLoopback && !hadPersistedToken && persistedToken && !copiedInSession) {
+        mcpErrorEl.hidden = true;
+        renderStatus(status);
+        mcpTokenEl.focus();
+        mcpTokenEl.select();
+        deps.showToast('MCP 服务已启动，可直接复制访问令牌');
         return;
       }
 
@@ -170,10 +211,23 @@
     if (!currentToken) return;
     try {
       await window.sunset.copyText(currentToken);
+      copiedInSession = true;
       deps.showToast('已复制 MCP 访问令牌');
     } catch (error) {
       showMcpError(deps.errorText(error));
     }
+  }
+
+  function handleRegenerateClick() {
+    if (savingMcp) return;
+    if (!persistedToken) {
+      copiedInSession = false;
+      currentToken = generatePreviewToken();
+      syncTokenField();
+      deps.showToast('已刷新待保存的 MCP 访问令牌');
+      return;
+    }
+    save({ regenerateToken: true });
   }
 
   function bindEvents() {
@@ -182,9 +236,7 @@
     mcpEnabledEl.addEventListener('change', updateMcpEnabledText);
     mcpIpEl.addEventListener('change', syncTokenField);
     mcpTokenCopyEl.addEventListener('click', copyToken);
-    mcpTokenRegenerateEl.addEventListener('click', () =>
-      save({ regenerateToken: true })
-    );
+    mcpTokenRegenerateEl.addEventListener('click', handleRegenerateClick);
     mcpPortEl.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();
