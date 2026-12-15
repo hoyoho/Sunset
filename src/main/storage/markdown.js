@@ -18,7 +18,7 @@ async function assertWritableLatest(rootDir, target, options = {}) {
     comments.length > 0
   ) {
     throw Object.assign(new Error('文件包含评论，禁止编辑'), {
-      code: 'DOCUMENT_HAS_COMMENTS', recovery: { tool: 'get_comments' },
+      code: 'DOCUMENT_HAS_COMMENTS', recovery: { tool: 'manage_comments', action: 'list' },
     });
   }
 

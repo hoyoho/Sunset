@@ -3,28 +3,87 @@
 const VIEW_KEY_SCHEMA = {
   category: {
     type: 'string',
-    description: '分类名称（可用 / 分隔多级目录）',
+    description: '分类目录名（可用 / 分隔多级目录，如 "04_架构设计" 或 "13_会话历史/ses_xxx"）',
   },
   document: {
     type: 'string',
     description:
-      '最后一级文档名称（不含 /；多级子目录前缀请放入 category，如 category="13_会话历史/ses_xxx", document="transcript"）',
+      '最后一级文档名（不含 /；多级子目录前缀请放入 category，如 category="13_会话历史/ses_xxx", document="transcript"）',
   },
 };
+
+function handleManageComments(workspace, args) {
+  switch (args.action) {
+    case 'list':
+      return workspace.getComments(args.category, args.document, args.version);
+    case 'add': {
+      const missing = ['line', 'text'].filter(
+        (key) => args[key] === undefined || args[key] === null
+      );
+      if (missing.length > 0) {
+        throw Object.assign(
+          new Error(`action=add 缺少必填参数：${missing.join('、')}`),
+          { code: 'MISSING_ARGUMENT', recovery: { required: missing } }
+        );
+      }
+      return workspace.addComment(args.category, args.document, args);
+    }
+    case 'update':
+      if (!args.commentId || !String(args.commentId).trim()) {
+        throw Object.assign(
+          new Error('action=update 缺少必填参数：commentId'),
+          { code: 'MISSING_ARGUMENT', recovery: { required: ['commentId'] } }
+        );
+      }
+      return workspace.updateComment(args.category, args.document, args);
+    case 'delete':
+      if (!args.commentId || !String(args.commentId).trim()) {
+        throw Object.assign(
+          new Error('action=delete 缺少必填参数：commentId'),
+          { code: 'MISSING_ARGUMENT', recovery: { required: ['commentId'] } }
+        );
+      }
+      return workspace.deleteComment(args.category, args.document, args);
+    default:
+      throw Object.assign(
+        new Error(
+          `不支持的 action：${args.action}，可选值为 list/add/update/delete`
+        ),
+        { code: 'INVALID_ARGUMENT' }
+      );
+  }
+}
 
 function createToolDefinitions(workspace) {
   return [
     {
       name: 'search_project',
       description:
-        '文档位置未知时，跨文档搜索最新版本的正文（默认排除 13_会话历史；检索冷会话历史请传 typeId="session-archive"）。带 entryId 的命中可用 get_entries 读取完整条目；其他命中用 read_source 并将 line 作为 offset。nextOffset 可取下一页。',
+        '文档位置未知时，跨文档搜索最新版本的正文（默认排除 13_会话历史；检索冷会话历史请传 typeId="session-archive"）。已知目标文档路径时改用 search_source，语义/按角色检索项目记忆改用 search_memory。带 entryId 的命中可用 get_entries 读取完整条目；其他命中用 read_source 并将 line 作为 offset。nextOffset 可取下一页。',
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string', minLength: 1 },
-          typeId: { type: 'string' },
-          offset: { type: 'integer', minimum: 0 },
-          limit: { type: 'integer', minimum: 1, maximum: 100 },
+          query: {
+            type: 'string',
+            minLength: 1,
+            description: '检索关键词或短语，不能为空',
+          },
+          typeId: {
+            type: 'string',
+            description:
+              '可选，按文档类型 ID 过滤（如 system-requirement、architecture-design、test-case、issue-tracking、project-memory、session-archive 等）；检索 13_会话历史 必须传 session-archive',
+          },
+          offset: {
+            type: 'integer',
+            minimum: 0,
+            description: '分页偏移量，默认 0（可传上次返回的 nextOffset）',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 100,
+            description: '单页最多返回命中条数，默认 20，最大 100',
+          },
         },
         required: ['query'],
       },
@@ -33,7 +92,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_file_view',
       description:
-        '浏览项目目录树，返回名称、类型和子节点。按内容找文档用 search_project，读取某份文档的章节目录用 get_outline。',
+        '浏览项目目录树，返回分类/文档名称、类型与子节点结构。按正文内容查找文档请用 search_project；读取某份文档内部章节大纲请用 get_outline。',
       inputSchema: {
         type: 'object',
         properties: {},
@@ -43,14 +102,15 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_info',
       description:
-        '了解目标目录或最新文档的类型、状态与字段。suggestedTools 是常用操作的推荐子集。verbose=true 时 mcpTools 列出类型支持的工具，availableTools 列出针对当前目标和状态可选的操作，statusTargets 列出可切换到的新状态。调用时仍校验参数、目录内容和确认条件。详细结果还含表单与版本列表。',
+        '查看目标目录或最新文档的类型、状态、评论数（commentCount）、创建/更新时间（createdAt/updatedAt）、最新版本号、字段说明与可执行操作（统一替代独立状态查询）。suggestedTools 是当前状态的推荐操作子集；verbose=true 时返回版本列表、mcpTools、availableTools（当前状态下允许的工具）、statusTargets 与表单定义。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           verbose: {
             type: 'boolean',
-            description: '返回完整元数据（含 UI 用的 actions/forms/版本列表），默认 false',
+            description:
+              '返回完整元数据（含版本列表、mcpTools、availableTools 与表单定义），默认 false',
           },
         },
         required: ['category'],
@@ -62,14 +122,15 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'get_outline',
-      description: '已知文档时，读取指定版本的章节标题与行号。省略 version 使用最新版本。',
+      description:
+        '已知文档时读取指定版本的章节标题与行号（省略 version 使用最新版本），适合在 read_source(headingPath) 前快速定位长文档结构。不要用于浏览项目目录树（用 get_file_view）。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           version: {
             type: 'string',
-            description: '版本号，默认最大版本',
+            description: '版本号，省略默认最大版本',
           },
         },
         required: ['category', 'document'],
@@ -84,7 +145,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'diff_versions',
       description:
-        '对比文档两个版本之间的行级正文差异（默认对比最新版本与其上一版本）。用于迭代后复核改动。',
+        '对比版本化文档两个版本之间的行级正文差异及附件目录变更（assetChanges：新增/删除/修改的附件，默认对比最新版本与上一版本）。仅适用于拥有至少两个版本的版本化文档；对比单一历史版本原文请用 read_source。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -115,7 +176,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'check_traceability',
       description:
-        '检查全项目 SR/AR/TC/Commit/问题 的追溯覆盖率、未拆解/未测试需求与断链引用；传入 entryId 时返回该条目的上下游影响范围。',
+        '检查全项目 SR/AR/TC/Commit/问题 的追溯覆盖率、未拆解或未测试条目与断链引用（自动排除 10_项目记忆 与 13_会话历史）；传入 entryId 时只返回该条目的上下游影响范围。不要用于检索正文或记忆（用 search_project / search_memory）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -131,7 +192,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_context_brief',
       description:
-        '冷启动或上下文压缩恢复首选：单次调用按优先级与预算拉取当前角色的 Active Checkpoint、公共层及本角色硬约束（constraint/pinned）、相关踩坑记录（pitfall）与关键决策/事实。多角色记忆默认共享可读，并按本角色 > 公共层 > 其他角色加权排序且标明来源 role。',
+        '冷启动或上下文压缩恢复首选：单次调用按优先级与预算拉取当前角色的 Active Checkpoint、公共层与本角色硬约束（constraint/pinned）、相关踩坑记录（pitfall）与关键决策/事实。多角色记忆默认共享可读，并按本角色 > 公共层 > 其他角色排序且标明来源 role。仅需定向关键词搜索历史记忆时用 search_memory。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -181,7 +242,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'search_memory',
       description:
-        '多角色多词加权检索项目记忆。支持中英文分词加权、按 role/roles/type/scope/status 过滤；默认共享读取所有角色并按本角色 > 公共层 > 其他角色排序，仅返回 active 条目（传 status="all" 可看历史）。读取全文请用 get_entries + entryId。',
+        '按关键词、角色、大类或作用域定向检索 10_项目记忆（支持中英文分词 + 语义概念混合召回；仅返回 active 条目，传 status="all" 可看历史）。冷启动恢复请先用 get_context_brief；检索需求/设计/会话历史等非记忆文档请用 search_project。读取条目全文请用 get_entries + entryId。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -218,7 +279,13 @@ function createToolDefinitions(workspace) {
             default: true,
             description: '启用本地语义概念向量 + 词法 RRF 混合检索（默认 true，支持零字面重叠同义词召回）',
           },
-          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 100,
+            default: 20,
+            description: '最多返回条目数，默认 20，最大 100',
+          },
         },
       },
       handler: (args) => workspace.searchMemory(args),
@@ -226,7 +293,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_memory',
       description:
-        '保存可指导后续任务的长期记忆（红线约束 constraint、踩坑避雷 pitfall、关键决策 decision、环境事实 fact、流程经验 workflow）。传 role + type 时自动路由到对应角色目录及大类文档，不存在则自动创建（省略 role 写入共享目录）；一次性进度请用 save_checkpoint。更新旧条目传 entryId（无需记住原文档位置，可传 expectHash）。取代旧结论时传 supersedes 自动将旧条目置为 superseded。similar_entries 表示尚未写入，确认非重复后才传 allowSimilar=true。',
+        '保存可指导后续任务的长期项目记忆（红线约束 constraint、踩坑避雷 pitfall、关键决策 decision、环境事实 fact、流程经验 workflow）。传 role + type 时自动路由到对应角色目录及大类文档，不存在则自动创建（省略 role 写入共享目录）。一次性任务进度与工作现场请改用 save_checkpoint。更新旧条目传 entryId（可传 expectHash）；取代旧结论传 supersedes 自动标记旧条目为 superseded；返回 similar_entries 时表示尚未写入，确认非重复后传 allowSimilar=true。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -236,14 +303,14 @@ function createToolDefinitions(workspace) {
           },
           category: VIEW_KEY_SCHEMA.category,
           document: VIEW_KEY_SCHEMA.document,
-          title: { type: 'string', description: '使用后续任务能搜到的主题，如「记忆写入超时后的重试」，避免用日期或任务进度命名。' },
-          content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外。' },
+          title: { type: 'string', description: '使用后续任务能搜到的主题，如「记忆写入超时后的重试」，避免用日期或任务进度命名' },
+          content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外' },
           type: {
             type: 'string',
             description: '记忆大类：constraint（红线与约束）/ pitfall（踩坑与避雷）/ decision（关键决策）/ fact（环境与事实）/ workflow（流程与经验）',
           },
           scope: { type: 'string', description: '适用模块/路径作用域，如 global、kernel/dsi、src/main/mcp' },
-          source: { type: 'string', description: '证据来源（关联代码路径、文档路径、Commit 或 BUG/SR ID，如 src/main/mcp.js#L1501, BUG-012）；audit_memory 会自动校验文件是否存在' },
+          source: { type: 'string', description: '证据来源（关联代码路径、文档路径、Commit 或 BUG/SR ID，如 src/main/mcp.js#L1501, BUG-012）；audit_memory 会校验文件是否存在' },
           status: {
             type: 'string',
             enum: ['active', 'superseded', 'archived'],
@@ -270,7 +337,11 @@ function createToolDefinitions(workspace) {
             ],
             description: '可选，本次新结论取代的旧条目 ID（单个或数组），写入成功后自动将旧条目标为 superseded',
           },
-          allowSimilar: { type: 'boolean', default: false },
+          allowSimilar: {
+            type: 'boolean',
+            default: false,
+            description: '确认与 similar_entries 返回的已有条目并非重复后，置为 true 强制写入，默认 false',
+          },
         },
       },
       handler: (args) => workspace.saveMemory(args),
@@ -278,7 +349,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_checkpoint',
       description:
-        '保存或按字段增量更新当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储：未传字段保持原值，传 "" 可清空单个旧字段（如 blockers=""），传 clear=true 删除整条 checkpoint；不接受未定义参数或全空新建。',
+        '保存或按字段增量更新当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储：未传字段保持原值，传 "" 可清空单个旧字段，传 clear=true 删除整条 checkpoint；不接受全空新建。需要跨任务沉淀长期规则或避坑经验请用 save_memory。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -301,7 +372,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'get_checkpoint',
-      description: '读取指定角色的工作现场 checkpoint；传 includePeers=true 可同时查看其他角色的协作进度，传 all=true 列出全部 checkpoint。',
+      description:
+        '快速读取指定角色的工作现场 checkpoint（传 includePeers=true 可查看协作者进度，传 all=true 列出全部）。仅用于定向查看或核对工作现场；冷启动或上下文压缩恢复需要同时拉取长期记忆约束与踩坑时，请直接用 get_context_brief。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -309,7 +381,13 @@ function createToolDefinitions(workspace) {
           taskKey: { type: 'string', description: '可选，指定任务 key；省略返回该角色最近更新的一条' },
           includePeers: { type: 'boolean', default: false, description: '是否同时返回其他角色的 checkpoint' },
           all: { type: 'boolean', default: false, description: '是否列出全部 checkpoint' },
-          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 100,
+            default: 20,
+            description: '列出多条 checkpoint 时最多返回条数，默认 20，最大 100',
+          },
         },
       },
       handler: (args) => workspace.getCheckpoint(args),
@@ -317,7 +395,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'audit_memory',
       description:
-        '确定性记忆体检（零 LLM 依赖）：按角色/大类/状态汇总记忆分布，扫出疑似重复条目、长期未命中（stale）条目、缺少 type/scope/tags 的不完整条目，以及已取代条目校验结果。适合作为记忆整理与 GUI 健康看板的数据源。',
+        '确定性记忆体检（零 LLM 依赖）：按角色/大类/状态汇总 10_项目记忆 分布，排查疑似重复条目、长期未命中（stale）条目、缺少 type/scope/tags 的不完整条目以及已失效源码证据路径。适合定期整理记忆时使用；日常检索记忆请用 search_memory。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -332,7 +410,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_entries',
       description:
-        '获取结构化条目。默认只返回骨架（id/title/line/type/tags/chars/hash），不含正文；传 includeContent=true 返回完整字段。传 entryId 读取单条详情。支持 type/tag 过滤与 limit/offset 分页；includeTags=false 可省掉 tags 数组',
+        '读取结构化文档（需求/设计条目/测试用例/缺陷/记忆等）的条目列表或单条详情。默认返回轻量骨架（id/title/line/type/tags/chars/hash），传 includeContent=true 返回完整字段；传 entryId 读取单条详情。自由文本文档（如 04_架构设计、11_规范文件、13_会话历史）请用 read_source。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -381,12 +459,13 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'create_file',
-      description: '在指定分类下新增文件',
+      description:
+        '在指定分类目录下创建新文档（版本化文档自动初始化 v0.1，结构化模板自动初始化表头）。不要用于创建子目录（用 create_directory）；写入长期记忆优先用 save_memory 自动建档。',
       inputSchema: {
         type: 'object',
         properties: {
           category: VIEW_KEY_SCHEMA.category,
-          name: { type: 'string', description: '文件名称（不含版本号）' },
+          name: { type: 'string', description: '文档名称（不含版本号或 .md 后缀）' },
         },
         required: ['category', 'name'],
       },
@@ -394,12 +473,13 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'create_directory',
-      description: '在指定分类下新增子目录（分类层级）',
+      description:
+        '在支持多级嵌套的分类下新增子目录（可先用 get_info 查看 capabilities.createDirectory）。不要用于创建 Markdown 文档（用 create_file）。',
       inputSchema: {
         type: 'object',
         properties: {
           category: VIEW_KEY_SCHEMA.category,
-          name: { type: 'string', description: '目录名称' },
+          name: { type: 'string', description: '子目录名称（不能包含 / 或保留名）' },
         },
         required: ['category', 'name'],
       },
@@ -409,27 +489,27 @@ function createToolDefinitions(workspace) {
     {
       name: 'patch_entry',
       description:
-        '结构化条目编辑。项目记忆的新增和更新优先用 save_memory，任务过程留在当前会话。新建用 operation=insert + title + fields（不需要 entryId）；更新用 operation=update 按字段合并；追加用 operation=append（仅限有 content 字段的类型）；删除用 operation=delete（含 ## 标题行，并同步调整评论行号）。仅最大版本、编辑状态。返回只含定位信息与 changed，不回传正文；insert 若命中相似标题会返回 similar',
+        '结构化文档条目编辑（仅限结构化类型最新可编辑版本）。新增用 operation=insert + title + fields（不需要 entryId）；更新用 operation=update 按字段合并；追加用 operation=append；删除用 operation=delete（含 ## 标题行并重排评论行号）。项目记忆优先用 save_memory；自由文本文档请用 patch_source。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
-          version: { type: 'string', description: '版本号，默认最大版本' },
+          version: { type: 'string', description: '版本号，省略默认最大版本' },
           operation: {
             type: 'string',
             enum: ['update', 'insert', 'append', 'delete'],
             description:
-              '默认 update；append 追加到 content 末尾；delete 删除整条（含标题行）',
+              '操作类型，默认 update；insert 新建条目；append 追加到 content 末尾；delete 删除整条（含标题行）',
           },
           entryId: {
             type: 'string',
-            description: '条目 ID，update/append/delete 必填',
+            description: '条目 ID，update/append/delete 时必填',
           },
-          title: { type: 'string', description: '条目标题' },
+          title: { type: 'string', description: '条目标题（insert 时必填）' },
           fields: {
             type: 'object',
             description:
-              '要更新的字段；未传字段保持不变。字段用途与填写角色见 get_info.fieldGuide',
+              '要设置或更新的字段键值对；未传字段保持不变。字段名与填写角色见 get_info.fieldGuide',
             additionalProperties: true,
           },
           text: {
@@ -450,26 +530,53 @@ function createToolDefinitions(workspace) {
     {
       name: 'patch_source',
       description:
-        '自由文本精确编辑：按 oldString 字面匹配替换为 newString（类似编辑器 edit）；默认要求唯一匹配，replaceAll=true 替换全部；仅最大版本、编辑状态',
+        '自由文本文档局部精确编辑（仅限最新可编辑版本且无评论）：支持单处替换（oldString/newString，可选 replaceAll=true）或原子批量替换（edits 数组：全部匹配均按原文件定位且互不重叠，任一失败则整批不落盘并报错）。结构化文档请用 patch_entry；整篇重写才用 write_source。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
-          version: { type: 'string', description: '版本号，默认最大版本' },
+          version: { type: 'string', description: '版本号，省略默认最大版本' },
           oldString: {
             type: 'string',
-            description: '要替换的原文，字面匹配，需包含足够上下文以保证唯一',
+            description:
+              '单处编辑模式：待替换原文（字面匹配，自动兼容 LF/CRLF），需包含足够上下文以保证唯一；与 edits 二选一',
           },
           newString: {
             type: 'string',
-            description: '替换后的内容',
+            description: '单处编辑模式：替换后的内容（空字符串表示删除）；与 edits 二选一',
           },
           replaceAll: {
             type: 'boolean',
-            description: '替换所有匹配，默认 false',
+            default: false,
+            description: '单处编辑模式：是否替换全部匹配，默认 false',
+          },
+          edits: {
+            type: 'array',
+            minItems: 1,
+            description:
+              '原子批量编辑模式：按原文件定位多处不重叠修改并一次提交；任一项失败或区间重叠则全批中止不改文件。与 oldString/newString 二选一',
+            items: {
+              type: 'object',
+              properties: {
+                oldString: {
+                  type: 'string',
+                  description: '待替换原文（非空字面匹配，自动兼容 LF/CRLF）',
+                },
+                newString: {
+                  type: 'string',
+                  description: '替换后的内容',
+                },
+                replaceAll: {
+                  type: 'boolean',
+                  default: false,
+                  description: '是否替换该原文的全部匹配，默认 false',
+                },
+              },
+              required: ['oldString', 'newString'],
+            },
           },
         },
-        required: ['category', 'document', 'oldString', 'newString'],
+        required: ['category', 'document'],
       },
       handler: (args) =>
         workspace.patchSource(args.category, args.document, args),
@@ -477,7 +584,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'iterate_document',
       description:
-        '将文档迭代到下一个版本（需基线或评审状态），新版本为可编辑状态',
+        '将已冻结的版本化文档（需处于 baseline 或 review 状态）迭代出下一个可编辑版本（同步复制正文与当前版本附件到新版本目录）。当前已是 editable 状态或非版本化文档无需也不能迭代。',
       inputSchema: {
         type: 'object',
         properties: VIEW_KEY_SCHEMA,
@@ -489,21 +596,23 @@ function createToolDefinitions(workspace) {
     {
       name: 'read_source',
       description:
-        '按文件视图 + 版本号读取原文；支持 offset/limit 行范围和 headingPath 章节读取。默认返回 content；numbered=true 时只返回带行号的 numbered（不再返回 content）',
+        '读取文档（或历史版本、13_会话历史 transcript）的 Markdown/JSONL 原文。支持 offset/limit 行范围与 headingPath 章节过滤，长文档建议先用 get_outline 再分段读。numbered=true 时只返回带行号的 numbered 文本（适合为 manage_comments 确定行号）。读取图片/PDF 等附件请用 read_asset。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           version: {
             type: 'string',
-            description: '版本号，默认最大版本',
+            description: '版本号，省略默认最大版本',
           },
           offset: {
-            type: 'number',
+            type: 'integer',
+            minimum: 1,
             description: '起始行号，从 1 开始；默认 1',
           },
           limit: {
-            type: 'number',
+            type: 'integer',
+            minimum: 1,
             description: '最多返回行数；省略时返回整篇或整节',
           },
           headingPath: {
@@ -531,7 +640,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'search_source',
       description:
-        '已知文档时检索正文，可指定历史版本。返回命中行号、片段和上下文，单行默认截断到 500 字符，truncated 标记是否截断。',
+        '已知目标文档时在其指定版本（默认最新）内检索正文（支持 13_会话历史 transcript / transcript_full），返回命中行号、原文片段与前后文；单行默认截断到 500 字符（truncated 标记是否截断）。不知道文档名称时请用 search_project。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -566,17 +675,58 @@ function createToolDefinitions(workspace) {
         }),
     },
     {
-      name: 'get_comments',
+      name: 'manage_comments',
       description:
-        '以文件视图 + 版本号为 Key 获取评论，含评论者角色 role、创建时间 createdAt 与更新时间 updatedAt',
+        '管理文档指定版本的评审评论（list 查看列表 / add 新增 / update 修改 / delete 删除）。版本化文档需处于 review 状态才可新增或修改评论，问题跟踪文档在 editable 状态即可评论；不确定当前权限时先看 get_info 的 state.canAddComment / canModifyComment。仅确认评论总数无需调用本工具，get_info 已返回 commentCount。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
+          action: {
+            type: 'string',
+            enum: ['list', 'add', 'update', 'delete'],
+            description:
+              '操作类型：list 查看评论列表（含 role/createdAt/updatedAt）；add 新增评论（需传 line、text）；update 修改评论（需传 commentId）；delete 删除评论（需传 commentId）',
+          },
           version: {
             type: 'string',
-            description: '版本号，默认最大版本',
+            description: '版本号，省略默认最大版本',
           },
+          commentId: {
+            type: 'string',
+            description: '评论 ID（action=update 或 delete 时必填）',
+          },
+          line: {
+            type: 'integer',
+            minimum: 1,
+            description: '源码行号，从 1 开始（action=add 时必填，update 时可选）',
+          },
+          text: {
+            type: 'string',
+            description: '评论内容（action=add 时必填，update 时可选）',
+          },
+          quote: {
+            type: 'string',
+            description: '引用原文片段（add/update 可选；add 省略时默认取对应行内容）',
+          },
+          role: {
+            type: 'string',
+            description: '评论者角色，如 BA/SE/DEV/TEST/QA；add 省略时默认 agent',
+          },
+        },
+        required: ['category', 'document', 'action'],
+      },
+      handler: (args) => handleManageComments(workspace, args),
+    },
+    {
+      name: 'get_comments',
+      hiddenFromList: true,
+      description: '兼容别名：读取指定版本评论（请改用 manage_comments(action="list")）',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          version: { type: 'string', description: '版本号，默认最大版本' },
         },
         required: ['category', 'document'],
       },
@@ -589,13 +739,14 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'add_comment',
-      description: '在指定版本的源码行添加评审意见。版本化文档需处于评审状态，问题跟踪文档可在可编辑状态评论。可通过 get_info 查看当前操作。',
+      hiddenFromList: true,
+      description: '兼容别名：新增评论（请改用 manage_comments(action="add")）',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           version: { type: 'string', description: '版本号，默认最大版本' },
-          line: { type: 'number', description: '行号，从 1 开始' },
+          line: { type: 'integer', minimum: 1, description: '行号，从 1 开始' },
           text: { type: 'string', description: '评论内容' },
           quote: { type: 'string', description: '引用文本，默认取对应行内容' },
           role: {
@@ -609,14 +760,15 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'update_comment',
-      description: '以文件视图 + 版本号为 Key 修改评论',
+      hiddenFromList: true,
+      description: '兼容别名：修改评论（请改用 manage_comments(action="update")）',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           version: { type: 'string', description: '版本号，默认最大版本' },
           commentId: { type: 'string', description: '评论 ID' },
-          line: { type: 'number', description: '新的行号' },
+          line: { type: 'integer', minimum: 1, description: '新的行号' },
           text: { type: 'string', description: '新的评论内容' },
           quote: { type: 'string', description: '新的引用文本' },
           role: { type: 'string', description: '新的评论者角色' },
@@ -628,7 +780,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'delete_comment',
-      description: '以文件视图 + 版本号为 Key 删除评论',
+      hiddenFromList: true,
+      description: '兼容别名：删除评论（请改用 manage_comments(action="delete")）',
       inputSchema: {
         type: 'object',
         properties: {
@@ -643,8 +796,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'get_status',
-      description:
-        '查询指定版本的状态、评论数、创建和更新时间。省略 version 使用最新版本。需要字段或可执行操作时直接用 get_info。',
+      hiddenFromList: true,
+      description: '兼容别名：查询状态（请改用 get_info）',
       inputSchema: {
         type: 'object',
         properties: {
@@ -662,7 +815,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'set_status',
-      description: '设置最大版本的状态（基线/评审）',
+      description:
+        '流转版本化文档最大版本的状态（可选值以 get_info.statusTargets 为准，常见为 review 送审或 baseline 归档定版）。一旦置为 review 或 baseline 即锁定直接编辑，后续修改需先调用 iterate_document 生成新版本；非版本化文档不支持此工具。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -685,7 +839,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'write_source',
       description:
-        '替换整份自由文本文档的 Markdown 正文。仅在确需全文覆盖时使用，局部修改用 patch_source。仅限最新可编辑版本。',
+        '整篇覆盖自由文本文档最新可编辑版本的 Markdown 正文。仅在新建后首次落稿或确需全文重写时使用，局部修改务必用 patch_source；结构化文档请用 patch_entry。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -693,7 +847,7 @@ function createToolDefinitions(workspace) {
           version: { type: 'string', description: '版本号，默认最大版本' },
           content: {
             type: 'string',
-            description: '新的 Markdown 原文',
+            description: '完整的 Markdown 原文',
           },
         },
         required: ['category', 'document', 'content'],
@@ -708,7 +862,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'delete_file',
-      description: '删除文档（含全部版本，需文档处于可删除状态）',
+      description:
+        '永久删除整份文档（含所有历史版本与附件，不可恢复），仅当文档处于可删除状态（见 get_info.state.canDeleteDocument）时可用。不要用于删除分类目录（用 delete_directory）或单个附件（用 delete_asset）。',
       inputSchema: {
         type: 'object',
         properties: VIEW_KEY_SCHEMA,
@@ -720,7 +875,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'delete_directory',
       description:
-        '删除分类目录（仅允许删除空目录；删除文档请用 delete_file）',
+        '删除已清空的子目录（仅允许删除空目录；若目录内仍有文档或非空子目录将报错）。删除文档请用 delete_file。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -776,26 +931,26 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_asset',
       description:
-        '向文档当前可编辑版本目录保存或覆盖附件（图片：.png/.jpg/.jpeg/.webp/.gif/.svg/.bmp；工程文档与图表源码：.pdf/.csv/.tsv/.json/.yaml/.yml/.xml/.txt/.log/.drawio/.excalidraw/.puml/.plantuml；上限 10MB）。数据支持 sourcePath（同机本地路径）、dataBase64 或 textContent（仅文本/SVG）。版本化文档会写入独立版本目录 _vX.Y/，返回 Markdown 可直接写正文的 ./相对路径，无需关心版本号前缀。',
+        '向文档当前可编辑版本目录保存或覆盖附件（图片：.png/.jpg/.jpeg/.webp/.gif/.svg/.bmp；工程/图表：.pdf/.csv/.tsv/.json/.yaml/.yml/.xml/.txt/.log/.drawio/.excalidraw/.puml/.plantuml；单文件上限 10MB）。数据三选一：sourcePath（仅限本机 loopback 监听模式且源文件扩展名需与 name 一致）、dataBase64 或 textContent（仅文本/SVG）。版本化文档会自动存入 _vX.Y/ 并隔离历史版本，返回 encodedRelativePath 与可直接嵌入正文的 markdown 片段。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
           name: {
             type: 'string',
-            description: '相对附件文件名或子路径，如 arch.png 或 images/arch.png（不能包含 .. 或 .md）',
+            description: '相对附件文件名或子路径，如 arch.png 或 images/arch.png（不能包含 .. 或 .md，且需在白名单内）',
           },
           sourcePath: {
             type: 'string',
-            description: '可选，同机源文件绝对/相对路径（最省 token；与 dataBase64 / textContent 三选一）',
+            description: '可选，本机源文件路径（仅本机 loopback 模式可用，最省 token；扩展名须与 name 同类；与 dataBase64 / textContent 三选一）',
           },
           dataBase64: {
             type: 'string',
-            description: '可选，Base64 编码字节内容或 data URL（跨机传图；与 sourcePath / textContent 三选一）',
+            description: '可选，Base64 编码字节内容或 data URL（跨机或非本机监听模式使用；与 sourcePath / textContent 三选一）',
           },
           textContent: {
             type: 'string',
-            description: '可选，纯文本或 SVG 源码内容（仅限 .svg/.json/.yaml/.csv/.puml 等文本格式；三选一）',
+            description: '可选，纯文本或 SVG 源码内容（仅限 .svg/.json/.yaml/.csv/.puml 等文本格式；与 sourcePath / dataBase64 三选一）',
           },
           overwrite: {
             type: 'boolean',
@@ -810,12 +965,13 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'list_assets',
-      description: '列出文档指定版本（默认最新版本）目录下的所有附件及相对引用路径。',
+      description:
+        '列出文档指定版本（省略默认最新版本）目录下的所有附件元数据及相对引用路径，也适用于查看 13_会话历史/<sessionId>（document="transcript"）中归档的图片列表。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
-          version: { type: 'string', description: '版本号，默认最大版本' },
+          version: { type: 'string', description: '版本号，省略默认最大版本' },
         },
         required: ['category', 'document'],
       },
@@ -825,13 +981,13 @@ function createToolDefinitions(workspace) {
     {
       name: 'read_asset',
       description:
-        '读取文档附件内容：位图直接返回 MCP 原生 image 块供多模态模型看图；SVG 与文本附件返回原文；PDF 默认返回 Base64。省略 version 使用最新版本。',
+        '读取文档或 13_会话历史/<sessionId>（document="transcript"）中的附件内容：位图直接返回原生 MCP image 块供多模态模型看图；SVG 与文本附件返回原文；PDF 默认返回 Base64。省略 version 使用最新版本。',
       inputSchema: {
         type: 'object',
         properties: {
           ...VIEW_KEY_SCHEMA,
-          name: { type: 'string', description: '附件相对路径（如 aaa.png 或 images/arch.svg）' },
-          version: { type: 'string', description: '版本号，默认最大版本' },
+          name: { type: 'string', description: '附件相对路径（如 arch.png 或 images/arch.svg；会话归档图片见 transcript 占位符）' },
+          version: { type: 'string', description: '版本号，省略默认最大版本' },
           includeBase64: {
             type: 'boolean',
             default: true,
@@ -845,7 +1001,8 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'delete_asset',
-      description: '删除最新可编辑版本目录中的指定附件（不影响历史版本目录中的原附件）。',
+      description:
+        '从文档最新可编辑版本目录中删除指定附件（历史版本目录内的同名附件不受影响）。仅适用于可编辑状态的文档；不要用于删除 Markdown 正文（用 delete_file 或 patch_source）。',
       inputSchema: {
         type: 'object',
         properties: {

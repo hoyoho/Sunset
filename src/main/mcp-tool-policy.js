@@ -12,6 +12,7 @@ const BASE_MCP_TOOLS = [
   'read_asset',
   'list_assets',
   'delete_asset',
+  'manage_comments',
   'get_comments',
   'add_comment',
   'update_comment',
@@ -46,6 +47,7 @@ const NON_VERSIONED_STRUCTURED_MCP_TOOLS = [
   'read_asset',
   'list_assets',
   'delete_asset',
+  'manage_comments',
   'get_comments',
   'add_comment',
   'update_comment',
@@ -101,6 +103,7 @@ const SPECIFICATION_MCP_TOOLS = [
 
 const GENERAL_MCP_TOOLS = [
   ...SPECIFICATION_MCP_TOOLS,
+  'manage_comments',
   'get_comments',
   'add_comment',
   'update_comment',

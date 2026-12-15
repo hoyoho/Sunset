@@ -88,9 +88,21 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
   });
   assert.equal(list.status, 200);
   const names = list.json.result.tools.map((tool) => tool.name);
+  assert.equal(names.length, 29);
   assert.ok(names.includes('get_info'));
   assert.ok(names.includes('get_file_view'));
   assert.ok(names.includes('patch_entry'));
+  assert.ok(names.includes('manage_comments'));
+  for (const hidden of [
+    'archive_session',
+    'get_status',
+    'get_comments',
+    'add_comment',
+    'update_comment',
+    'delete_comment',
+  ]) {
+    assert.ok(!names.includes(hidden), `${hidden} should be hidden from tools/list`);
+  }
 
   const info = await request(ctx.port, {
     headers: { 'Content-Type': 'application/json' },
@@ -145,21 +157,32 @@ test('项目检索跨文档分页，按命中位置读取，并提示当前可�
   assert.ok(info.suggestedTools.includes('patch_entry'));
   assert.deepEqual(info.statusTargets, ['review']);
   assert.ok(info.suggestedTools.includes('set_status'));
+  assert.equal(info.commentCount, 0);
+  assert.equal(typeof info.createdAt, 'string');
   assert.equal(second.matches[0].entryId, undefined);
   await call('set_status', { category, document, status: 'review' });
   const review = await call('get_info', { category, document });
-  assert.ok(review.suggestedTools.includes('add_comment'));
+  assert.ok(review.suggestedTools.includes('manage_comments'));
+  assert.equal(review.state.canAddComment, true);
+  assert.equal(review.state.canModifyComment, false);
   assert.ok(!review.suggestedTools.includes('patch_entry'));
   const detailed = await call('get_info', { category, document, verbose: true });
   assert.deepEqual(detailed.suggestedTools, review.suggestedTools);
   assert.deepEqual(detailed.statusTargets, ['baseline']);
   assert.ok(detailed.mcpTools.includes('patch_entry'));
+  assert.ok(detailed.mcpTools.includes('manage_comments'));
+  assert.ok(!detailed.mcpTools.includes('get_status'));
+  assert.ok(!detailed.mcpTools.includes('add_comment'));
+  assert.ok(!detailed.mcpTools.includes('archive_session'));
   assert.ok(!detailed.availableTools.includes('patch_entry'));
   assert.ok(detailed.availableTools.includes('set_status'));
+  assert.ok(detailed.availableTools.includes('manage_comments'));
+  assert.ok(!detailed.availableTools.includes('get_status'));
   assert.ok(!detailed.availableTools.includes('update_comment'));
   await call('add_comment', { category, document, line: 1, text: '补充边界情况' });
   const commented = await call('get_info', { category, document, verbose: true });
-  assert.ok(commented.availableTools.includes('update_comment'));
+  assert.equal(commented.state.canModifyComment, true);
+  assert.equal(commented.commentCount, 1);
 });
 
 test('MCP 项目记忆发现、查重与更新', async (t) => {
@@ -1015,4 +1038,187 @@ test('MCP 附件安全与大图传输：8.5MB HTTP 上传、13_会话历史附�
   } finally {
     ctx.service.ip = prevIp;
   }
+});
+
+test('MCP manage_comments 统一评论入口与 DOCUMENT_HAS_COMMENTS 恢复提示', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  async function call(name, args, expectError = false) {
+    const res = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const parsed = JSON.parse(res.result.content[0].text);
+    if (expectError) {
+      assert.equal(res.result.isError, true);
+      return parsed;
+    }
+    assert.equal(res.result.isError, undefined, res.result.content[0].text);
+    return parsed;
+  }
+
+  const target = { category: '04_架构设计', document: '评论流转' };
+  await call('create_file', { category: target.category, name: target.document });
+  await call('write_source', { ...target, content: '# 架构\n第一段\n第二段\n' });
+  await call('set_status', { ...target, status: 'review' });
+
+  const empty = await call('manage_comments', { ...target, action: 'list' });
+  assert.deepEqual(empty.comments, []);
+
+  const missingAdd = await call('manage_comments', { ...target, action: 'add', line: 2 }, true);
+  assert.equal(missingAdd.code, 'MISSING_ARGUMENT');
+
+  const added = await call('manage_comments', {
+    ...target,
+    action: 'add',
+    line: 2,
+    text: '补充容灾说明',
+    role: 'ARCH',
+  });
+  const commentId = added.comment.id;
+  assert.ok(commentId);
+
+  const listed = await call('manage_comments', { ...target, action: 'list' });
+  assert.equal(listed.comments.length, 1);
+  assert.equal(listed.comments[0].text, '补充容灾说明');
+
+  // 文档存在未清理评论时调用 patch_source 触发 DOCUMENT_HAS_COMMENTS，recovery 指向 manage_comments(action="list")
+  const blocked = await call(
+    'patch_source',
+    { ...target, oldString: '第一段', newString: '第一段修改' },
+    true
+  );
+  assert.equal(blocked.code, 'DOCUMENT_HAS_COMMENTS');
+  assert.deepEqual(blocked.recovery, {
+    category: target.category,
+    document: target.document,
+    tool: 'manage_comments',
+    action: 'list',
+  });
+
+  const missingUpdate = await call('manage_comments', { ...target, action: 'update', text: 'x' }, true);
+  assert.equal(missingUpdate.code, 'MISSING_ARGUMENT');
+  const blankUpdate = await call(
+    'manage_comments',
+    { ...target, action: 'update', commentId: '   ', text: 'x' },
+    true
+  );
+  assert.equal(blankUpdate.code, 'MISSING_ARGUMENT');
+
+  await call('manage_comments', {
+    ...target,
+    action: 'update',
+    commentId,
+    text: '补充多活容灾说明',
+  });
+  const afterUpdate = await call('manage_comments', { ...target, action: 'list' });
+  assert.equal(afterUpdate.comments[0].text, '补充多活容灾说明');
+
+  await call('manage_comments', { ...target, action: 'delete', commentId });
+  const afterDelete = await call('manage_comments', { ...target, action: 'list' });
+  assert.equal(afterDelete.comments.length, 0);
+
+  const invalidAction = await call('manage_comments', { ...target, action: 'purge' }, true);
+  assert.equal(invalidAction.code, 'INVALID_ARGUMENT');
+});
+
+test('MCP patch_source 原子批量 edits 模式与全量回滚', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  async function call(name, args, expectError = false) {
+    const res = await ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    const parsed = JSON.parse(res.result.content[0].text);
+    if (expectError) {
+      assert.equal(res.result.isError, true);
+      return parsed;
+    }
+    assert.equal(res.result.isError, undefined, res.result.content[0].text);
+    return parsed;
+  }
+
+  const target = { category: '04_架构设计', document: '批量编辑' };
+  await call('create_file', { category: target.category, name: target.document });
+  await call('write_source', {
+    ...target,
+    content: '# 标题\r\nTODO: 第一步\r\n保留行\r\nTODO: 第二步\r\n标签 foo\r\n标签 foo\r\n',
+  });
+
+  // 多处非重叠修改（含 replaceAll）与 LF/CRLF 自动匹配
+  const ok = await call('patch_source', {
+    ...target,
+    edits: [
+      { oldString: '# 标题\nTODO: 第一步', newString: '# 标题\nDONE: 第一步' },
+      { oldString: 'TODO: 第二步', newString: 'DONE: 第二步' },
+      { oldString: '标签 foo', newString: '标签 bar', replaceAll: true },
+    ],
+  });
+  assert.equal(ok.editCount, 3);
+  assert.equal(ok.replaced, 4);
+  assert.ok(ok.bytes > 0);
+
+  const afterOk = await call('read_source', target);
+  assert.equal(
+    afterOk.content,
+    '# 标题\nDONE: 第一步\n保留行\nDONE: 第二步\n标签 bar\n标签 bar\n'
+  );
+  const diskPath = path.join(ctx.root, '04_架构设计', '批量编辑', '_v0.1', '批量编辑_v0.1.md');
+  assert.equal(
+    fs.readFileSync(diskPath, 'utf8'),
+    '# 标题\r\nDONE: 第一步\r\n保留行\r\nDONE: 第二步\r\n标签 bar\r\n标签 bar\r\n'
+  );
+
+  // 部分失败：一个命中 + 一个未命中 -> 整批回滚，原文不变
+  const beforeFail = afterOk.content;
+  const partialFail = await call(
+    'patch_source',
+    {
+      ...target,
+      edits: [
+        { oldString: '保留行', newString: '已修改行' },
+        { oldString: '不存在的片段', newString: 'x' },
+      ],
+    },
+    true
+  );
+  assert.equal(partialFail.code, 'TEXT_NOT_FOUND');
+  assert.equal((await call('read_source', target)).content, beforeFail);
+
+  // 区间重叠 -> TEXT_OVERLAP 且原文不变
+  const overlapFail = await call(
+    'patch_source',
+    {
+      ...target,
+      edits: [
+        { oldString: 'DONE: 第一步', newString: 'X' },
+        { oldString: '第一步', newString: 'Y' },
+      ],
+    },
+    true
+  );
+  assert.equal(overlapFail.code, 'TEXT_OVERLAP');
+  assert.equal((await call('read_source', target)).content, beforeFail);
+
+  // edits 与 oldString 混用 -> INVALID_ARGUMENT
+  const mixed = await call(
+    'patch_source',
+    {
+      ...target,
+      oldString: '保留行',
+      newString: '新行',
+      edits: [{ oldString: '保留行', newString: '新行' }],
+    },
+    true
+  );
+  assert.equal(mixed.code, 'INVALID_ARGUMENT');
+
+  // 两者都缺失 -> MISSING_ARGUMENT
+  const empty = await call('patch_source', target, true);
+  assert.equal(empty.code, 'MISSING_ARGUMENT');
 });

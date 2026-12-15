@@ -12,7 +12,7 @@ const {
 } = require('./policy');
 const memory = require('./outline');
 const { normalizeLines, readSourceView, searchSourceView } = require('./source-view');
-const { replaceExact } = require('./markdown-edit');
+const { replaceExact, applyEditsBatch } = require('./markdown-edit');
 const {
   entriesView,
   entrySummaries,
@@ -180,15 +180,17 @@ function toolChoices(info) {
   const statusTargets = mcpTools.includes('set_status') && state.mcpCanSetStatus
     ? info.mcpStatusTo.filter((status) => status !== state.status && canTransitionStatus(state.status, status))
     : [];
-  const modifyComment = capabilities.comment && state.canModifyComment && info.commentCount > 0;
+  const hasManageComments = mcpTools.includes('manage_comments');
+  const canAddComment = Boolean(capabilities.comment && state.canAddComment && hasManageComments);
+  const canModifyComment = Boolean(capabilities.comment && state.canModifyComment && info.commentCount > 0 && hasManageComments);
   const writeAsset = capabilities.edit && editable && state.status === 'editable';
   const allowed = {
-    get_info: true, get_status: true, get_outline: true, read_source: true, search_source: true,
+    get_info: true, get_outline: true, read_source: true, search_source: true,
     read_asset: true, list_assets: true,
     save_asset: writeAsset, delete_asset: writeAsset,
-    get_entries: true, get_comments: true, write_source: writeSource, patch_source: writeSource,
-    patch_entry: writeEntries, save_memory: writeEntries, add_comment: capabilities.comment && state.canAddComment,
-    update_comment: modifyComment, delete_comment: modifyComment,
+    get_entries: true, manage_comments: hasManageComments,
+    write_source: writeSource, patch_source: writeSource,
+    patch_entry: writeEntries, save_memory: writeEntries,
     iterate_document: capabilities.iterate && state.canIterate,
     diff_versions: Boolean(info.versioned),
     set_status: statusTargets.length > 0,
@@ -198,15 +200,38 @@ function toolChoices(info) {
   const suggested = [
     info.editMode === 'structured' ? 'get_entries' : 'read_source',
     info.typeId === 'project-memory' ? 'save_memory' : 'patch_entry',
-    'patch_source', 'add_comment', 'set_status', 'iterate_document',
+    'patch_source',
+    ...(canAddComment ? ['manage_comments'] : []),
+    'set_status', 'iterate_document',
   ];
-  return { availableTools, suggestedTools: suggested.filter((name) => availableTools.includes(name)), statusTargets };
+  return {
+    availableTools,
+    suggestedTools: suggested.filter((name) => availableTools.includes(name)),
+    statusTargets,
+    canAddComment,
+    canModifyComment,
+  };
 }
+
+const HIDDEN_MCP_TOOLS = new Set([
+  'archive_session',
+  'get_status',
+  'get_comments',
+  'add_comment',
+  'update_comment',
+  'delete_comment',
+]);
 
 // MCP 默认只要「能写什么、怎么填」，UI 用的 actions/forms/mcpTools 放 verbose。
 // 这里用 allowlist，新增字段不会默认泄漏到精简结果里。
 function describeInfo(info, verbose) {
-  const { availableTools, suggestedTools, statusTargets } = toolChoices(info);
+  const {
+    availableTools,
+    suggestedTools,
+    statusTargets,
+    canAddComment,
+    canModifyComment,
+  } = toolChoices(info);
   const capabilities = mcpCapabilities(info.capabilities);
   capabilities.writeSource = capabilities.writeSource === true && info.mcpTools.includes('write_source');
   capabilities.writeEntries = capabilities.writeEntries === true && info.mcpTools.includes('patch_entry');
@@ -216,13 +241,23 @@ function describeInfo(info, verbose) {
     state.canWriteSource = availableTools.includes('write_source');
     state.canWriteEntries = availableTools.includes('patch_entry');
     state.canIterate = availableTools.includes('iterate_document');
-    state.canAddComment = availableTools.includes('add_comment');
-    state.canModifyComment = availableTools.includes('update_comment');
+    state.canAddComment = canAddComment;
+    state.canModifyComment = canModifyComment;
     state.canDeleteDocument = availableTools.includes('delete_file');
     state.canSetStatus = availableTools.includes('set_status');
     state.mcpCanSetStatus = state.canSetStatus;
   }
-  if (verbose) return { ...info, capabilities, state, availableTools, suggestedTools, statusTargets };
+  if (verbose) {
+    return {
+      ...info,
+      mcpTools: (info.mcpTools || []).filter((name) => !HIDDEN_MCP_TOOLS.has(name)),
+      capabilities,
+      state,
+      availableTools,
+      suggestedTools,
+      statusTargets,
+    };
+  }
   return {
     suggestedTools,
     ...(statusTargets?.length ? { statusTargets } : {}),
@@ -242,6 +277,7 @@ function describeInfo(info, verbose) {
       ...(field.description ? { description: field.description } : {}),
     })),
     latestVersion: info.latestVersion,
+    ...(info.document ? { commentCount: info.commentCount, createdAt: info.createdAt } : {}),
     updatedAt: info.updatedAt,
     ...(info.entryCount === undefined ? {} : { entryCount: info.entryCount }),
   };
@@ -874,12 +910,31 @@ function createWorkspaceService(getRootDir, options = {}) {
       requireCapability(root, folder, 'writeSource');
 
       const data = await files.assertWritableLatest(root, target.filePath);
-      const result = replaceExact(
-        data.raw,
-        args.oldString,
-        args.newString,
-        args.replaceAll === true
-      );
+      const hasBatch = args.edits !== undefined;
+      const hasSingle = args.oldString !== undefined || args.newString !== undefined;
+      if (hasBatch && hasSingle) {
+        throw Object.assign(new Error('不能同时传入 edits 与 oldString/newString'), {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      if (!hasBatch && !hasSingle) {
+        throw Object.assign(
+          new Error('缺少编辑参数：请传入 oldString/newString 或 edits'),
+          {
+            code: 'MISSING_ARGUMENT',
+            recovery: { required: ['oldString', 'newString'] },
+          }
+        );
+      }
+
+      const result = hasBatch
+        ? applyEditsBatch(data.raw, args.edits)
+        : replaceExact(
+            data.raw,
+            args.oldString,
+            args.newString,
+            args.replaceAll === true
+          );
 
       assertNotTimedOut();
       await files.writeMarkdownContent(
@@ -895,12 +950,21 @@ function createWorkspaceService(getRootDir, options = {}) {
         version: target.version,
       });
 
+      const bytes = hasBatch
+        ? args.edits.reduce(
+            (sum, item) =>
+              sum + Buffer.byteLength(String(item?.newString ?? ''), 'utf8'),
+            0
+          )
+        : Buffer.byteLength(String(args.newString), 'utf8');
+
       return {
         category: categoryKey(category),
         document: safeName(document, '文档'),
         version: target.version,
         replaced: result.replaced,
-        bytes: Buffer.byteLength(String(args.newString), 'utf8'),
+        ...(hasBatch ? { editCount: result.editCount } : {}),
+        bytes,
       };
     },
 

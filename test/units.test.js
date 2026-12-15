@@ -62,6 +62,46 @@ test('Markdown 精确替换与计数', () => {
     { content: '新内容\r\n', replaced: 1 }
   );
   assert.throws(() => markdownEdit.replaceExact('abc', 'x', 'y'), /未找到/);
+
+  assert.deepEqual(
+    markdownEdit.applyEditsBatch('alpha beta gamma alpha', [
+      { oldString: 'alpha', newString: 'ALPHA', replaceAll: true },
+      { oldString: 'gamma', newString: 'GAMMA' },
+    ]),
+    { content: 'ALPHA beta GAMMA ALPHA', replaced: 3, editCount: 2 }
+  );
+  assert.deepEqual(
+    markdownEdit.applyEditsBatch('第一行\r\n第二行\r\n第三行\r\n', [
+      { oldString: '第一行\n第二行', newString: 'A\nB' },
+      { oldString: '第三行', newString: 'C' },
+    ]),
+    { content: 'A\r\nB\r\nC\r\n', replaced: 2, editCount: 2 }
+  );
+  assert.throws(
+    () =>
+      markdownEdit.applyEditsBatch('hello world', [
+        { oldString: 'hello', newString: 'hi' },
+        { oldString: 'missing', newString: 'x' },
+      ]),
+    (err) => err.code === 'TEXT_NOT_FOUND' && err.recovery?.tool === 'read_source'
+  );
+  assert.throws(
+    () =>
+      markdownEdit.applyEditsBatch('abcdef', [
+        { oldString: 'abcd', newString: 'X' },
+        { oldString: 'cdef', newString: 'Y' },
+      ]),
+    (err) => err.code === 'TEXT_OVERLAP'
+  );
+  assert.throws(
+    () =>
+      markdownEdit.applyEditsBatch('0123456789abcdefghij', [
+        { oldString: '0123456789abcdefghij', newString: 'FULL' },
+        { oldString: '234', newString: 'A' },
+        { oldString: '89a', newString: 'B' },
+      ]),
+    (err) => err.code === 'TEXT_OVERLAP' && Array.isArray(err.failures) && err.failures.length === 2
+  );
 });
 
 test('名称校验与路径安全', async () => {

@@ -5,7 +5,7 @@
 ## 前置要求
 
 - **Node.js >= 20**
-- **Sunset 桌面端（最新版）**：需包含 `13_会话历史`（`archive_session`）与 `get_status` 支持，并开启 MCP 服务（默认 `http://127.0.0.1:3927/mcp`）。
+- **Sunset 桌面端（最新版）**：需包含 `13_会话历史`（`archive_session`）与 `get_info` / 附件支持，并开启 MCP 服务（默认 `http://127.0.0.1:3927/mcp`）。
 
 ---
 

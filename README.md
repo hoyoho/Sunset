@@ -29,9 +29,10 @@
 
 常用 MCP 工具：
 - 浏览与检索：`get_file_view`、`get_info`、`get_outline`、`search_project`、`read_source`、`search_source`、`get_entries`
-- 版本与追溯：`diff_versions`、`check_traceability`、`iterate_document`、`get_status`、`set_status`
-- 写入与评审：`patch_entry`、`patch_source`、`write_source`、`add_comment`、`update_comment`、`delete_comment`
-- 项目记忆：`search_memory`、`save_memory`
+- 版本与追溯：`diff_versions`、`check_traceability`、`iterate_document`、`set_status`
+- 写入与评审：`patch_entry`、`patch_source`、`write_source`、`manage_comments`
+- 附件管理：`save_asset`、`list_assets`、`read_asset`、`delete_asset`
+- 项目记忆：`get_context_brief`、`search_memory`、`save_memory`、`save_checkpoint`、`get_checkpoint`、`audit_memory`
 
 ## 开发与验证
 
