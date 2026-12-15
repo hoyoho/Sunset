@@ -43,7 +43,8 @@ function configureMermaidFromSunsetTheme() {
       startOnLoad: false,
       securityLevel: 'strict',
       theme: 'base',
-      flowchart: { htmlLabels: false, useMaxWidth: true },
+      htmlLabels: true,
+      flowchart: { useMaxWidth: true, wrappingWidth: 200 },
       sequence: { useMaxWidth: false },
     });
     return true;
@@ -314,12 +315,30 @@ export class CodeBlockNodeView {
         const result = await window.mermaid.render(id, source);
         if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
         const svg = typeof result === 'string' ? result : result?.svg || '';
-        const cleanSvg = window.DOMPurify
-          ? window.DOMPurify.sanitize(svg, {
-              USE_PROFILES: { svg: true, svgFilters: true },
-              ADD_TAGS: ['foreignObject'],
-            })
-          : svg;
+        const cleanSvg = window.SunsetMarkdownView?.sanitizeMermaidSvg
+          ? window.SunsetMarkdownView.sanitizeMermaidSvg(svg)
+          : window.DOMPurify
+            ? window.DOMPurify.sanitize(svg, {
+                USE_PROFILES: { html: true, svg: true, svgFilters: true },
+                ADD_TAGS: ['foreignObject'],
+                ADD_ATTR: ['dominant-baseline'],
+                HTML_INTEGRATION_POINTS: { foreignobject: true },
+                FORBID_TAGS: [
+                  'form',
+                  'input',
+                  'button',
+                  'textarea',
+                  'select',
+                  'option',
+                  'dialog',
+                  'audio',
+                  'video',
+                  'iframe',
+                  'object',
+                  'embed',
+                ],
+              })
+            : svg;
         this.mermaidPreview.innerHTML = cleanSvg;
       } catch (err) {
         if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
@@ -716,6 +735,44 @@ export class TableNodeView {
     if (node.type !== this.node.type) return false;
     this.node = node;
     this.syncFieldTableClass(node);
+    return true;
+  }
+}
+
+export class ImageNodeView {
+  constructor(node, _view, _getPos, options = {}) {
+    this.node = node;
+    this.resolveImageSrc = options.resolveImageSrc;
+    this.dom = document.createElement('img');
+    this.dom.className = 'pm-image';
+    this.syncAttrs(node);
+  }
+
+  syncAttrs(node) {
+    const rawSrc = node.attrs.src || '';
+    this.dom.dataset.rawSrc = rawSrc;
+    const displaySrc = this.resolveImageSrc ? this.resolveImageSrc(rawSrc) : rawSrc;
+    if (displaySrc) {
+      this.dom.setAttribute('src', displaySrc);
+    } else {
+      this.dom.removeAttribute('src');
+    }
+    if (node.attrs.alt !== null && node.attrs.alt !== undefined) {
+      this.dom.setAttribute('alt', node.attrs.alt);
+    } else {
+      this.dom.removeAttribute('alt');
+    }
+    if (node.attrs.title !== null && node.attrs.title !== undefined) {
+      this.dom.setAttribute('title', node.attrs.title);
+    } else {
+      this.dom.removeAttribute('title');
+    }
+  }
+
+  update(node) {
+    if (node.type !== this.node.type) return false;
+    this.node = node;
+    this.syncAttrs(node);
     return true;
   }
 }

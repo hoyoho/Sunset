@@ -5,6 +5,7 @@ import {
   defaultMarkdownSerializer,
 } from 'prosemirror-markdown';
 import { editorSchema } from './schema.js';
+import { cjkFriendlyEmphasisPlugin } from './cjk-emphasis.js';
 
 function brTagPlugin(md) {
   md.inline.ruler.before('html_inline', 'br_tag', (state, silent) => {
@@ -289,6 +290,7 @@ function createTokenizer(breaks = false) {
   md.use(mathInlinePlugin);
   md.use(mathBlockPlugin);
   md.use(taskListPlugin);
+  md.use(cjkFriendlyEmphasisPlugin);
   return md;
 }
 
@@ -394,7 +396,10 @@ const sharedMarks = {
 
 function serializeImageNode(state, node) {
   const alt = state.esc(node.attrs.alt || '');
-  const src = String(node.attrs.src || '').replace(/[()]/g, '\\$&');
+  const rawSrc = String(node.attrs.src || '');
+  const src = /[\s()<>]/.test(rawSrc)
+    ? `<${rawSrc.replace(/[<>\\]/g, '\\$&')}>`
+    : rawSrc;
   const title = node.attrs.title
     ? ` "${String(node.attrs.title).replace(/"/g, '\\"')}"`
     : '';

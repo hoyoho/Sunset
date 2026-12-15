@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments),
   writeMarkdown: (rootDir, filePath, content) =>
     ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content),
+  saveAssetByFile: (rootDir, filePath, args) =>
+    ipcRenderer.invoke('fs:save-asset', rootDir, filePath, args),
   deleteDirectory: (rootDir, folderPath) =>
     ipcRenderer.invoke('fs:delete-directory', rootDir, folderPath),
   openPath: (rootDir, target) =>

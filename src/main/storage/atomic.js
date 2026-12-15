@@ -23,7 +23,8 @@ async function renameWithRetry(temp, target) {
 }
 
 async function writeFileAtomic(target, content) {
-  if (typeof target !== 'string' || typeof content !== 'string') {
+  const isBuffer = Buffer.isBuffer(content);
+  if (typeof target !== 'string' || (!isBuffer && typeof content !== 'string')) {
     throw new Error('参数无效');
   }
 
@@ -47,7 +48,7 @@ async function writeFileAtomic(target, content) {
   let handle = null;
   try {
     handle = await fs.open(temp, 'wx', existingMode ?? 0o600);
-    await handle.writeFile(content, 'utf8');
+    await handle.writeFile(content, isBuffer ? undefined : 'utf8');
     await handle.sync();
     await handle.close();
     handle = null;

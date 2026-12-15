@@ -3,12 +3,12 @@ const fs = require('node:fs/promises');
 const database = require('../database');
 const { resolveMarkdownPath, assertRealPathWithinRoot } = require('./paths');
 const { writeFileAtomic } = require('./atomic');
-const { scanFolder } = require('./versions');
+const { scanFolder, documentFolderOfFile } = require('./versions');
 const { getTypeForFolderPath } = require('../document-types');
 
 async function assertWritableLatest(rootDir, target, options = {}) {
   const raw = (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
-  const folder = path.dirname(target);
+  const folder = documentFolderOfFile(target, rootDir);
   const type = getTypeForFolderPath(rootDir, folder);
   const comments = await database.getComments(rootDir, target);
 

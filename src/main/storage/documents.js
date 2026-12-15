@@ -8,7 +8,8 @@ const {
 } = require('./paths');
 const { deleteWithTrash } = require('./delete-protection');
 const { writeFileAtomic } = require('./atomic');
-const { scanFolder, nextVersion } = require('./versions');
+const { scanFolder, nextVersion, isVersionDirName } = require('./versions');
+const { ASSET_TYPES, MAX_ASSET_BYTES } = require('./assets');
 const { getTypeForFolderPath } = require('../document-types');
 const { normalizeName } = require('./names');
 
@@ -24,6 +25,11 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   });
 
   const folder = path.join(parent, base);
+  const existing = await scanFolder(rootDir, folder);
+  if (existing.versions.length > 0) {
+    throw new Error('同名文件已存在');
+  }
+
   let folderCreated = false;
   try {
     await fs.mkdir(folder);
@@ -34,24 +40,42 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   await assertRealPathWithinRoot(rootDir, folder);
 
   const type = getTypeForFolderPath(rootDir, folderPath);
-  const fileName =
-    type.versioned === false ? `${base}.md` : `${base}_v0.1.md`;
-  const target = path.join(folder, fileName);
-
-  try {
-    await fs.writeFile(target, '', {
-      encoding: 'utf8',
-      flag: 'wx',
-    });
-  } catch (error) {
-    if (error.code === 'EEXIST') throw new Error('同名文件已存在');
-    throw error;
+  const isVersioned = type.versioned !== false;
+  const fileName = isVersioned ? `${base}_v0.1.md` : `${base}.md`;
+  const targetDir = isVersioned ? path.join(folder, '_v0.1') : folder;
+  let versionDirCreated = false;
+  if (isVersioned) {
+    try {
+      await fs.mkdir(targetDir);
+      versionDirCreated = true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    await assertRealPathWithinRoot(rootDir, targetDir);
   }
+  const target = path.join(targetDir, fileName);
 
+  let fileCreated = false;
   try {
+    try {
+      await fs.writeFile(target, '', {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
+      fileCreated = true;
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new Error('同名文件已存在');
+      throw error;
+    }
+
     await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
-    await fs.unlink(target).catch(() => {});
+    if (fileCreated) {
+      await fs.unlink(target).catch(() => {});
+    }
+    if (versionDirCreated) {
+      await fs.rmdir(targetDir).catch(() => {});
+    }
     if (folderCreated) {
       await fs.rmdir(folder).catch(() => {});
     }
@@ -61,8 +85,94 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   return { fileName, filePath: target, folderPath: folder };
 }
 
+async function ensureDirTracked(dirPath, rootStop, createdDirs) {
+  const missing = [];
+  let cur = path.resolve(dirPath);
+  const stop = path.resolve(rootStop);
+  while (cur && cur !== stop && cur !== path.dirname(cur)) {
+    try {
+      await fs.access(cur);
+      break;
+    } catch {
+      missing.push(cur);
+      cur = path.dirname(cur);
+    }
+  }
+  if (missing.length > 0) {
+    await fs.mkdir(dirPath, { recursive: true });
+    for (let i = missing.length - 1; i >= 0; i -= 1) {
+      createdDirs.push(missing[i]);
+    }
+  }
+}
+
+async function copyAssetsBetweenDirs(
+  rootDir,
+  destRootDir,
+  sourceDir,
+  destDir,
+  copiedFiles = [],
+  createdDirs = []
+) {
+  let entries;
+  try {
+    entries = await fs.readdir(sourceDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+    if (entry.isDirectory() && isVersionDirName(entry.name)) continue;
+
+    const srcPath = path.join(sourceDir, entry.name);
+    const dstPath = path.join(destDir, entry.name);
+
+    if (entry.isDirectory()) {
+      await copyAssetsBetweenDirs(
+        rootDir,
+        destRootDir,
+        srcPath,
+        dstPath,
+        copiedFiles,
+        createdDirs
+      );
+      continue;
+    }
+
+    if (!entry.isFile() || /\.md$/i.test(entry.name)) continue;
+    const ext = path.extname(entry.name).toLowerCase();
+    if (!ASSET_TYPES[ext]) continue;
+
+    let stat;
+    try {
+      stat = await fs.stat(srcPath);
+    } catch {
+      continue;
+    }
+    if (stat.size <= 0 || stat.size > MAX_ASSET_BYTES) continue;
+
+    await ensureDirTracked(destDir, destRootDir, createdDirs);
+    await assertRealPathWithinRoot(rootDir, dstPath);
+    await assertRealPathWithinRoot(destRootDir, dstPath);
+    try {
+      const dstStat = await fs.lstat(dstPath);
+      if (dstStat.isSymbolicLink()) {
+        throw new Error('目标附件路径不能为符号链接');
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    await fs.copyFile(srcPath, dstPath);
+    copiedFiles.push(dstPath);
+  }
+}
+
 async function iterateFolder(rootDir, folderPath) {
-  const folder = resolveWithinRoot(rootDir, folderPath);
+  let folder = resolveWithinRoot(rootDir, folderPath);
+  if (isVersionDirName(path.basename(folder))) {
+    folder = path.dirname(folder);
+  }
   assertNotMetaPath(rootDir, folder);
   await assertRealPathWithinRoot(rootDir, folder);
   const type = getTypeForFolderPath(rootDir, folder);
@@ -77,33 +187,67 @@ async function iterateFolder(rootDir, folderPath) {
   const base = latest.base || path.basename(folder);
   const version = nextVersion(latest.version);
   const fileName = `${base}_v${version}.md`;
-  const target = path.join(folder, fileName);
-
-  let exists = false;
+  const versionDir = path.join(folder, `_v${version}`);
+  let versionDirCreated = false;
   try {
-    await fs.access(target);
-    exists = true;
-  } catch {
-    exists = false;
+    await fs.mkdir(versionDir);
+    versionDirCreated = true;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
   }
-  if (exists) throw new Error(`版本 v${version} 的文件已存在`);
+  await assertRealPathWithinRoot(rootDir, versionDir);
+  const target = path.join(versionDir, fileName);
 
-  const content = (await fs.readFile(latest.filePath, 'utf8')).replace(
-    /^\uFEFF/,
-    ''
-  );
-  const next = content
-    ? content.endsWith('\n')
-      ? content
-      : `${content}\n`
-    : '';
-
-  await writeFileAtomic(target, next);
-
+  const copiedFiles = [];
+  const createdDirs = [];
+  let fileWritten = false;
   try {
+    let exists = false;
+    try {
+      await fs.access(target);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) throw new Error(`版本 v${version} 的文件已存在`);
+
+    const content = (await fs.readFile(latest.filePath, 'utf8')).replace(
+      /^\uFEFF/,
+      ''
+    );
+    const next = content
+      ? content.endsWith('\n')
+        ? content
+        : `${content}\n`
+      : '';
+
+    await writeFileAtomic(target, next);
+    fileWritten = true;
+
+    const sourceDir = path.dirname(latest.filePath);
+    await copyAssetsBetweenDirs(
+      rootDir,
+      versionDir,
+      sourceDir,
+      versionDir,
+      copiedFiles,
+      createdDirs
+    );
     await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
-    await fs.unlink(target).catch(() => {});
+    if (versionDirCreated) {
+      await fs.rm(versionDir, { recursive: true, force: true }).catch(() => {});
+    } else {
+      if (fileWritten) {
+        await fs.unlink(target).catch(() => {});
+      }
+      for (const copied of copiedFiles) {
+        await fs.unlink(copied).catch(() => {});
+      }
+      for (let i = createdDirs.length - 1; i >= 0; i -= 1) {
+        await fs.rmdir(createdDirs[i]).catch(() => {});
+      }
+    }
     throw error;
   }
 

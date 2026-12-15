@@ -51,6 +51,7 @@ const {
 const { createWorkspaceMemoryOps } = require('./workspace-memory');
 const { createWorkspaceReviewOps } = require('./workspace-review');
 const { createWorkspaceSessionOps } = require('./workspace-session');
+const { createWorkspaceAssetOps } = require('./workspace-assets');
 
 function statusLabel(status) {
   return STATUS_LABELS[status] || status;
@@ -180,8 +181,11 @@ function toolChoices(info) {
     ? info.mcpStatusTo.filter((status) => status !== state.status && canTransitionStatus(state.status, status))
     : [];
   const modifyComment = capabilities.comment && state.canModifyComment && info.commentCount > 0;
+  const writeAsset = capabilities.edit && editable && state.status === 'editable';
   const allowed = {
     get_info: true, get_status: true, get_outline: true, read_source: true, search_source: true,
+    read_asset: true, list_assets: true,
+    save_asset: writeAsset, delete_asset: writeAsset,
     get_entries: true, get_comments: true, write_source: writeSource, patch_source: writeSource,
     patch_entry: writeEntries, save_memory: writeEntries, add_comment: capabilities.comment && state.canAddComment,
     update_comment: modifyComment, delete_comment: modifyComment,
@@ -1097,7 +1101,15 @@ function createWorkspaceService(getRootDir, options = {}) {
     notify,
   });
 
-  Object.assign(service, memoryOps, reviewOps, sessionOps);
+  const assetOps = createWorkspaceAssetOps({
+    categoryKey,
+    safeName,
+    versionState,
+    assertNotTimedOut,
+    notify,
+  });
+
+  Object.assign(service, memoryOps, reviewOps, sessionOps, assetOps);
 
   for (const name of [
     'createFile',
@@ -1106,6 +1118,8 @@ function createWorkspaceService(getRootDir, options = {}) {
     'saveMemory',
     'saveCheckpoint',
     'archiveSession',
+    'saveAsset',
+    'deleteAsset',
     'patchSource',
     'iterateDocument',
     'addComment',

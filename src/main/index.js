@@ -610,6 +610,10 @@ if (!gotSingleInstanceLock) {
     documents.writeMarkdown(assertTrustedRoot(rootDir), filePath, content)
   );
 
+  ipcMain.handle('fs:save-asset', (_event, rootDir, filePath, args) =>
+    documents.saveAssetByFile(assertTrustedRoot(rootDir), filePath, args)
+  );
+
   ipcMain.handle('fs:delete-directory', (_event, rootDir, folderPath) =>
     documents.deleteDirectory(assertTrustedRoot(rootDir), folderPath)
   );

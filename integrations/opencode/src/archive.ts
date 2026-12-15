@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
+
 export const ARCHIVED_OUTPUT_MARKER = "SUNSET_ARCHIVED_OUTPUT:";
 export const FOLDED_TURN_MARKER = "SUNSET_FOLDED_TURN:";
+export const MAX_ARCHIVED_ASSET_BYTES = 10 * 1024 * 1024;
+const MAX_ARCHIVED_ASSET_NAMES_CACHE = 2000;
 
 const STRIP_NOTICE_TAGS = [
   "[SUNSET_MEMORY_RECOVERY]",
@@ -26,6 +30,22 @@ export interface ArchivedTurnEntry {
   fullLine: string;
 }
 
+export interface ArchiveAttachmentMeta {
+  type: "image";
+  mime: string;
+  asset?: string;
+  url?: string;
+  bytes?: number;
+  skipped?: "oversized" | "unsupported";
+}
+
+export interface ArchivedAssetItem {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  bytes: number;
+}
+
 export interface ArchiveState {
   epoch: number;
   nextStepIndex: number;
@@ -33,6 +53,7 @@ export interface ArchiveState {
   committedCount: number;
   currentEpochTurns: ArchivedTurnEntry[];
   toolCallLabels: Map<string, ToolCallDescriptor>;
+  archivedAssetNames: Set<string>;
   retainedBytes: number;
   canReplace: boolean;
 }
@@ -47,6 +68,7 @@ export interface ArchiveCollectResult {
   rewoundCompactions: number;
   epoch: number;
   messageLines: Map<unknown, number>;
+  assetsToSave: ArchivedAssetItem[];
 }
 
 export interface PrunedOutputItem {
@@ -94,6 +116,7 @@ export function createArchiveState(): ArchiveState {
     committedCount: 0,
     currentEpochTurns: [],
     toolCallLabels: new Map<string, ToolCallDescriptor>(),
+    archivedAssetNames: new Set<string>(),
     retainedBytes: 0,
     canReplace: true,
   };
@@ -604,11 +627,353 @@ interface ExtractedToolResult {
   content: string;
 }
 
+export function markAssetArchived(state: ArchiveState, name: string): void {
+  if (!name) return;
+  if (state.archivedAssetNames.has(name)) return;
+  if (state.archivedAssetNames.size >= MAX_ARCHIVED_ASSET_NAMES_CACHE) {
+    const oldest = state.archivedAssetNames.values().next().value;
+    if (oldest !== undefined) state.archivedAssetNames.delete(oldest);
+  }
+  state.archivedAssetNames.add(name);
+}
+
+function sniffImageFormat(buf: Buffer): { ext: string; mime: string } | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: "png", mime: "image/png" };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: "jpg", mime: "image/jpeg" };
+  }
+  if (buf.length >= 6) {
+    const gifHead = buf.subarray(0, 6).toString("ascii");
+    if (gifHead === "GIF87a" || gifHead === "GIF89a") {
+      return { ext: "gif", mime: "image/gif" };
+    }
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return { ext: "webp", mime: "image/webp" };
+  }
+  if (buf.length >= 2 && buf.subarray(0, 2).toString("ascii") === "BM") {
+    return { ext: "bmp", mime: "image/bmp" };
+  }
+  if (!buf.includes(0x00)) {
+    const head = buf.subarray(0, 4096).toString("utf8");
+    if (/<svg\b/i.test(head)) {
+      return { ext: "svg", mime: "image/svg+xml" };
+    }
+  }
+  return null;
+}
+
+function parseDataUrl(raw: string): { mime: string; base64: string } | null {
+  const b64Match = /^\s*data:\s*([^;,]+)(?:\s*;[^;,]*)*?\s*;\s*base64,([\s\S]+)$/i.exec(
+    raw
+  );
+  if (b64Match) {
+    return { mime: b64Match[1].trim().toLowerCase(), base64: b64Match[2] };
+  }
+  const plainMatch = /^\s*data:\s*([^;,]+)(?:\s*;([^,]*))?,([\s\S]+)$/i.exec(raw);
+  if (plainMatch) {
+    const mime = plainMatch[1].trim().toLowerCase();
+    let body = plainMatch[3];
+    if (mime.startsWith("image/")) {
+      try {
+        body = decodeURIComponent(body);
+      } catch {
+        // keep raw body
+      }
+      return { mime, base64: Buffer.from(body, "utf8").toString("base64") };
+    }
+  }
+  return null;
+}
+
+function binaryLikeToBase64(val: unknown): string {
+  if (Buffer.isBuffer(val)) return val.toString("base64");
+  if (val instanceof Uint8Array) return Buffer.from(val).toString("base64");
+  if (val instanceof ArrayBuffer) return Buffer.from(new Uint8Array(val)).toString("base64");
+  return "";
+}
+
+function looksLikePathOrUrl(raw: string): boolean {
+  if (/^https?:\/\//i.test(raw) || raw.startsWith("file://")) return true;
+  if (raw.length >= 512 || /[\r\n]/.test(raw)) return false;
+  if (raw.startsWith("./") || raw.startsWith("../") || /^[A-Za-z]:[\\/]/.test(raw)) {
+    return true;
+  }
+  return raw.startsWith("/") && !/^\/9j\//.test(raw) && /\.[a-z0-9]{2,5}$/i.test(raw);
+}
+
+interface CachedExtractedAttachment {
+  pType: string;
+  rawRef: unknown;
+  sourceDataRef: unknown;
+  mimeHint: string;
+  out: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null;
+}
+
+const extractedAttachmentCache = new WeakMap<object, CachedExtractedAttachment>();
+
+function extractSingleImageAttachment(
+  part: Record<string, unknown>
+): { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null {
+  const pType = String(part.type ?? "").toLowerCase();
+  const sourceObj =
+    part.source && typeof part.source === "object" && !Array.isArray(part.source)
+      ? (part.source as Record<string, unknown>)
+      : null;
+  const rawRef =
+    part.source ?? part.image ?? part.data ?? part.image_url ?? part.url ?? null;
+  const sourceDataRef = sourceObj ? (sourceObj.data ?? sourceObj.url ?? null) : null;
+  const mimeHint = String(part.mime ?? part.mediaType ?? part.mimeType ?? "");
+
+  const cached = extractedAttachmentCache.get(part);
+  if (
+    cached &&
+    cached.pType === pType &&
+    cached.rawRef === rawRef &&
+    cached.sourceDataRef === sourceDataRef &&
+    cached.mimeHint === mimeHint
+  ) {
+    return cached.out;
+  }
+
+  let mime = "";
+  let base64Data = "";
+  let remoteUrl = "";
+
+  const cacheReturn = (
+    value: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null
+  ): { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null => {
+    extractedAttachmentCache.set(part, {
+      pType,
+      rawRef,
+      sourceDataRef,
+      mimeHint,
+      out: value,
+    });
+    return value;
+  };
+
+  const assignStringOrDataUrl = (rawStr: string, fallbackMime = "image/png"): void => {
+    const trimmed = rawStr.trim();
+    if (!trimmed) return;
+    const parsedData = parseDataUrl(trimmed);
+    if (parsedData) {
+      mime = parsedData.mime || fallbackMime;
+      base64Data = parsedData.base64;
+    } else if (/^data:/i.test(trimmed)) {
+      return;
+    } else if (looksLikePathOrUrl(trimmed)) {
+      remoteUrl = trimmed;
+    } else {
+      base64Data = trimmed;
+    }
+  };
+
+  if (pType === "image" || pType === "media" || pType === "image-data" || pType === "file-data") {
+    const explicitMime = mimeHint.trim().toLowerCase();
+    const requiresExplicitImageMime = pType === "media" || pType === "file-data";
+    if (requiresExplicitImageMime && explicitMime && !explicitMime.startsWith("image/")) {
+      return cacheReturn(null);
+    }
+
+    if (sourceObj) {
+      mime = String(sourceObj.media_type ?? sourceObj.mediaType ?? sourceObj.mimeType ?? "image/png");
+      if (String(sourceObj.type ?? "").toLowerCase() === "base64" && typeof sourceObj.data === "string") {
+        const trimmedData = sourceObj.data.trim();
+        const parsedData = parseDataUrl(trimmedData);
+        if (parsedData) {
+          mime = parsedData.mime || mime;
+          base64Data = parsedData.base64;
+        } else {
+          base64Data = trimmedData;
+        }
+      } else if (typeof sourceObj.url === "string") {
+        assignStringOrDataUrl(sourceObj.url, mime);
+      }
+    } else if (typeof part.image === "string") {
+      mime = explicitMime || "image/png";
+      assignStringOrDataUrl(part.image, mime);
+    } else if (part.image && typeof part.image === "object") {
+      if (part.image instanceof URL) {
+        remoteUrl = part.image.href;
+        mime = explicitMime || "image/*";
+      } else {
+        const b64 = binaryLikeToBase64(part.image);
+        if (b64) {
+          mime = explicitMime || "image/png";
+          base64Data = b64;
+        }
+      }
+    } else if (typeof part.data === "string") {
+      const parsedFromData = parseDataUrl(part.data.trim());
+      if (requiresExplicitImageMime && !explicitMime && !parsedFromData?.mime.startsWith("image/")) {
+        return cacheReturn(null);
+      }
+      mime = explicitMime || parsedFromData?.mime || "image/png";
+      assignStringOrDataUrl(part.data, mime);
+    } else if (part.data && typeof part.data === "object") {
+      if (requiresExplicitImageMime && !explicitMime) {
+        return cacheReturn(null);
+      }
+      const b64 = binaryLikeToBase64(part.data);
+      if (b64) {
+        mime = explicitMime || "image/png";
+        base64Data = b64;
+      }
+    }
+
+    if (requiresExplicitImageMime && !mime.toLowerCase().startsWith("image/")) {
+      return cacheReturn(null);
+    }
+  } else if (
+    pType === "image_url" ||
+    pType === "image-url" ||
+    pType === "input_image" ||
+    pType === "file-url"
+  ) {
+    const rawUrl =
+      typeof part.image_url === "string"
+        ? part.image_url
+        : part.image_url && typeof part.image_url === "object"
+          ? String((part.image_url as Record<string, unknown>).url ?? "")
+          : typeof part.url === "string"
+            ? part.url
+            : "";
+    const trimmed = rawUrl.trim();
+    const parsedData = parseDataUrl(trimmed);
+    if (parsedData && parsedData.mime.startsWith("image/")) {
+      mime = parsedData.mime;
+      base64Data = parsedData.base64;
+    } else if (
+      trimmed &&
+      !/^data:/i.test(trimmed) &&
+      (pType !== "file-url" || mimeHint.trim().toLowerCase().startsWith("image/"))
+    ) {
+      mime = mimeHint.trim() || "image/*";
+      remoteUrl = trimmed;
+    }
+  } else if (pType === "file") {
+    const fileMime = mimeHint.toLowerCase();
+    const urlData = typeof part.url === "string" ? parseDataUrl(part.url.trim()) : null;
+    const effectiveMime = fileMime || urlData?.mime || "";
+    if (!effectiveMime.startsWith("image/")) {
+      return cacheReturn(null);
+    }
+    mime = effectiveMime;
+    if (typeof part.data === "string") {
+      assignStringOrDataUrl(part.data, mime);
+    } else if (part.data instanceof URL) {
+      remoteUrl = part.data.href;
+    } else if (part.data && typeof part.data === "object") {
+      base64Data = binaryLikeToBase64(part.data);
+    } else if (typeof part.url === "string") {
+      assignStringOrDataUrl(part.url, mime);
+    }
+  }
+
+  let out: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null = null;
+  if (base64Data) {
+    const cleanB64 = base64Data.replace(/\s+/g, "");
+    const normalizedMime = (mime || "image/png").split(";")[0].trim().toLowerCase();
+    if (/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64) && cleanB64.length > 0 && cleanB64.length % 4 === 0) {
+      const buf = Buffer.from(cleanB64, "base64");
+      if (buf.length > 0) {
+        if (buf.length > MAX_ARCHIVED_ASSET_BYTES) {
+          out = {
+            meta: { type: "image", mime: normalizedMime, bytes: buf.length, skipped: "oversized" },
+          };
+        } else {
+          const detected = sniffImageFormat(buf);
+          if (!detected) {
+            out = {
+              meta: { type: "image", mime: normalizedMime, bytes: buf.length, skipped: "unsupported" },
+            };
+          } else {
+            const hash16 = createHash("sha256").update(buf).digest("hex").slice(0, 16);
+            const name = `img-${hash16}.${detected.ext}`;
+            out = {
+              meta: { type: "image", mime: detected.mime, asset: name, bytes: buf.length },
+              assetItem: { name, mimeType: detected.mime, dataBase64: cleanB64, bytes: buf.length },
+            };
+          }
+        }
+      }
+    }
+  } else if (remoteUrl) {
+    out = {
+      meta: {
+        type: "image",
+        mime: (mime || "image/*").split(";")[0].trim().toLowerCase(),
+        url: redactSecrets(remoteUrl),
+      },
+    };
+  }
+
+  return cacheReturn(out);
+}
+
+function collectAttachmentsFromContainer(
+  container: unknown,
+  attachments: ArchiveAttachmentMeta[],
+  assetItems: ArchivedAssetItem[]
+): void {
+  if (!Array.isArray(container)) return;
+  for (const part of container) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as Record<string, unknown>;
+    const extracted = extractSingleImageAttachment(p);
+    if (extracted) {
+      attachments.push(extracted.meta);
+      if (extracted.assetItem) {
+        assetItems.push(extracted.assetItem);
+      }
+      continue;
+    }
+    const pType = String(p.type ?? "").toLowerCase();
+    if (pType === "tool_result" || pType === "tool-result") {
+      if (Array.isArray(p.content)) {
+        collectAttachmentsFromContainer(p.content, attachments, assetItems);
+      }
+      const outObj = p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
+      if (outObj && Array.isArray(outObj.value)) {
+        collectAttachmentsFromContainer(outObj.value, attachments, assetItems);
+      }
+      const resObj = p.result && typeof p.result === "object" ? (p.result as Record<string, unknown>) : null;
+      if (resObj && Array.isArray(resObj.value)) {
+        collectAttachmentsFromContainer(resObj.value, attachments, assetItems);
+      }
+    }
+    const stateObj = p.state && typeof p.state === "object" && !Array.isArray(p.state)
+      ? (p.state as Record<string, unknown>)
+      : null;
+    if (stateObj && Array.isArray(stateObj.attachments)) {
+      collectAttachmentsFromContainer(stateObj.attachments, attachments, assetItems);
+    }
+  }
+}
+
 interface BuiltMessageRecordPair {
   role: string;
   stepType: string;
   baseSig: string;
   isStub: boolean;
+  assetItems: ArchivedAssetItem[];
   serializePair: (
     stepIndex: number,
     createdAt: string
@@ -641,6 +1006,8 @@ function buildMessageRecordPair(
   const thinkingChunks: string[] = [];
   const toolCalls: ExtractedToolCall[] = [];
   const toolResults: ExtractedToolResult[] = [];
+  const attachments: ArchiveAttachmentMeta[] = [];
+  const assetItems: ArchivedAssetItem[] = [];
 
   if (typeof msg.content === "string") {
     if (role === "tool") {
@@ -668,6 +1035,7 @@ function buildMessageRecordPair(
       if (cleaned) textChunks.push(cleaned);
     }
   } else if (Array.isArray(msg.content)) {
+    collectAttachmentsFromContainer(msg.content, attachments, assetItems);
     for (const part of msg.content) {
       if (!part || typeof part !== "object") continue;
       const p = part as Record<string, unknown>;
@@ -699,9 +1067,9 @@ function buildMessageRecordPair(
         });
       } else if (pType === "tool_result" || pType === "tool-result") {
         const handle = serializeToolBlockText(p);
+        const callId = getToolBlockCallId(p);
+        const reg = callId ? toolCallLabels?.get(callId) : undefined;
         if (handle) {
-          const callId = getToolBlockCallId(p);
-          const reg = callId ? toolCallLabels?.get(callId) : undefined;
           const name = reg?.name || handle.label;
           toolResults.push({
             ...(callId ? { tool_call_id: callId } : {}),
@@ -709,6 +1077,18 @@ function buildMessageRecordPair(
             ...(reg?.tools && reg.tools.length > 0 ? { tools: reg.tools } : {}),
             content: redactSecrets(handle.text),
           });
+        } else {
+          const blockAtts: ArchiveAttachmentMeta[] = [];
+          collectAttachmentsFromContainer([p], blockAtts, []);
+          if (blockAtts.length > 0) {
+            const name = reg?.name || "tool";
+            toolResults.push({
+              ...(callId ? { tool_call_id: callId } : {}),
+              name,
+              ...(reg?.tools && reg.tools.length > 0 ? { tools: reg.tools } : {}),
+              content: "[image attachment]",
+            });
+          }
         }
       } else if (typeof p.text === "string") {
         const cleaned = redactSecrets(stripInjectedNotices(p.text));
@@ -724,7 +1104,8 @@ function buildMessageRecordPair(
     !contentText &&
     !thinkingText &&
     toolCalls.length === 0 &&
-    toolResults.length === 0
+    toolResults.length === 0 &&
+    attachments.length === 0
   ) {
     return null;
   }
@@ -760,6 +1141,7 @@ function buildMessageRecordPair(
       name: single.name,
       ...(single.tools ? { tools: single.tools } : {}),
       content: single.content,
+      ...(attachments.length > 0 ? { attachments } : {}),
     };
     const compacted = compactToolOutputText(single.content);
     compactBody = {
@@ -767,6 +1149,7 @@ function buildMessageRecordPair(
       name: single.name,
       ...(single.tools ? { tools: single.tools } : {}),
       content: compacted.value,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(compacted.truncated ? { truncated_fields: ["content"] } : {}),
     };
   } else {
@@ -822,6 +1205,11 @@ function buildMessageRecordPair(
       if (resultsTruncated) truncatedFields.push("tool_results");
     }
 
+    if (attachments.length > 0) {
+      fullBody.attachments = attachments;
+      compactBody.attachments = attachments;
+    }
+
     if (truncatedFields.length > 0) {
       compactBody.truncated_fields = truncatedFields;
     }
@@ -834,6 +1222,7 @@ function buildMessageRecordPair(
     stepType,
     baseSig,
     isStub,
+    assetItems,
     serializePair: (stepIndex: number, createdAt: string) => ({
       compactLine: escapeJsonlLine({
         step_index: stepIndex,
@@ -924,6 +1313,7 @@ export function collectUnarchivedTurns(
         rewoundCompactions,
         epoch: 0,
         messageLines: new Map(),
+        assetsToSave: [],
       };
     }
     return {
@@ -936,6 +1326,7 @@ export function collectUnarchivedTurns(
       rewoundCompactions: 0,
       epoch: state.epoch,
       messageLines: new Map(),
+      assetsToSave: [],
     };
   }
 
@@ -1010,9 +1401,11 @@ export function collectUnarchivedTurns(
 
   const appendIncomingRange = (
     items: IncomingTurn[]
-  ): { compactLines: string[]; fullLines: string[] } => {
+  ): { compactLines: string[]; fullLines: string[]; assetsToSave: ArchivedAssetItem[] } => {
     const compactLines: string[] = [];
     const fullLines: string[] = [];
+    const assetsToSave: ArchivedAssetItem[] = [];
+    const batchSeenAssets = new Set<string>();
     for (const item of items) {
       if (item.pair.isStub) continue;
       const stepIndex = state.nextStepIndex;
@@ -1032,8 +1425,13 @@ export function collectUnarchivedTurns(
       }
       compactLines.push(compactLine);
       fullLines.push(fullLine);
+      for (const asset of item.pair.assetItems) {
+        if (state.archivedAssetNames.has(asset.name) || batchSeenAssets.has(asset.name)) continue;
+        batchSeenAssets.add(asset.name);
+        assetsToSave.push(asset);
+      }
     }
-    return { compactLines, fullLines };
+    return { compactLines, fullLines, assetsToSave };
   };
 
   const finalizeRewindResult = (
@@ -1071,6 +1469,7 @@ export function collectUnarchivedTurns(
         rewoundCompactions,
         epoch: state.epoch,
         messageLines,
+        assetsToSave: added.assetsToSave,
       };
     }
 
@@ -1086,6 +1485,7 @@ export function collectUnarchivedTurns(
       rewoundCompactions,
       epoch: state.epoch,
       messageLines,
+      assetsToSave: added.assetsToSave,
     };
   };
 
@@ -1106,6 +1506,7 @@ export function collectUnarchivedTurns(
       rewoundCompactions: 0,
       epoch: state.epoch,
       messageLines: buildMessageLines(),
+      assetsToSave: added.assetsToSave,
     };
   }
 
@@ -1168,6 +1569,7 @@ export function collectUnarchivedTurns(
       rewoundCompactions: 0,
       epoch: state.epoch,
       messageLines: buildMessageLines(),
+      assetsToSave: added.assetsToSave,
     };
   }
 
@@ -1195,6 +1597,7 @@ export function collectTrailingAssistantTurn(
     rewoundCompactions: 0,
     epoch: state.epoch,
     messageLines: new Map(),
+    assetsToSave: [],
   };
   if (!message || typeof message !== "object") return empty;
   registerToolCallLabels([message], state.toolCallLabels);
@@ -1226,6 +1629,14 @@ export function collectTrailingAssistantTurn(
     }
   }
 
+  const assetsToSave: ArchivedAssetItem[] = [];
+  const batchSeenAssets = new Set<string>();
+  for (const asset of pair.assetItems) {
+    if (state.archivedAssetNames.has(asset.name) || batchSeenAssets.has(asset.name)) continue;
+    batchSeenAssets.add(asset.name);
+    assetsToSave.push(asset);
+  }
+
   return {
     compactChunk: compactLine,
     fullChunk: fullLine,
@@ -1236,6 +1647,7 @@ export function collectTrailingAssistantTurn(
     rewoundCompactions: 0,
     epoch: state.epoch,
     messageLines: new Map([[message, stepIndex + 1]]),
+    assetsToSave,
   };
 }
 

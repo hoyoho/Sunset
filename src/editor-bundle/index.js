@@ -1,4 +1,5 @@
 import renderMathInElement from 'katex/dist/contrib/auto-render.mjs';
+import { createMarkedCjkTokenizer } from './cjk-emphasis.js';
 import { highlightPreviewCode } from './highlight.js';
 import { parseMarkdownToDoc, serializeDocToMarkdown } from './markdown.js';
 import { createSourceEditor } from './source-editor.js';
@@ -25,4 +26,5 @@ window.SunsetEditor = {
   renderPreviewMath,
   parseMarkdownToDoc,
   serializeDocToMarkdown,
+  createMarkedCjkTokenizer,
 };

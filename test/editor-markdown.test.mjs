@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 
+import { Marked } from 'marked';
+import { createMarkedCjkTokenizer } from '../src/editor-bundle/cjk-emphasis.js';
 import {
   parseMarkdownToDoc,
   serializeDocToMarkdown,
@@ -186,4 +191,255 @@ test('WYSIWYG 混排任务列表与含行内格式图片 alt 往返不丢数据'
   const imgDoc = parseMarkdownToDoc(imgMd);
   const imgOut = serializeDocToMarkdown(imgDoc);
   assert.ok(imgOut.includes('前缀 code 后缀'), `图片 alt 不应被截断: ${imgOut}`);
+});
+
+test('CJK-friendly 强调边界：中文标点紧邻汉字时预览（marked）与 WYSIWYG（markdown-it）均正常加粗且不误伤下划线', () => {
+  const sample =
+    '在 HiSparse 架构中，**主稀疏 KV（DSA / QSA）**与 **Indexer KV（`KVCacheGroupRole.HISPARSE_INDEXER`）**分别由两条路径管理：';
+  const nestedPunct = '在**“重点”**后面补充 snake_case_ident 说明。';
+
+  // 1. WYSIWYG (markdown-it + ProseMirror)
+  const doc1 = parseMarkdownToDoc(sample);
+  const strongTexts = [];
+  doc1.descendants((node) => {
+    if (node.isText && node.marks.some((m) => m.type.name === 'strong')) {
+      strongTexts.push(node.text);
+    }
+  });
+  const joinedStrong = strongTexts.join('|');
+  assert.ok(joinedStrong.includes('主稀疏 KV（DSA / QSA）'), `WYSIWYG 未正确加粗第一段: ${joinedStrong}`);
+  assert.ok(joinedStrong.includes('Indexer KV（'), `WYSIWYG 未正确加粗第二段: ${joinedStrong}`);
+  assert.ok(joinedStrong.includes('KVCacheGroupRole.HISPARSE_INDEXER'), `WYSIWYG 内联代码加粗丢失: ${joinedStrong}`);
+
+  const doc2 = parseMarkdownToDoc(nestedPunct);
+  const strong2 = [];
+  let emCount = 0;
+  doc2.descendants((node) => {
+    if (node.isText) {
+      if (node.marks.some((m) => m.type.name === 'strong')) strong2.push(node.text);
+      if (node.marks.some((m) => m.type.name === 'em')) emCount += 1;
+    }
+  });
+  assert.equal(strong2.join(''), '“重点”');
+  assert.equal(emCount, 0, '英文 snake_case_ident 下划线不应被误转为斜体');
+
+  // 2. Preview (marked + createMarkedCjkTokenizer)
+  const markedInst = new Marked({ gfm: true, breaks: false });
+  markedInst.use({ tokenizer: createMarkedCjkTokenizer() });
+  const html1 = markedInst.parse(sample);
+  assert.match(html1, /<strong>主稀疏 KV（DSA \/ QSA）<\/strong>与/);
+  assert.match(
+    html1,
+    /<strong>Indexer KV（<code>KVCacheGroupRole\.HISPARSE_INDEXER<\/code>）<\/strong>分别/
+  );
+  assert.equal(html1.includes('**'), false, `预览输出中不应残留字面 **: ${html1}`);
+
+  const html2 = markedInst.parse(nestedPunct);
+  assert.match(html2, /在<strong>“重点”<\/strong>后面/);
+  assert.ok(html2.includes('snake_case_ident'));
+});
+
+test('Mermaid SVG 净化保留 foreignObject HTML 标签且 CSS 隔离防止文字纵向截断', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const markdownViewSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'markdown-view.js'),
+    'utf8'
+  );
+  const nodeViewsSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'editor-bundle', 'node-views.js'),
+    'utf8'
+  );
+  const stylesSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'styles.css'),
+    'utf8'
+  );
+
+  for (const [name, src] of [
+    ['markdown-view.js', markdownViewSrc],
+    ['node-views.js', nodeViewsSrc],
+  ]) {
+    assert.equal(
+      /flowchart:\s*\{[^}]*htmlLabels:\s*false/.test(src),
+      false,
+      `${name} 不应继续使用已废弃的 flowchart.htmlLabels: false`
+    );
+    assert.match(
+      src,
+      /USE_PROFILES:\s*\{[^}]*html:\s*true[^}]*svg:\s*true[^}]*svgFilters:\s*true/,
+      `${name} DOMPurify 净化 Mermaid SVG 时必须启用 html: true profile`
+    );
+    assert.match(
+      src,
+      /HTML_INTEGRATION_POINTS:\s*\{\s*foreignobject:\s*true\s*\}/,
+      `${name} DOMPurify 净化必须声明 foreignobject HTML integration point`
+    );
+  }
+
+  assert.match(
+    stylesSrc,
+    /\.mermaid-block,\s*\.pm-mermaid-preview(?:,\s*\.media-viewer-svg-card)?\s*\{[^}]*line-height:\s*normal;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.mermaid-block svg foreignObject,\s*\.pm-mermaid-preview svg foreignObject(?:,\s*\.media-viewer-svg-card svg foreignObject)?\s*\{[^}]*overflow:\s*visible;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.mermaid-block svg p,\s*\.pm-mermaid-preview svg p(?:,\s*\.media-viewer-svg-card svg p)?\s*\{[^}]*margin:\s*0;/
+  );
+
+  const mermaidVendorSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'vendor', 'mermaid', 'mermaid.min.js'),
+    'utf8'
+  );
+  assert.match(
+    mermaidVendorSrc,
+    /\.getBoundingClientRect\(\)\);return [A-Za-z_$][\w$]*\.width>=[A-Za-z_$][\w$]*-0\.5\?\([A-Za-z_$][\w$]*\.style\("display","table"\),[A-Za-z_$][\w$]*\.style\("white-space","break-spaces"\)/,
+    'mermaid.min.js 应使用浮点容差阈值 (>= width - 0.5) 触发 break-spaces 自动换行，避免非整数缩放/DPI 下文字溢出重叠'
+  );
+  assert.equal(
+    /\.getBoundingClientRect\(\)\);return [A-Za-z_$][\w$]*\.width===[A-Za-z_$][\w$]*\?\([A-Za-z_$][\w$]*\.style\("display","table"\),[A-Za-z_$][\w$]*\.style\("white-space","break-spaces"\)/.test(
+      mermaidVendorSrc
+    ),
+    false,
+    'mermaid.min.js 不应保留严格浮点相等 .width=== 检查'
+  );
+  assert.match(markdownViewSrc, /FORBID_TAGS/);
+  assert.match(nodeViewsSrc, /FORBID_TAGS/);
+});
+
+test('Mermaid 与普通图片支持右键菜单放大查看，并正确接入查看器模态与样式隔离', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const indexHtml = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'index.html'),
+    'utf8'
+  );
+  const rendererSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'renderer.js'),
+    'utf8'
+  );
+  const mediaViewerSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'media-viewer.js'),
+    'utf8'
+  );
+  const stylesSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'styles.css'),
+    'utf8'
+  );
+
+  assert.match(indexHtml, /id="media-viewer-modal"/);
+  assert.match(indexHtml, /<script src="media-viewer\.js"><\/script>/);
+  assert.match(mediaViewerSrc, /window\.SunsetMediaViewer\s*=\s*\{/);
+  assert.match(mediaViewerSrc, /openSvg/);
+  assert.match(mediaViewerSrc, /openImage/);
+
+  assert.match(
+    rendererSrc,
+    /\.closest\('\.mermaid-block svg, \.pm-mermaid-preview svg'\)/
+  );
+  assert.match(rendererSrc, /targetEl\?\.closest\('img'\)/);
+  assert.match(rendererSrc, /label:\s*'放大查看'/);
+  assert.match(rendererSrc, /window\.SunsetMediaViewer\?\.getElement\(\)/);
+  assert.match(rendererSrc, /if \(window\.SunsetMediaViewer\?\.isOpen\(\)\) return;/);
+
+  assert.match(
+    stylesSrc,
+    /\.mermaid-block,\s*\.pm-mermaid-preview,\s*\.media-viewer-svg-card\s*\{[^}]*line-height:\s*normal;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.media-viewer-svg-card svg foreignObject\s*\{[^}]*overflow:\s*visible;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.media-viewer-svg-card svg p\s*\{[^}]*margin:\s*0;/
+  );
+  assert.match(mediaViewerSrc, /rewriteClonedSvgIds/);
+});
+
+test('CJK 强调高阶边界（*** / 内置* / 嵌套 / emoji / ~~）与带空格图片往返保持一致', () => {
+  const markedInst = new Marked({ gfm: true, breaks: false });
+  markedInst.use({ tokenizer: createMarkedCjkTokenizer() });
+
+  const checks = [
+    ['在***“重点”***后面', /在<em><strong>“重点”<\/strong><\/em>后面/],
+    ['中文**（2*3=6）**中文', /中文<strong>（2\*3=6）<\/strong>中文/],
+    ['中文**（a*b*c）**中文', /中文<strong>（a<em>b<\/em>c）<\/strong>中文/],
+    ['中文*（测试 **加粗**）*中文', /中文<em>（测试 <strong>加粗<\/strong>）<\/em>中文/],
+    ['中文**（A **B** C）**中文', /中文<strong>（A <strong>B<\/strong> C）<\/strong>中文/],
+    ['**未闭合 与 **（重点）**中文', /^\*\*未闭合 与 <strong>（重点）<\/strong>中文/],
+    ['中文**测试😀**中文', /中文<strong>测试😀<\/strong>中文/],
+    ['😀**（测试）**中文', /😀<strong>（测试）<\/strong>中文/],
+    ['中文~~（删除）~~中文', /中文<del>（删除）<\/del>中文/],
+    ['中文**（测试 \\** 结束）**中文', /中文<strong>（测试 \*\* 结束）<\/strong>中文/],
+    ['中文*（重点）**', /^中文\*（重点）\*\*$/],
+  ];
+
+  for (const [input, pattern] of checks) {
+    const html = markedInst.parseInline(input);
+    assert.match(html, pattern, `预览 CJK 边界解析异常 (${input}): ${html}`);
+  }
+
+  // WYSIWYG 侧验证 emoji 代理对、删除线与含空格括号图片往返
+  const emojiDoc = parseMarkdownToDoc('中文**测试😀**中文 与 中文~~（删除）~~中文');
+  const emojiOut = serializeDocToMarkdown(emojiDoc);
+  assert.match(emojiOut, /\*\*测试😀\*\*/);
+  assert.match(emojiOut, /~~（删除）~~/);
+
+  const imgDoc = parseMarkdownToDoc('![my screenshot](<./my screenshot (v2).png>)');
+  const imgOut = serializeDocToMarkdown(imgDoc);
+  const reHtml = markedInst.parseInline(imgOut);
+  assert.match(reHtml, /<img[^>]+alt="my screenshot"/);
+
+  // 运行时验证 markdown-view.js POSIX 路径、#fragment、#文件名 与全角空格解码
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const mvSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'markdown-view.js'),
+    'utf8'
+  );
+  const sandbox = { window: {}, localStorage: { getItem: () => null, setItem: () => {} } };
+  vm.runInNewContext(mvSrc, sandbox);
+  const { resolveDocumentAssetDiskPath, resolveDocumentAssetUrl } =
+    sandbox.window.SunsetMarkdownView;
+
+  assert.equal(
+    resolveDocumentAssetDiskPath(
+      '/Users/me/proj',
+      '/Users/me/proj/04/doc/_v0.1/doc_v0.1.md',
+      './img (1).png'
+    ),
+    '/Users/me/proj/04/doc/_v0.1/img (1).png'
+  );
+  assert.equal(
+    resolveDocumentAssetUrl(
+      '/Users/me/proj',
+      '/Users/me/proj/04/doc/_v0.1/doc_v0.1.md',
+      './img (1).png'
+    ),
+    'file:///Users/me/proj/04/doc/_v0.1/img%20(1).png'
+  );
+  assert.equal(
+    resolveDocumentAssetDiskPath(
+      '/Users/me/proj',
+      '/Users/me/proj/04/doc/_v0.1/doc_v0.1.md',
+      './guide.pdf#section-1.2'
+    ),
+    '/Users/me/proj/04/doc/_v0.1/guide.pdf'
+  );
+  assert.equal(
+    resolveDocumentAssetDiskPath(
+      '/Users/me/proj',
+      '/Users/me/proj/04/doc/_v0.1/doc_v0.1.md',
+      './diagram#1.png'
+    ),
+    '/Users/me/proj/04/doc/_v0.1/diagram#1.png'
+  );
+  assert.equal(
+    resolveDocumentAssetDiskPath(
+      'D:/Work/Proj',
+      'D:/Work/Proj/04/doc/_v0.1/doc_v0.1.md',
+      './测试%E3%80%80图.png'
+    ),
+    'D:/Work/Proj/04/doc/_v0.1/测试\u3000图.png'
+  );
 });

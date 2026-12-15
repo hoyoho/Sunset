@@ -26,6 +26,23 @@ function copyDirectory(from, to) {
   console.log(`copied ${path.relative(root, from)} -> ${path.relative(root, to)}`);
 }
 
+const MERMAID_WRAP_EXACT_RE =
+  /(\.getBoundingClientRect\(\)\);return )([A-Za-z_$][\w$]*)\.width===([A-Za-z_$][\w$]*)(\?\([A-Za-z_$][\w$]*\.style\("display","table"\),[A-Za-z_$][\w$]*\.style\("white-space","break-spaces"\))/;
+
+function copyAndPatchMermaid(from, to) {
+  if (!fs.existsSync(from)) {
+    throw new Error(`缺少依赖文件：${path.relative(root, from)}`);
+  }
+  const source = fs.readFileSync(from, 'utf8');
+  if (!MERMAID_WRAP_EXACT_RE.test(source)) {
+    throw new Error(`Mermaid 自动换行浮点判断模式未匹配：${path.relative(root, from)}`);
+  }
+  const patched = source.replace(MERMAID_WRAP_EXACT_RE, '$1$2.width>=$3-0.5$4');
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.writeFileSync(to, patched, 'utf8');
+  console.log(`patched ${path.relative(root, from)} -> ${path.relative(root, to)}`);
+}
+
 copyFile(
   path.join(root, 'node_modules', 'marked', 'lib', 'marked.umd.js'),
   path.join(rendererVendor, 'marked.umd.js')
@@ -34,7 +51,7 @@ copyFile(
   path.join(root, 'node_modules', 'dompurify', 'dist', 'purify.min.js'),
   path.join(rendererVendor, 'purify.min.js')
 );
-copyFile(
+copyAndPatchMermaid(
   path.join(root, 'node_modules', 'mermaid', 'dist', 'mermaid.min.js'),
   path.join(rendererVendor, 'mermaid', 'mermaid.min.js')
 );

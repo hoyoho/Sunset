@@ -46,6 +46,9 @@ function normalizeName(value, options = {}) {
   if (isWindowsReservedName(name)) {
     throw new Error(`${field}使用了 Windows 保留名`);
   }
+  if (/^_v\d+(?:\.\d+)*$/i.test(name)) {
+    throw new Error(`${field}不能使用版本保留名（_v版本号）`);
+  }
   if (name.replace(/[. ]+$/, '').toLowerCase() === META_DIR_NAME) {
     throw new Error(metaMessage);
   }

@@ -715,13 +715,28 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
     document: 'transcript',
   });
 
-  // tools/list 针对 13_会话历史 应包含 archive_session，传非法 category 应返回 -32602
+  // tools/list 对 AI 隐藏纯内部工具 archive_session（仍允许直接 tools/call），传非法 category 应返回 -32602
+  const allToolsRes = await ctx.service.dispatch({
+    id: 2,
+    method: 'tools/list',
+    params: {},
+  });
+  assert.equal(
+    allToolsRes.result.tools.some((item) => item.name === 'archive_session'),
+    false
+  );
+
   const sessionToolsRes = await ctx.service.dispatch({
     id: 3,
     method: 'tools/list',
     params: { category: '13_会话历史' },
   });
-  assert.ok(sessionToolsRes.result.tools.some((item) => item.name === 'archive_session'));
+  assert.equal(
+    sessionToolsRes.result.tools.some((item) => item.name === 'archive_session'),
+    false
+  );
+  assert.ok(sessionToolsRes.result.tools.some((item) => item.name === 'read_source'));
+  assert.ok(sessionToolsRes.result.tools.some((item) => item.name === 'read_asset'));
 
   const invalidCatToolsRes = await ctx.service.dispatch({
     id: 4,
@@ -729,4 +744,275 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
     params: { category: '../bad' },
   });
   assert.equal(invalidCatToolsRes.error.code, -32602);
+});
+
+test('MCP 通用附件管理：save_asset / list_assets / read_asset / delete_asset 与 diff_versions 附件变更', async (t) => {
+  const ctx = await createContext(0);
+  t.after(() => ctx.cleanup());
+
+  async function dispatchTool(name, args) {
+    return ctx.service.dispatch({
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+  }
+
+  async function call(name, args) {
+    const reply = await dispatchTool(name, args);
+    assert.equal(reply.result.isError, undefined, reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  }
+
+  const category = '04_架构设计';
+  const document = '附件演进';
+  await call('create_file', { category, name: document });
+  await call('write_source', {
+    category,
+    document,
+    content: '# 架构\n![架构图](./aaa.png)\n[指标](./data.csv)\n',
+  });
+
+  const pngV1 = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    Buffer.from('VERSION1'),
+  ]);
+  const srcImgPath = path.join(ctx.root, 'tmp_input_v1.png');
+  fs.writeFileSync(srcImgPath, pngV1);
+
+  // 1. save_asset 支持 sourcePath（PNG）、textContent（SVG/CSV）
+  const savedPng = await call('save_asset', {
+    category,
+    document,
+    name: 'aaa.png',
+    sourcePath: srcImgPath,
+  });
+  fs.unlinkSync(srcImgPath);
+  assert.equal(savedPng.version, '0.1');
+  assert.equal(savedPng.relativePath, './aaa.png');
+  assert.equal(savedPng.markdown, '![aaa](./aaa.png)');
+
+  const savedCsv = await call('save_asset', {
+    category,
+    document,
+    name: 'data.csv',
+    textContent: 'col1,col2\n1,2\n',
+  });
+  assert.equal(savedCsv.markdown, '[data](./data.csv)');
+
+  const savedSvg = await call('save_asset', {
+    category,
+    document,
+    name: 'images/flow.svg',
+    textContent: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>',
+  });
+  assert.equal(savedSvg.relativePath, './images/flow.svg');
+
+  // 拒绝非法扩展名、魔数不匹配与越界路径
+  const badExt = await dispatchTool('save_asset', {
+    category,
+    document,
+    name: 'run.exe',
+    dataBase64: Buffer.from('MZ').toString('base64'),
+  });
+  assert.equal(badExt.result.isError, true);
+
+  const badMagic = await dispatchTool('save_asset', {
+    category,
+    document,
+    name: 'fake.png',
+    dataBase64: Buffer.from('not-a-png').toString('base64'),
+  });
+  assert.equal(badMagic.result.isError, true);
+
+  const badTrav = await dispatchTool('save_asset', {
+    category,
+    document,
+    name: '../escape.png',
+    dataBase64: pngV1.toString('base64'),
+  });
+  assert.equal(badTrav.result.isError, true);
+
+  // 2. read_asset 返回 MCP 原生 image 块（位图）与 textContent（SVG/CSV）
+  const readPngReply = await dispatchTool('read_asset', {
+    category,
+    document,
+    name: 'aaa.png',
+  });
+  assert.equal(readPngReply.result.isError, undefined);
+  assert.equal(readPngReply.result.content.length, 2);
+  assert.equal(readPngReply.result.content[1].type, 'image');
+  assert.equal(readPngReply.result.content[1].mimeType, 'image/png');
+  assert.equal(readPngReply.result.content[1].data, pngV1.toString('base64'));
+
+  const readSvg = await call('read_asset', {
+    category,
+    document,
+    name: 'images/flow.svg',
+  });
+  assert.match(readSvg.textContent, /<svg\b/);
+
+  // 3. 迭代 v0.2：仅改写 aaa.png 且删掉 data.csv，正文不改，v0.1 原附件不受影响，diffVersions 报出变化
+  await call('set_status', { category, document, status: 'review' });
+  const deniedEdit = await dispatchTool('save_asset', {
+    category,
+    document,
+    name: 'aaa.png',
+    dataBase64: pngV1.toString('base64'),
+  });
+  assert.equal(deniedEdit.result.isError, true);
+
+  await call('iterate_document', { category, document });
+
+  const pngV2 = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    Buffer.from('VERSION2_OPTIMIZED'),
+  ]);
+  await call('save_asset', {
+    category,
+    document,
+    name: 'aaa.png',
+    dataBase64: `data:image/png;base64,${pngV2.toString('base64')}`,
+  });
+  await call('delete_asset', { category, document, name: 'data.csv' });
+  await call('save_asset', {
+    category,
+    document,
+    name: 'extra.puml',
+    textContent: '@startuml\nA -> B\n@enduml\n',
+  });
+
+  // v0.1 仍然完整保留旧图与旧 csv
+  const v1Assets = await call('list_assets', { category, document, version: '0.1' });
+  assert.equal(v1Assets.total, 3);
+  const v1Png = await dispatchTool('read_asset', {
+    category,
+    document,
+    version: '0.1',
+    name: 'aaa.png',
+  });
+  assert.equal(v1Png.result.content[1].data, pngV1.toString('base64'));
+
+  const diff = await call('diff_versions', { category, document });
+  assert.equal(diff.stats.added, 0);
+  assert.equal(diff.stats.removed, 0);
+  assert.deepEqual(
+    diff.assetChanges.map((item) => ({ name: item.name, change: item.change })),
+    [
+      { name: 'aaa.png', change: 'modified' },
+      { name: 'data.csv', change: 'removed' },
+      { name: 'extra.puml', change: 'added' },
+    ]
+  );
+});
+
+test('MCP 附件安全与大图传输：8.5MB HTTP 上传、13_会话历史附件与 sourcePath 边界', async (t) => {
+  const ctx = await createContext(8);
+  t.after(async () => {
+    await ctx.service.stop();
+    ctx.cleanup();
+  });
+
+  await ctx.service.updateSettings('127.0.0.1', ctx.port, true);
+
+  const postTool = async (name, args) => {
+    const res = await request(ctx.port, {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const payload = res.json?.result?.content?.[0]?.text;
+    return {
+      isError: Boolean(res.json?.result?.isError),
+      data: payload ? JSON.parse(payload) : null,
+      raw: res.json,
+    };
+  };
+
+  await postTool('create_file', { category: '04_架构设计', name: '大图验证' });
+
+  // 8.5MB PNG 二进制 + base64 JSON 包装约 11.33MB，必须能通过 HTTP readBody 上传
+  const targetBytes = Math.floor(8.5 * 1024 * 1024);
+  const bigPng = Buffer.alloc(targetBytes, 0x61);
+  Buffer.from('89504e470d0a1a0a', 'hex').copy(bigPng, 0);
+
+  const bigSave = await postTool('save_asset', {
+    category: '04_架构设计',
+    document: '大图验证',
+    name: '架构大图 (v1).png',
+    dataBase64: bigPng.toString('base64'),
+  });
+  assert.equal(bigSave.isError, false, JSON.stringify(bigSave.data));
+  assert.equal(bigSave.data.bytes, targetBytes);
+  assert.match(bigSave.data.markdown, /!\[架构大图 \(v1\)\]\(\.\/架构大图%20%28v1%29\.png\)/);
+
+  // 13_会话历史/<ses>/transcript 附件写入与回读
+  await postTool('archive_session', {
+    sessionId: 'ses-asset-1',
+    document: 'transcript',
+    content: '{"role":"user","text":"see screenshot"}\n',
+  });
+  const smallPng = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    Buffer.from('SESSION_IMG'),
+  ]);
+  const sesSave = await postTool('save_asset', {
+    category: '13_会话历史/ses-asset-1',
+    document: 'transcript',
+    name: 'img-1234.png',
+    dataBase64: smallPng.toString('base64'),
+  });
+  assert.equal(sesSave.isError, false, JSON.stringify(sesSave.data));
+
+  const sesRead = await postTool('read_asset', {
+    category: '13_会话历史/ses-asset-1',
+    document: 'transcript',
+    name: 'img-1234.png',
+  });
+  assert.equal(sesRead.isError, false);
+  assert.equal(sesRead.raw.result.content[1].type, 'image');
+  assert.equal(sesRead.raw.result.content[1].data, smallPng.toString('base64'));
+
+  // 禁止通过 sourcePath 读取非同类扩展文件（如 .env）
+  const secretFile = path.join(ctx.root, '.env');
+  fs.writeFileSync(secretFile, 'API_KEY=secret\n', 'utf8');
+  const blockedSrc = await postTool('save_asset', {
+    category: '04_架构设计',
+    document: '大图验证',
+    name: 'leak.txt',
+    sourcePath: secretFile,
+  });
+  assert.equal(blockedSrc.isError, true);
+  assert.match(blockedSrc.data.message, /不匹配|不允许|禁止|路径/);
+
+  // 模拟非本机监听模式时禁止使用 sourcePath
+  const legitPng = path.join(ctx.root, 'ok.png');
+  fs.writeFileSync(legitPng, smallPng);
+  const prevIp = ctx.service.ip;
+  ctx.service.ip = '0.0.0.0';
+  try {
+    const remoteBlocked = await ctx.service.dispatch({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'save_asset',
+        arguments: {
+          category: '04_架构设计',
+          document: '大图验证',
+          name: 'ok.png',
+          sourcePath: legitPng,
+        },
+      },
+    });
+    const parsed = JSON.parse(remoteBlocked.result.content[0].text);
+    assert.match(parsed.message, /非本机监听模式禁止使用 sourcePath/);
+  } finally {
+    ctx.service.ip = prevIp;
+  }
 });

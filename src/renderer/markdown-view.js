@@ -8,6 +8,127 @@
 
   let deps = null;
   let renderSettings = loadRenderSettings();
+  let cjkMarkedInstalled = false;
+
+  function ensureMarkedCjkTokenizer() {
+    if (cjkMarkedInstalled || typeof marked === 'undefined') return;
+    const tokenizer = window.SunsetEditor?.createMarkedCjkTokenizer?.();
+    if (!tokenizer) return;
+    marked.use({ tokenizer });
+    cjkMarkedInstalled = true;
+  }
+
+  function normalizeDiskSegments(rawPath) {
+    const normalized = String(rawPath ?? '').replace(/\\/g, '/');
+    const driveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(normalized);
+    const unc = normalized.startsWith('//');
+    const prefix = driveMatch ? driveMatch[1] : unc ? '//' : normalized.startsWith('/') ? '/' : '';
+    const rest = driveMatch ? (driveMatch[2] || '') : unc ? normalized.slice(2) : normalized.replace(/^\/+/, '');
+    const parts = [];
+    for (const seg of rest.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+          parts.pop();
+        } else if (!prefix) {
+          parts.push('..');
+        }
+      } else {
+        parts.push(seg);
+      }
+    }
+    return { prefix, parts };
+  }
+
+  function joinNormalizedDiskPath(prefix, parts) {
+    if (prefix === '/') return `/${parts.join('/')}`;
+    if (prefix === '//') return `//${parts.join('/')}`;
+    if (prefix) return `${prefix}/${parts.join('/')}`;
+    return parts.join('/');
+  }
+
+  function resolveDocumentAssetDiskPath(rootDir, docFilePath, rawRef) {
+    if (!rootDir || !docFilePath || typeof rawRef !== 'string') return null;
+    let ref = rawRef.trim();
+    if (!ref || ref.startsWith('#')) return null;
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(ref) || ref.startsWith('//')) return null;
+
+    ref = ref.split('?')[0].trim();
+    const hashIdx = ref.indexOf('#');
+    if (hashIdx >= 0) {
+      const prefixHasExt = /\.[a-zA-Z0-9]{1,10}$/.test(ref.slice(0, hashIdx));
+      const suffixHasExt = /\.[a-zA-Z0-9]{1,10}$/.test(ref.slice(hashIdx + 1));
+      if (prefixHasExt || !suffixHasExt) {
+        ref = ref.slice(0, hashIdx);
+      }
+    }
+    ref = ref.trim();
+    if (!ref) return null;
+    if (/%[0-9A-Fa-f]{2}/.test(ref)) {
+      try {
+        ref = decodeURIComponent(ref);
+      } catch {
+        // keep raw ref if malformed percent-encoding
+      }
+    }
+
+    const rootInfo = normalizeDiskSegments(rootDir);
+    const docInfo = normalizeDiskSegments(docFilePath);
+    const baseParts = docInfo.parts.slice(0, -1);
+    const refParts = ref.replace(/\\/g, '/').split('/');
+    const combined = normalizeDiskSegments(
+      joinNormalizedDiskPath(docInfo.prefix, [...baseParts, ...refParts])
+    );
+
+    if (rootInfo.prefix.toLowerCase() !== combined.prefix.toLowerCase()) return null;
+    if (combined.parts.length <= rootInfo.parts.length) return null;
+    const isWin = /^[A-Za-z]:$/.test(rootInfo.prefix) || rootInfo.prefix === '//';
+    for (let i = 0; i < rootInfo.parts.length; i += 1) {
+      const a = isWin ? rootInfo.parts[i].toLowerCase() : rootInfo.parts[i];
+      const b = isWin ? combined.parts[i].toLowerCase() : combined.parts[i];
+      if (a !== b) return null;
+    }
+
+    return joinNormalizedDiskPath(combined.prefix, combined.parts);
+  }
+
+  function resolveDocumentAssetUrl(rootDir, docFilePath, rawSrc, cacheBust = 0) {
+    if (typeof rawSrc !== 'string') return '';
+    const trimmed = rawSrc.trim();
+    if (!trimmed) return '';
+    if (/^(data|blob):/i.test(trimmed)) return trimmed;
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed) || trimmed.startsWith('//')) {
+      return '';
+    }
+
+    const diskPath = resolveDocumentAssetDiskPath(rootDir, docFilePath, trimmed);
+    if (!diskPath) return '';
+
+    const match = /^([A-Za-z]:)\/(.*)$/.exec(diskPath);
+    let url;
+    if (match) {
+      const encoded = match[2]
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      url = `file:///${match[1]}/${encoded}`;
+    } else if (diskPath.startsWith('//')) {
+      const encoded = diskPath
+        .slice(2)
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      url = `file://${encoded}`;
+    } else {
+      const encoded = diskPath
+        .replace(/^\/+/, '')
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      url = `file:///${encoded}`;
+    }
+    return cacheBust > 0 ? `${url}?v=${cacheBust}` : url;
+  }
 
   function loadRenderSettings() {
     try {
@@ -44,6 +165,7 @@
 
   function applyRenderSettings({ rerender = false } = {}) {
     if (typeof marked !== 'undefined') {
+      ensureMarkedCjkTokenizer();
       marked.setOptions({ gfm: true, breaks: renderSettings.breaks });
     }
     if (deps?.markdownEl) {
@@ -84,6 +206,7 @@
       startOnLoad: false,
       securityLevel: 'strict',
       theme: 'base',
+      htmlLabels: true,
       themeVariables: {
         background: cssVar('--bg'),
         primaryColor: cssVar('--bg-hover') || cssVar('--overlay'),
@@ -96,9 +219,33 @@
         fontFamily: "'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif",
         fontSize: '14px',
       },
-      flowchart: { htmlLabels: false, useMaxWidth: true },
+      flowchart: { useMaxWidth: true, wrappingWidth: 200 },
       sequence: { useMaxWidth: false },
     };
+  }
+
+  function sanitizeMermaidSvg(svg) {
+    if (!window.DOMPurify) return svg;
+    return window.DOMPurify.sanitize(svg, {
+      USE_PROFILES: { html: true, svg: true, svgFilters: true },
+      ADD_TAGS: ['foreignObject'],
+      ADD_ATTR: ['dominant-baseline'],
+      HTML_INTEGRATION_POINTS: { foreignobject: true },
+      FORBID_TAGS: [
+        'form',
+        'input',
+        'button',
+        'textarea',
+        'select',
+        'option',
+        'dialog',
+        'audio',
+        'video',
+        'iframe',
+        'object',
+        'embed',
+      ],
+    });
   }
 
   function configureMermaid() {
@@ -153,12 +300,7 @@
             : result && typeof result.svg === 'string'
               ? result.svg
               : '';
-        const cleanSvg = window.DOMPurify
-          ? window.DOMPurify.sanitize(svg, {
-              USE_PROFILES: { svg: true, svgFilters: true },
-              ADD_TAGS: ['foreignObject'],
-            })
-          : svg;
+        const cleanSvg = sanitizeMermaidSvg(svg);
 
         container.classList.remove('mermaid-error');
         container.innerHTML = cleanSvg;
@@ -207,8 +349,11 @@
     getSettings,
     isMermaidToken,
     configureMermaid,
+    sanitizeMermaidSvg,
     renderMermaidBlocks,
     highlightCodeBlocks,
     typesetMath,
+    resolveDocumentAssetDiskPath,
+    resolveDocumentAssetUrl,
   };
 })();

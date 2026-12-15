@@ -27,6 +27,7 @@ import {
   createArchiveState,
   foldOldToolOutputs,
   formatContextBriefNotice,
+  markAssetArchived,
   normalizeContextMessages,
   pruneOversizedToolOutputs,
   sanitizeSessionId,
@@ -376,7 +377,8 @@ export default Plugin.define({
       endpoint: ResolvedSunsetEndpoint,
       name: string,
       args: Record<string, unknown>,
-      timeoutMs = 2500
+      timeoutMs = 2500,
+      { affectHealth = true }: { affectHealth?: boolean } = {}
     ): Promise<{ ok: boolean; data: unknown }> {
       if (!endpoint.active || !endpoint.url) {
         return { ok: false, data: null };
@@ -408,9 +410,10 @@ export default Plugin.define({
         if (!response.ok) {
           await response.body?.cancel?.().catch(() => {});
           if (
-            response.status === 401 ||
-            response.status === 403 ||
-            response.status >= 500
+            affectHealth &&
+            (response.status === 401 ||
+              response.status === 403 ||
+              response.status >= 500)
           ) {
             markEndpointHealth(endpoint.url, false);
           }
@@ -438,7 +441,9 @@ export default Plugin.define({
         }
         return { ok: true, data: result ?? null };
       } catch {
-        markEndpointHealth(endpoint.url, false);
+        if (affectHealth) {
+          markEndpointHealth(endpoint.url, false);
+        }
         return { ok: false, data: null };
       }
     }
@@ -560,7 +565,7 @@ export default Plugin.define({
           3000
         );
         if (!fullRes.ok) return;
-        await callSunsetTool(
+        const compactRes = await callSunsetTool(
           endpoint,
           "archive_session",
           {
@@ -572,6 +577,29 @@ export default Plugin.define({
           },
           3000
         );
+        if (!compactRes.ok) return;
+        if (result.assetsToSave.length > 0) {
+          const category = `13_会话历史/${safeSession}`;
+          const archiveState = getArchiveState(key);
+          for (const asset of result.assetsToSave) {
+            const saveRes = await callSunsetTool(
+              endpoint,
+              "save_asset",
+              {
+                category,
+                document: "transcript",
+                name: asset.name,
+                dataBase64: asset.dataBase64,
+                overwrite: true,
+              },
+              15000,
+              { affectHealth: false }
+            );
+            if (saveRes.ok) {
+              markAssetArchived(archiveState, asset.name);
+            }
+          }
+        }
       });
     }
 

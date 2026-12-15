@@ -202,7 +202,7 @@ const nodes = {
         tag: 'img[src]',
         getAttrs(dom) {
           return {
-            src: dom.getAttribute('src'),
+            src: dom.dataset?.rawSrc || dom.getAttribute('src'),
             title: dom.getAttribute('title'),
             alt: dom.getAttribute('alt'),
           };

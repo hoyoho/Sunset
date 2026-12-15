@@ -1,9 +1,11 @@
 'use strict';
 
+const path = require('node:path');
 const files = require('./files');
 const { getTypeForFolderPath } = require('./document-types');
 const { canTransitionStatus } = require('./policy');
 const { diffLines } = require('./diff');
+const { diffAssetDirs } = require('./storage/assets');
 const { analyzeTraceability } = require('./traceability');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
@@ -60,9 +62,14 @@ function createWorkspaceReviewOps(ctx) {
         }
       }
 
-      const [fromContent, toContent] = await Promise.all([
+      const [fromContent, toContent, assetChanges] = await Promise.all([
         files.readMarkdownText(root, fromTarget.filePath),
         files.readMarkdownText(root, toTarget.filePath),
+        diffAssetDirs(
+          root,
+          path.dirname(fromTarget.filePath),
+          path.dirname(toTarget.filePath)
+        ),
       ]);
 
       const diff = diffLines(fromContent, toContent, {
@@ -75,6 +82,7 @@ function createWorkspaceReviewOps(ctx) {
         fromVersion: fromTarget.version,
         toVersion: toTarget.version,
         ...diff,
+        assetChanges,
       };
     },
 

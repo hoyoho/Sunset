@@ -1,6 +1,11 @@
 const { DEFAULT_FOLDERS } = require('./document-types');
 const { initializeFolders } = require('./storage/bootstrap');
-const { listFolders, scanFolder } = require('./storage/versions');
+const {
+  listFolders,
+  scanFolder,
+  isVersionDirName,
+  documentFolderOfFile,
+} = require('./storage/versions');
 const {
   createMarkdown,
   createDirectory,
@@ -24,6 +29,8 @@ module.exports = {
   initializeFolders,
   listFolders,
   scanFolder,
+  isVersionDirName,
+  documentFolderOfFile,
   createMarkdown,
   createDirectory,
   iterateFolder,

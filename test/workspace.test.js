@@ -665,3 +665,197 @@ test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，che
     ctx.cleanup();
   }
 });
+
+test('版本目录 _vX.Y 物理隔离、文档叶子终止递归与老版平铺目录兼容迭代', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+
+    // 1. 新建版本化文档自动落盘到 _v0.1/ 子目录，且在文档叶子节点终止目录树递归
+    const created = await service.createMarkdown(
+      ctx.root,
+      path.join(ctx.root, category),
+      '系统架构'
+    );
+    assert.equal(path.basename(path.dirname(created.filePath)), '_v0.1');
+    assert.equal(created.fileName, '系统架构_v0.1.md');
+
+    const imgDir = path.join(path.dirname(created.filePath), 'images');
+    fs.mkdirSync(imgDir, { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(created.filePath), 'aaa.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]));
+    fs.writeFileSync(path.join(imgDir, 'sub.svg'), '<svg></svg>', 'utf8');
+
+    const view = await workspace.getFileView();
+    const archNode = view.tree.find((n) => n.name === category);
+    const docNode = archNode.children.find((n) => n.name === '系统架构');
+    assert.ok(docNode);
+    assert.deepEqual(docNode.children, []);
+
+    // 2. 迭代产生 _v0.2/ 并独立继承附件；覆盖 v0.2 图片不影响 v0.1 基线原图
+    await service.writeMarkdown(ctx.root, created.filePath, '# 架构\n![图](./aaa.png)\n');
+    await workspace.setStatus(category, '系统架构', 'review');
+    const v2 = await workspace.iterateDocument(category, '系统架构');
+    assert.equal(v2.version, '0.2');
+    const v2Dir = path.join(ctx.root, category, '系统架构', '_v0.2');
+    assert.equal(fs.existsSync(path.join(v2Dir, '系统架构_v0.2.md')), true);
+    assert.equal(fs.existsSync(path.join(v2Dir, 'images', 'sub.svg')), true);
+
+    fs.writeFileSync(path.join(v2Dir, 'aaa.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2]));
+    const v1Bytes = fs.readFileSync(path.join(path.dirname(created.filePath), 'aaa.png'));
+    const v2Bytes = fs.readFileSync(path.join(v2Dir, 'aaa.png'));
+    assert.notEqual(v1Bytes[8], v2Bytes[8]);
+
+    // 3. 禁止新建 _v0.1 等保留名目录或文件
+    await assert.rejects(
+      workspace.createFile(category, '_v0.1'),
+      /版本保留名/
+    );
+    await assert.rejects(
+      workspace.createDirectory('12_综合目录', '_v1.0'),
+      /版本保留名/
+    );
+
+    // 4. 老版平铺 doc_v0.1.md 兼容扫描/读取，迭代自动升级至 _v0.2/ 并继承同级附件
+    const legacyDir = path.join(ctx.root, category, '历史文档');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, '历史文档_v0.1.md'), '# 历史\n![legacy](./aaa.png)\n', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'aaa.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9]));
+    const legacyV2 = await workspace.iterateDocument(category, '历史文档');
+    assert.equal(legacyV2.version, '0.2');
+    assert.equal(
+      fs.existsSync(path.join(legacyDir, '_v0.2', '历史文档_v0.2.md')),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(legacyDir, '_v0.2', 'aaa.png')), true);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('系统检视回归：listFolders 杂项 .md 不遮蔽子树、createMarkdown 不遮蔽平铺旧版、saveAssetByFile 与符号链接护栏', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+
+    // 1. 顶层分类与中间子目录放置 README.md 时，不能剪掉下层子文档
+    const memCategoryDir = path.join(ctx.root, '10_项目记忆');
+    const sharedDir = path.join(memCategoryDir, '共享');
+    fs.writeFileSync(path.join(memCategoryDir, 'README.md'), '# 分类说明\n', 'utf8');
+    fs.writeFileSync(path.join(sharedDir, 'README.md'), '# 共享目录说明\n', 'utf8');
+    await service.createMarkdown(ctx.root, sharedDir, '架构约定');
+
+    const treeView = await workspace.getFileView();
+    const memNode = treeView.tree.find((n) => n.name === '10_项目记忆');
+    const sharedNode = memNode.children.find((n) => n.name === '共享');
+    assert.ok(sharedNode, '顶层 README.md 不应导致 共享 子目录丢失');
+    const docNode = sharedNode.children.find((n) => n.name === '架构约定');
+    assert.ok(docNode, '中间目录 README.md 不应导致 架构约定 子文档丢失');
+
+    // 2. 老版平铺 doc_v0.1.md 已存在时，createMarkdown 不得在 _v0.1/ 下新建空文件遮蔽原文
+    const legacyDir = path.join(ctx.root, '04_架构设计', '历史平铺');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, '历史平铺_v0.1.md'), '# 重要正文\n', 'utf8');
+    await assert.rejects(
+      service.createMarkdown(ctx.root, path.join(ctx.root, '04_架构设计'), '历史平铺'),
+      /同名文件已存在/
+    );
+
+    // 3. saveAssetByFile 禁止 sourcePath 与已冻结版本写入；diffMarkdown 返回 assetChanges
+    const doc1 = await service.createMarkdown(
+      ctx.root,
+      path.join(ctx.root, '04_架构设计'),
+      '附件护栏'
+    );
+    const png1 = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('V1'),
+    ]);
+    await assert.rejects(
+      service.saveAssetByFile(ctx.root, doc1.filePath, {
+        name: 'hack.txt',
+        sourcePath: path.join(ctx.root, '10_项目记忆', 'README.md'),
+      }),
+      /sourcePath|禁止/
+    );
+    const savedV1 = await service.saveAssetByFile(ctx.root, doc1.filePath, {
+      name: 'sub/pic.png',
+      dataBase64: png1.toString('base64'),
+    });
+    assert.equal(savedV1.name, 'sub/pic.png');
+
+    await workspace.setStatus('04_架构设计', '附件护栏', 'review');
+    await assert.rejects(
+      service.saveAssetByFile(ctx.root, doc1.filePath, {
+        name: 'sub/pic2.png',
+        dataBase64: png1.toString('base64'),
+      }),
+      /当前状态不可编辑/
+    );
+
+    const v2 = await service.iterateFolder(
+      ctx.root,
+      path.join(ctx.root, '04_架构设计', '附件护栏')
+    );
+    const png2 = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.from('V2_UPDATED'),
+    ]);
+    await service.saveAssetByFile(ctx.root, v2.filePath, {
+      name: 'sub/pic.png',
+      dataBase64: png2.toString('base64'),
+      overwrite: true,
+    });
+    const guiDiff = await service.diffMarkdown(ctx.root, doc1.filePath, v2.filePath);
+    assert.equal(guiDiff.assetChanges.length, 1);
+    assert.equal(guiDiff.assetChanges[0].change, 'modified');
+
+    // delete_asset 删除嵌套文件后自动清理空子目录
+    await workspace.deleteAsset('04_架构设计', '附件护栏', { name: 'sub/pic.png' });
+    assert.equal(
+      fs.existsSync(path.join(path.dirname(v2.filePath), 'sub')),
+      false
+    );
+
+    // 4. 拦截版本目录内部通过 symlink/junction 逃逸到上一版本的路径
+    const escapeLink = path.join(path.dirname(v2.filePath), 'escape_v1');
+    fs.symlinkSync(
+      path.dirname(doc1.filePath),
+      escapeLink,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    await assert.rejects(
+      workspace.readAsset('04_架构设计', '附件护栏', {
+        name: 'escape_v1/sub/pic.png',
+      }),
+      /不在当前目录内/
+    );
+
+    // 5. 父目录符号链接指向 .sunset 时，sourcePath 也必须被 realpath 拦截
+    const metaLinkDir = path.join(ctx.root, 'link_to_meta');
+    fs.mkdirSync(path.join(ctx.root, '.sunset'), { recursive: true });
+    fs.writeFileSync(path.join(ctx.root, '.sunset', 'secret.json'), '{"k":1}', 'utf8');
+    fs.symlinkSync(
+      path.join(ctx.root, '.sunset'),
+      metaLinkDir,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    await assert.rejects(
+      workspace.saveAsset('04_架构设计', '附件护栏', {
+        name: 'leak.json',
+        sourcePath: path.join(metaLinkDir, 'secret.json'),
+      }),
+      /元数据目录/
+    );
+
+    // 6. 中文全角空格 \u3000 文件名应正确 UTF-8 编码并返回 encodedRelativePath
+    const spaceSaved = await workspace.saveAsset('04_架构设计', '附件护栏', {
+      name: '测试\u3000图.png',
+      dataBase64: png2.toString('base64'),
+    });
+    assert.equal(spaceSaved.encodedRelativePath, './测试%E3%80%80图.png');
+    assert.equal(spaceSaved.markdown, '![测试\u3000图](./测试%E3%80%80图.png)');
+  } finally {
+    ctx.cleanup();
+  }
+});

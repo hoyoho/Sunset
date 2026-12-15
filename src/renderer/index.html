@@ -584,6 +584,26 @@
       </div>
     </div>
 
+    <div class="modal-backdrop media-viewer-backdrop" id="media-viewer-modal" hidden>
+      <div class="media-viewer-dialog" role="dialog" aria-modal="true" aria-labelledby="media-viewer-title">
+        <div class="media-viewer-toolbar">
+          <span class="media-viewer-title" id="media-viewer-title">预览</span>
+          <div class="media-viewer-controls">
+            <button class="media-viewer-btn" id="media-viewer-zoom-out" type="button" title="缩小 (-)">－</button>
+            <button class="media-viewer-btn media-viewer-percent" id="media-viewer-zoom-reset" type="button" title="适应窗口 (0)">100%</button>
+            <button class="media-viewer-btn" id="media-viewer-zoom-in" type="button" title="放大 (+)">＋</button>
+            <button class="media-viewer-btn" id="media-viewer-fit" type="button" title="适应窗口">适应窗口</button>
+            <button class="media-viewer-btn" id="media-viewer-actual" type="button" title="原始大小 1:1">1:1</button>
+            <button class="media-viewer-btn media-viewer-close" id="media-viewer-close" type="button" title="关闭 (Esc)">×</button>
+          </div>
+        </div>
+        <div class="media-viewer-stage" id="media-viewer-stage">
+          <div class="media-viewer-content" id="media-viewer-content"></div>
+        </div>
+        <div class="media-viewer-footer">滚轮 / Ctrl+滚轮缩放 · 左键拖拽移动 · 双击切换缩放 · Esc 关闭</div>
+      </div>
+    </div>
+
     <script src="vendor/mermaid/mermaid.min.js"></script>
     <script src="vendor/marked.umd.js"></script>
     <script src="../main/outline.js"></script>
@@ -604,6 +624,7 @@
     <script src="diff-view.js"></script>
     <script src="comments-panel.js"></script>
     <script src="memory-panel.js"></script>
+    <script src="media-viewer.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

@@ -17,6 +17,8 @@ const { isOutsideRoot, samePath } = require('./storage/paths');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
 const { diffLines } = require('./diff');
+const { saveAssetFile, diffAssetDirs } = require('./storage/assets');
+const { assertRealPathWithinRoot } = require('./storage/paths');
 
 function createDocumentService(getRootDir, options = {}) {
   const workspace = createWorkspaceService(getRootDir, options);
@@ -44,7 +46,7 @@ function createDocumentService(getRootDir, options = {}) {
     const target = path.isAbsolute(filePath)
       ? filePath
       : path.resolve(root, filePath);
-    return path.dirname(target);
+    return files.documentFolderOfFile(target, root);
   }
 
   // GUI 拿到的是文件路径，核心 workspace 用 category + document 定位。
@@ -89,11 +91,19 @@ function createDocumentService(getRootDir, options = {}) {
 
     diffMarkdown: async (rootDir, fromFilePath, toFilePath) => {
       const root = rootOf(rootDir);
-      const [oldText, newText] = await Promise.all([
+      const [oldText, newText, assetChanges] = await Promise.all([
         files.readMarkdownText(root, fromFilePath),
         files.readMarkdownText(root, toFilePath),
+        diffAssetDirs(
+          root,
+          path.dirname(files.resolveMarkdownPath(root, fromFilePath)),
+          path.dirname(files.resolveMarkdownPath(root, toFilePath))
+        ),
       ]);
-      return diffLines(oldText, newText, { context: 3 });
+      return {
+        ...diffLines(oldText, newText, { context: 3 }),
+        assetChanges,
+      };
     },
 
     createMarkdown: async (rootDir, folderPath, baseName) => {
@@ -122,10 +132,13 @@ function createDocumentService(getRootDir, options = {}) {
 
     iterateFolder: async (rootDir, folderPath) => {
       const root = rootOf(rootDir);
-      requireCapability(root, folderPath, 'iterate');
-      const status = await getFolderStatus(root, folderPath);
-      requireStateCapability(root, folderPath, status, 'canIterate');
-      return files.iterateFolder(root, folderPath);
+      const targetFolder = files.isVersionDirName(path.basename(folderPath))
+        ? path.dirname(folderPath)
+        : folderPath;
+      requireCapability(root, targetFolder, 'iterate');
+      const status = await getFolderStatus(root, targetFolder);
+      requireStateCapability(root, targetFolder, status, 'canIterate');
+      return files.iterateFolder(root, targetFolder);
     },
 
     saveComments: async (rootDir, filePath, comments) => {
@@ -293,6 +306,26 @@ function createDocumentService(getRootDir, options = {}) {
       }
       return files.setDocumentState(root, folderPath, status);
     },
+
+    saveAssetByFile: async (rootDir, filePath, args = {}) => {
+      const root = rootOf(rootDir);
+      assertMatchesActiveRoot(root);
+      const target = files.resolveMarkdownPath(root, filePath);
+      await assertRealPathWithinRoot(root, target);
+      const folder = folderOfFile(root, target);
+      const caps = getCapabilities(root, folder);
+      if (!caps.capabilities || (caps.capabilities.edit !== true && caps.capabilities.guiSourceEdit !== true)) {
+        throw new Error('当前文档不支持上传附件');
+      }
+      await files.assertWritableLatest(root, target);
+      const versionDir = path.dirname(target);
+      return saveAssetFile(root, versionDir, args.name, {
+        dataBase64: args.dataBase64,
+        textContent: args.textContent,
+        overwrite: args.overwrite !== false,
+        allowSourcePath: false,
+      });
+    },
   };
 
   for (const name of [
@@ -302,6 +335,7 @@ function createDocumentService(getRootDir, options = {}) {
     'iterateFolder',
     'saveComments',
     'writeMarkdown',
+    'saveAssetByFile',
     'addMemoryEntryByFile',
     'updateMemoryEntryByFile',
     'deleteMemoryEntryByFile',

@@ -237,6 +237,8 @@
         initialDirty: editorDirty,
         wrapCode,
         breaks,
+        resolveImageSrc: deps.resolveImageSrc,
+        onInsertImageFile: deps.onInsertImageFile,
         onChange: (dirty = true) => {
           editorDirty = Boolean(dirty);
           updateSourceDirty();

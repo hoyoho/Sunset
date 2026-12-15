@@ -53,7 +53,115 @@ let showSource = false;
 let toastTimer = null;
 let folderLoadToken = 0;
 let snapshotLoadToken = 0;
+let assetCacheBust = 0;
 const readingPositions = new Map();
+
+function resolveActiveImageUrl(rawSrc) {
+  if (!rootDirectory || !currentSnapshot?.filePath) return rawSrc || '';
+  return (
+    window.SunsetMarkdownView?.resolveDocumentAssetUrl?.(
+      rootDirectory,
+      currentSnapshot.filePath,
+      rawSrc,
+      assetCacheBust
+    ) ?? rawSrc ?? ''
+  );
+}
+
+function refreshRenderedAssets() {
+  for (const img of markdownEl.querySelectorAll('img')) {
+    const rawSrc = img.dataset.rawSrc;
+    if (!rawSrc) continue;
+    const nextUrl = resolveActiveImageUrl(rawSrc);
+    if (nextUrl) {
+      img.setAttribute('src', nextUrl);
+    }
+  }
+}
+
+async function insertDroppedOrPastedImageFile(file) {
+  const targetRoot = rootDirectory;
+  const targetFilePath = currentSnapshot?.filePath;
+  if (!targetRoot || !targetFilePath || !window.sunset?.saveAssetByFile) {
+    return null;
+  }
+  const mimeMap = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/svg+xml': '.svg',
+    'image/bmp': '.bmp',
+  };
+  const rawName = String(file.name || '').trim();
+  const matchedExt = /\.(png|jpe?g|webp|gif|svg|bmp)$/i.exec(rawName);
+  const mimeExt = mimeMap[String(file.type || '').toLowerCase()] || '';
+  if (!matchedExt && !mimeExt) {
+    showToast(`不支持的图片格式：${file.type || rawName || '未知'}`);
+    return null;
+  }
+
+  let name = rawName;
+  if (!name || !matchedExt || /^image\.(png|jpe?g|webp|gif|bmp)$/i.test(name)) {
+    const ext = mimeExt || (matchedExt ? `.${matchedExt[1].toLowerCase()}` : '.png');
+    const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+    const rand = Math.random().toString(36).slice(2, 6);
+    name = `img-${stamp}-${rand}${ext}`;
+  }
+
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+
+    if (rootDirectory !== targetRoot || currentSnapshot?.filePath !== targetFilePath) {
+      return null;
+    }
+
+    const dotIdx = name.lastIndexOf('.');
+    const stem = dotIdx > 0 ? name.slice(0, dotIdx) : name;
+    const ext = dotIdx > 0 ? name.slice(dotIdx) : '.png';
+
+    let saved = null;
+    let attemptName = name;
+    for (let suffix = 1; suffix <= 20; suffix += 1) {
+      if (suffix > 1) {
+        attemptName =
+          suffix < 20
+            ? `${stem}-${suffix}${ext}`
+            : `${stem}-${Date.now().toString(36)}${ext}`;
+      }
+      try {
+        saved = await window.sunset.saveAssetByFile(targetRoot, targetFilePath, {
+          name: attemptName,
+          dataBase64: dataUrl,
+          overwrite: false,
+        });
+        break;
+      } catch (err) {
+        if (/附件已存在/.test(errorText(err)) && suffix < 20) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!saved) return null;
+
+    assetCacheBust += 1;
+    showToast(`已插入附件：${saved.relativePath}`);
+    return {
+      src: saved.encodedRelativePath || saved.relativePath,
+      alt: saved.name.replace(/\.[^.]+$/, ''),
+    };
+  } catch (error) {
+    showToast(`插入附件失败：${errorText(error)}`);
+    return null;
+  }
+}
 
 function rememberReadingPosition() {
   if (!currentSnapshot?.filePath || showSource) return;
@@ -230,6 +338,16 @@ function renderMarkdown() {
           line,
           (body) => {
             body.innerHTML = html;
+            for (const img of body.querySelectorAll('img')) {
+              const rawSrc = img.getAttribute('src') || '';
+              img.dataset.rawSrc = rawSrc;
+              const resolvedUrl = resolveActiveImageUrl(rawSrc);
+              if (resolvedUrl) {
+                img.setAttribute('src', resolvedUrl);
+              } else {
+                img.removeAttribute('src');
+              }
+            }
             for (const table of body.querySelectorAll('table')) {
               const headers = table.tHead?.rows[0]?.cells;
               if (
@@ -870,7 +988,10 @@ function resetPreview(title, hint) {
 
 async function refreshAfterFilesystemChange() {
   if (!rootDirectory || !selectedFolder) return;
-  if (editorCtrl.isDirty()) return;
+  if (editorCtrl.isDirty()) {
+    refreshRenderedAssets();
+    return;
+  }
 
   const token = ++fsRefreshToken;
   const targetRoot = rootDirectory;
@@ -949,6 +1070,7 @@ async function refreshAfterFilesystemChange() {
         const comments = Array.isArray(latest?.comments) ? latest.comments : [];
         window.SunsetCommentsPanel?.setComments(target.filePath, comments);
         window.SunsetCommentsPanel?.renderComments();
+        refreshRenderedAssets();
         await refreshVersionStatus();
         return;
       }
@@ -972,6 +1094,7 @@ async function handleWorkspaceChanged(payload) {
   window.SunsetMemoryPanel?.refreshIfVisible();
 
   if (payload.kind === 'fs') {
+    assetCacheBust += 1;
     await refreshAfterFilesystemChange();
     return;
   }
@@ -999,6 +1122,17 @@ async function handleWorkspaceChanged(payload) {
 
   if (payload.category !== category) return;
   if (payload.document && payload.document !== document) return;
+
+  if (payload.kind === 'asset') {
+    if (
+      currentSnapshot &&
+      (!payload.version || currentSnapshot.version === payload.version)
+    ) {
+      assetCacheBust += 1;
+      refreshRenderedAssets();
+    }
+    return;
+  }
 
   if (
     payload.kind === 'comments' ||
@@ -1129,6 +1263,75 @@ snapshotSelect.addEventListener('change', () => {
 });
 
 markdownEl.addEventListener('contextmenu', (event) => {
+  const targetEl = event.target instanceof Element ? event.target : event.target?.parentElement;
+  const mermaidSvg = targetEl?.closest('.mermaid-block svg, .pm-mermaid-preview svg');
+  if (mermaidSvg) {
+    event.preventDefault();
+    const actions = [
+      {
+        label: '放大查看',
+        onClick: () => window.SunsetMediaViewer?.openSvg(mermaidSvg),
+      },
+    ];
+    const block = mermaidSvg.closest('.md-block');
+    if (block && !editorCtrl.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
+      actions.push({
+        label: '添加评论',
+        onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
+      });
+    }
+    window.SunsetRecords.showActionMenu(actions, event.clientX, event.clientY);
+    return;
+  }
+
+  const imgEl = targetEl?.closest('img');
+  if (imgEl && (imgEl.currentSrc || imgEl.getAttribute('src'))) {
+    const rawSrc = imgEl.dataset?.rawSrc || imgEl.getAttribute('src') || '';
+    const isBroken = imgEl.complete && imgEl.naturalWidth === 0;
+    const actions = [];
+    if (!isBroken) {
+      actions.push({
+        label: '放大查看',
+        onClick: () =>
+          window.SunsetMediaViewer?.openImage(imgEl, {
+            title: imgEl.alt?.trim() || undefined,
+          }),
+      });
+    }
+    if (rootDirectory && currentSnapshot?.filePath && rawSrc) {
+      const diskPath = window.SunsetMarkdownView?.resolveDocumentAssetDiskPath?.(
+        rootDirectory,
+        currentSnapshot.filePath,
+        rawSrc
+      );
+      if (diskPath) {
+        actions.push({
+          label: '本地打开',
+          onClick: async () => {
+            try {
+              const err = await window.sunset.openPath(rootDirectory, diskPath);
+              if (err) showToast(`打开附件失败：${err}`);
+            } catch (error) {
+              showToast(`打开附件失败：${errorText(error)}`);
+            }
+          },
+        });
+      }
+    }
+    const block = imgEl.closest('.md-block');
+    if (block && !editorCtrl.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
+      actions.push({
+        label: '添加评论',
+        onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
+      });
+    }
+    if (actions.length > 0) {
+      event.preventDefault();
+      window.SunsetRecords.showActionMenu(actions, event.clientX, event.clientY);
+      return;
+    }
+  }
+
   if (
     currentCapabilities?.typeId === 'project-memory' &&
     editorCtrl.getActiveEditor()?.kind === 'wysiwyg'
@@ -1172,6 +1375,29 @@ markdownEl.addEventListener('contextmenu', (event) => {
   }
 
   window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY);
+});
+
+markdownEl.addEventListener('click', (event) => {
+  const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+  if (!link || editorCtrl.isEditing()) return;
+  const href = link.getAttribute('href') || '';
+  if (!href || href.startsWith('#') || /^https?:\/\//i.test(href)) return;
+  if (!rootDirectory || !currentSnapshot?.filePath) return;
+  const diskPath = window.SunsetMarkdownView?.resolveDocumentAssetDiskPath?.(
+    rootDirectory,
+    currentSnapshot.filePath,
+    href
+  );
+  if (!diskPath) return;
+  event.preventDefault();
+  window.sunset
+    .openPath(rootDirectory, diskPath)
+    .then((err) => {
+      if (err) showToast(`打开附件失败：${err}`);
+    })
+    .catch((error) => {
+      showToast(`打开附件失败：${errorText(error)}`);
+    });
 });
 
 markdownEl.addEventListener('dblclick', (event) => {
@@ -1641,6 +1867,22 @@ document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented) return;
   const modal = window.SunsetDialogs.top();
   if (modal) {
+    if (modal === window.SunsetMediaViewer?.getElement()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        window.SunsetMediaViewer.close();
+      } else if (event.key === '+' || event.key === '=') {
+        event.preventDefault();
+        window.SunsetMediaViewer.zoomIn();
+      } else if (event.key === '-' || event.key === '_') {
+        event.preventDefault();
+        window.SunsetMediaViewer.zoomOut();
+      } else if (event.key === '0') {
+        event.preventDefault();
+        window.SunsetMediaViewer.resetView();
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       if (modal === editorCtrl.getUnsavedModalEl()) editorCtrl.closeUnsavedDialog('cancel');
@@ -1715,6 +1957,7 @@ function applyZoom(level) {
 document.addEventListener(
   'wheel',
   (event) => {
+    if (window.SunsetMediaViewer?.isOpen()) return;
     if (!event.ctrlKey && !event.metaKey) return;
     // 拦住默认的滚动 / 页面缩放
     event.preventDefault();
@@ -1907,6 +2150,8 @@ editorCtrl.init({
   canEditSourceNow,
   canEditWysiwygNow,
   getSidebarView: () => sidebarView,
+  resolveImageSrc: resolveActiveImageUrl,
+  onInsertImageFile: insertDroppedOrPastedImageFile,
   renderOutline,
   finishContentRender,
   showToast,

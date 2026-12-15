@@ -732,6 +732,7 @@ function createToolDefinitions(workspace) {
     },
     {
       name: 'archive_session',
+      hiddenFromList: true,
       description:
         '向 13_会话历史/<sessionId>/<document> 持续追加或写入会话记录（compact 版 transcript + 全文 transcript_full 双 JSONL 严格同行号对齐；懒创建目录，不污染 10_项目记忆 检索）。写入后可用 search_source / read_source 局部回读。',
       inputSchema: {
@@ -771,6 +772,90 @@ function createToolDefinitions(workspace) {
         required: ['sessionId', 'content'],
       },
       handler: (args) => workspace.archiveSession(args),
+    },
+    {
+      name: 'save_asset',
+      description:
+        '向文档当前可编辑版本目录保存或覆盖附件（图片：.png/.jpg/.jpeg/.webp/.gif/.svg/.bmp；工程文档与图表源码：.pdf/.csv/.tsv/.json/.yaml/.yml/.xml/.txt/.log/.drawio/.excalidraw/.puml/.plantuml；上限 10MB）。数据支持 sourcePath（同机本地路径）、dataBase64 或 textContent（仅文本/SVG）。版本化文档会写入独立版本目录 _vX.Y/，返回 Markdown 可直接写正文的 ./相对路径，无需关心版本号前缀。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          name: {
+            type: 'string',
+            description: '相对附件文件名或子路径，如 arch.png 或 images/arch.png（不能包含 .. 或 .md）',
+          },
+          sourcePath: {
+            type: 'string',
+            description: '可选，同机源文件绝对/相对路径（最省 token；与 dataBase64 / textContent 三选一）',
+          },
+          dataBase64: {
+            type: 'string',
+            description: '可选，Base64 编码字节内容或 data URL（跨机传图；与 sourcePath / textContent 三选一）',
+          },
+          textContent: {
+            type: 'string',
+            description: '可选，纯文本或 SVG 源码内容（仅限 .svg/.json/.yaml/.csv/.puml 等文本格式；三选一）',
+          },
+          overwrite: {
+            type: 'boolean',
+            default: true,
+            description: '是否允许覆盖当前版本内同名附件，默认 true',
+          },
+        },
+        required: ['category', 'document', 'name'],
+      },
+      handler: (args) =>
+        workspace.saveAsset(args.category, args.document, args),
+    },
+    {
+      name: 'list_assets',
+      description: '列出文档指定版本（默认最新版本）目录下的所有附件及相对引用路径。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          version: { type: 'string', description: '版本号，默认最大版本' },
+        },
+        required: ['category', 'document'],
+      },
+      handler: (args) =>
+        workspace.listAssets(args.category, args.document, args.version),
+    },
+    {
+      name: 'read_asset',
+      description:
+        '读取文档附件内容：位图直接返回 MCP 原生 image 块供多模态模型看图；SVG 与文本附件返回原文；PDF 默认返回 Base64。省略 version 使用最新版本。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          name: { type: 'string', description: '附件相对路径（如 aaa.png 或 images/arch.svg）' },
+          version: { type: 'string', description: '版本号，默认最大版本' },
+          includeBase64: {
+            type: 'boolean',
+            default: true,
+            description: '读取 PDF 时是否附带 dataBase64，默认 true',
+          },
+        },
+        required: ['category', 'document', 'name'],
+      },
+      handler: (args) =>
+        workspace.readAsset(args.category, args.document, args),
+    },
+    {
+      name: 'delete_asset',
+      description: '删除最新可编辑版本目录中的指定附件（不影响历史版本目录中的原附件）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ...VIEW_KEY_SCHEMA,
+          name: { type: 'string', description: '要删除的附件相对路径' },
+        },
+        required: ['category', 'document', 'name'],
+      },
+      handler: (args) =>
+        workspace.deleteAsset(args.category, args.document, args),
     },
   ];
 }

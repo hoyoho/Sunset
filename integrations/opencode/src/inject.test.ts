@@ -23,11 +23,13 @@ import {
 import {
   ARCHIVED_OUTPUT_MARKER,
   FOLDED_TURN_MARKER,
+  MAX_ARCHIVED_ASSET_BYTES,
   collectTrailingAssistantTurn,
   collectUnarchivedTurns,
   createArchiveState,
   foldOldToolOutputs,
   formatContextBriefNotice,
+  markAssetArchived,
   normalizeContextMessages,
   pruneOversizedToolOutputs,
   redactSecrets,
@@ -1195,4 +1197,95 @@ test("OpenCode 插件审阅回归：裸恢复指令升级注入、1800截断提�
   assert.equal(shellContent.length, 2);
   assert.equal(shellContent[1].type, "image");
   assert.ok(!String(shellContent[0].text).includes("已截断 -"));
+
+  // 6. 会话图片归档：提取轻量 attachments 指针与去重后的 assetsToSave（JSONL 中不写入 base64）
+  const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAIAAAUAAen63NgAAAAASUVORK5CYII=";
+  const imgMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "看下这张报错截图" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "read_img",
+          content: [
+            { type: "text", text: "已读取截图" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } },
+          ],
+        },
+      ],
+    },
+  ];
+  const imgState = createArchiveState();
+  const imgArchive = collectUnarchivedTurns(imgMsgs, imgState);
+  assert.equal(imgArchive.assetsToSave.length, 1);
+  assert.match(imgArchive.assetsToSave[0].name, /^img-[0-9a-f]{16}\.png$/);
+  assert.equal(imgArchive.assetsToSave[0].dataBase64, pngB64);
+  assert.equal(imgArchive.fullChunk.includes(pngB64), false);
+  assert.equal(imgArchive.compactChunk.includes(pngB64), false);
+  const imgStep0 = JSON.parse(imgArchive.compactChunk.split("\n")[0]);
+  const imgStep1 = JSON.parse(imgArchive.compactChunk.split("\n")[1]);
+  assert.equal(imgStep0.attachments[0].asset, imgArchive.assetsToSave[0].name);
+  assert.equal(imgStep1.attachments[0].asset, imgArchive.assetsToSave[0].name);
+  // 确认调用 markAssetArchived 前不会乐观阻塞失败重试；标记后才去重跳过
+  assert.equal(imgState.archivedAssetNames.has(imgArchive.assetsToSave[0].name), false);
+  markAssetArchived(imgState, imgArchive.assetsToSave[0].name);
+  assert.equal(imgState.archivedAssetNames.has(imgArchive.assetsToSave[0].name), true);
+
+  // 7. 检视回归：OpenCode native file(mime+url data:) / 魔数嗅探 / 不支持格式与超限拦截 / 纯图 tool_result / AI SDK media Uint8Array
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+  const avifBytes = Buffer.from("0000001c6674797061766966", "hex");
+  const overBytes = Buffer.alloc(MAX_ARCHIVED_ASSET_BYTES + 16, 0x41);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(overBytes, 0);
+
+  const edgeMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "user",
+      content: [
+        { type: "file", mime: "image/png", url: `data:image/png;base64,${pngB64}` },
+        { type: "image", mimeType: "image/x-custom", data: jpegBytes.toString("base64") },
+        { type: "image", mimeType: "image/avif", data: avifBytes.toString("base64") },
+        { type: "media", mediaType: "image/png", data: new Uint8Array(jpegBytes) },
+        { type: "image", mimeType: "image/png", data: overBytes.toString("base64") },
+        { type: "image_url", image_url: { url: "data:application/pdf;base64,JVBERi0xLjQ=" } },
+        { type: "file-data", mimeType: "application/pdf", data: Buffer.from("<svg></svg>").toString("base64") },
+        { type: "media", mimeType: "text/html", data: Buffer.from("<svg>not image</svg>").toString("base64") },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "only_img_call",
+          content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: pngB64 } }],
+        },
+      ],
+    },
+  ];
+  const edgeRes = collectUnarchivedTurns(edgeMsgs, createArchiveState());
+  const edge0 = JSON.parse(edgeRes.compactChunk.split("\n")[0]);
+  const edge1 = JSON.parse(edgeRes.compactChunk.split("\n")[1]);
+  assert.equal(edgeRes.compactChunk.includes(pngB64), false);
+  assert.equal(edgeRes.compactChunk.includes("JVBERi0xLjQ="), false);
+  assert.equal(edge0.attachments.length, 5);
+  assert.equal(edge0.attachments[0].asset?.endsWith(".png"), true);
+  assert.equal(edge0.attachments[0].url, undefined);
+  assert.match(edge0.attachments[1].asset || "", /\.jpg$/);
+  assert.equal(edge0.attachments[2].skipped, "unsupported");
+  assert.equal(edge0.attachments[2].asset, undefined);
+  assert.match(edge0.attachments[3].asset || "", /\.jpg$/);
+  assert.equal(edge0.attachments[4].skipped, "oversized");
+  assert.equal(edge0.attachments[4].asset, undefined);
+  assert.equal(edge1.type, "TOOL_RESULT");
+
+  const pluginEntrySrc = fs.readFileSync(path.join(import.meta.dirname, "index.ts"), "utf8");
+  assert.equal(pluginEntrySrc.includes("getSessionArchiveState"), false);
+  assert.match(pluginEntrySrc, /getArchiveState\(/);
 });

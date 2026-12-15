@@ -164,7 +164,7 @@ function readBody(req) {
     req.on('data', (chunk) => {
       if (oversized) return;
       size += chunk.length;
-      if (size > 10 * 1024 * 1024) {
+      if (size > 16 * 1024 * 1024) {
         oversized = true;
         chunks.length = 0;
         req.resume();
@@ -701,7 +701,7 @@ class McpService {
       }
 
       if (method === 'tools/list') {
-        let tools = this.tools;
+        let tools = this.tools.filter((tool) => tool.hiddenFromList !== true);
         const category = params?.category;
 
         if (
@@ -766,7 +766,20 @@ class McpService {
               code: 'TOOL_NOT_ALLOWED', recovery: { tool: 'get_info', category: args.category, document: args.document },
             });
           }
+          if (
+            name === 'save_asset' &&
+            args.sourcePath !== undefined &&
+            args.sourcePath !== null &&
+            String(args.sourcePath).trim() !== '' &&
+            this.ip &&
+            !isLoopbackIp(this.ip)
+          ) {
+            throw new Error('非本机监听模式禁止使用 sourcePath，请改用 dataBase64 或 textContent');
+          }
           const result = await tool.handler(args);
+          if (result && Array.isArray(result.__mcpContent)) {
+            return rpcResult(id, { content: result.__mcpContent });
+          }
           return rpcResult(id, {
             content: [
               { type: 'text', text: JSON.stringify(result) },

@@ -3,6 +3,7 @@ import { dropCursor } from 'prosemirror-dropcursor';
 import { gapCursor } from 'prosemirror-gapcursor';
 import { redo, undo } from 'prosemirror-history';
 import { liftListItem, wrapInList } from 'prosemirror-schema-list';
+import { Fragment, Slice } from 'prosemirror-model';
 import { EditorState, Plugin, PluginKey, TextSelection } from 'prosemirror-state';
 import {
   addColumnAfter,
@@ -18,6 +19,7 @@ import { createInputRulesPlugin, createKeymapPlugins } from './input-rules.js';
 import { parseMarkdownToDoc, serializeDocToMarkdown } from './markdown.js';
 import {
   CodeBlockNodeView,
+  ImageNodeView,
   MathBlockNodeView,
   MathInlineNodeView,
   TableNodeView,
@@ -176,11 +178,85 @@ export function createWysiwygEditor({
   onSave,
   onTableStateChange,
   onFormatStateChange,
+  resolveImageSrc,
+  onInsertImageFile,
 }) {
   let currentWrapCode = Boolean(wrapCode);
   let currentBreaks = Boolean(breaks);
   let suppressChange = false;
+  let editorDestroyed = false;
   const codeBlockViews = new Set();
+
+  function collectImageFiles(dataTransfer) {
+    if (!dataTransfer) return [];
+    const out = [];
+    for (const file of Array.from(dataTransfer.files || [])) {
+      if (
+        (file.type && file.type.startsWith('image/')) ||
+        /\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(file.name || '')
+      ) {
+        out.push(file);
+      }
+    }
+    if (out.length === 0 && dataTransfer.items) {
+      for (const item of Array.from(dataTransfer.items)) {
+        if (item.kind === 'file' && item.type?.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) out.push(f);
+        }
+      }
+    }
+    return out;
+  }
+
+  async function insertImageFiles(files, dropPos = null) {
+    if (!onInsertImageFile || files.length === 0) return;
+    const uploaded = [];
+    for (const file of files) {
+      let inserted;
+      try {
+        inserted = await onInsertImageFile(file);
+      } catch {
+        continue;
+      }
+      if (editorDestroyed) return;
+      if (inserted?.src) uploaded.push(inserted);
+    }
+    if (editorDestroyed || uploaded.length === 0) return;
+
+    const imageNodes = uploaded.map((item) =>
+      editorSchema.nodes.image.create({
+        src: item.src,
+        alt: item.alt ?? '',
+      })
+    );
+    const fragment = Fragment.from(imageNodes);
+    const tr = view.state.tr;
+
+    if (typeof dropPos === 'number') {
+      const clamped = Math.min(Math.max(0, dropPos), tr.doc.content.size);
+      const $pos = tr.doc.resolve(clamped);
+      if ($pos.parent.type.spec.code) {
+        const afterCode = $pos.after($pos.depth);
+        const para = editorSchema.nodes.paragraph.create(null, fragment);
+        tr.insert(afterCode, para);
+        tr.setSelection(
+          TextSelection.near(
+            tr.doc.resolve(Math.min(afterCode + para.nodeSize, tr.doc.content.size))
+          )
+        );
+      } else if ($pos.parent.inlineContent) {
+        tr.insert(clamped, fragment);
+      } else {
+        const para = editorSchema.nodes.paragraph.create(null, fragment);
+        tr.insert(clamped, para);
+      }
+    } else {
+      tr.replaceSelection(new Slice(fragment, 0, 0));
+    }
+
+    view.dispatch(tr);
+  }
 
   const initialDoc = parseMarkdownToDoc(initialMarkdown, { breaks: currentBreaks });
   let cleanDoc = initialDirty ? null : initialDoc;
@@ -216,6 +292,59 @@ export function createWysiwygEditor({
       math_inline: (node, pmView, getPos) => new MathInlineNodeView(node, pmView, getPos),
       task_item: (node, pmView, getPos) => new TaskItemNodeView(node, pmView, getPos),
       table: (node) => new TableNodeView(node),
+      image: (node, pmView, getPos) =>
+        new ImageNodeView(node, pmView, getPos, { resolveImageSrc }),
+    },
+    handlePaste(_pmView, event) {
+      if (!onInsertImageFile) return false;
+      const files = collectImageFiles(event.clipboardData);
+      if (files.length === 0) return false;
+
+      const fileNames = new Set(
+        files.map((f) => String(f.name || '').trim()).filter(Boolean)
+      );
+      const plain = String(event.clipboardData?.getData('text/plain') || '').trim();
+      const plainLines = plain
+        ? plain
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
+      const hasNonFilePlain =
+        plainLines.length > 0 && !plainLines.every((line) => fileNames.has(line));
+
+      let hasNonImageHtml = false;
+      const html = String(event.clipboardData?.getData('text/html') || '').trim();
+      if (html && typeof DOMParser !== 'undefined') {
+        try {
+          const parsed = new DOMParser().parseFromString(html, 'text/html');
+          hasNonImageHtml = Boolean(
+            parsed.body?.textContent?.trim() ||
+              parsed.body?.querySelector(
+                'table, ul, ol, pre, blockquote, h1, h2, h3, h4, h5, h6'
+              )
+          );
+        } catch {
+          hasNonImageHtml = false;
+        }
+      }
+
+      if (hasNonFilePlain || hasNonImageHtml) return false;
+      event.preventDefault();
+      void insertImageFiles(files, null);
+      return true;
+    },
+    handleDrop(pmView, event, _slice, moved) {
+      if (moved || !onInsertImageFile) return false;
+      const files = collectImageFiles(event.dataTransfer);
+      if (files.length === 0) return false;
+      event.preventDefault();
+      const coords = pmView.posAtCoords({
+        left: event.clientX,
+        top: event.clientY,
+      });
+      void insertImageFiles(files, coords?.pos ?? null);
+      return true;
     },
     dispatchTransaction(tr) {
       const nextState = view.state.apply(tr);
@@ -582,6 +711,7 @@ export function createWysiwygEditor({
     },
 
     destroy() {
+      editorDestroyed = true;
       view.destroy();
     },
   };
