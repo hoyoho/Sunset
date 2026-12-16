@@ -314,8 +314,12 @@ test('Mermaid 与普通图片支持右键菜单放大查看，并正确接入查
     path.join(rootDir, 'src', 'renderer', 'index.html'),
     'utf8'
   );
-  const rendererSrc = fs.readFileSync(
-    path.join(rootDir, 'src', 'renderer', 'renderer.js'),
+  const docInteractionsSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'doc-interactions.js'),
+    'utf8'
+  );
+  const shellChromeSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'shell-chrome.js'),
     'utf8'
   );
   const mediaViewerSrc = fs.readFileSync(
@@ -334,13 +338,13 @@ test('Mermaid 与普通图片支持右键菜单放大查看，并正确接入查
   assert.match(mediaViewerSrc, /openImage/);
 
   assert.match(
-    rendererSrc,
+    docInteractionsSrc,
     /\.closest\('\.mermaid-block svg, \.pm-mermaid-preview svg'\)/
   );
-  assert.match(rendererSrc, /targetEl\?\.closest\('img'\)/);
-  assert.match(rendererSrc, /label:\s*'放大查看'/);
-  assert.match(rendererSrc, /window\.SunsetMediaViewer\?\.getElement\(\)/);
-  assert.match(rendererSrc, /if \(window\.SunsetMediaViewer\?\.isOpen\(\)\) return;/);
+  assert.match(docInteractionsSrc, /targetEl\?\.closest\('img'\)/);
+  assert.match(docInteractionsSrc, /label:\s*'放大查看'/);
+  assert.match(shellChromeSrc, /SunsetMediaViewer\?\.getElement\(\)/);
+  assert.match(shellChromeSrc, /if \(window\.SunsetMediaViewer\?\.isOpen\(\)\) return;/);
 
   assert.match(
     stylesSrc,
@@ -519,8 +523,8 @@ test('面板宽度设置支持 4 档预设持久化、非法值回退与菜单/�
     path.join(rootDir, 'src', 'renderer', 'index.html'),
     'utf8'
   );
-  const rendererSrc = fs.readFileSync(
-    path.join(rootDir, 'src', 'renderer', 'renderer.js'),
+  const shellChromeSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'shell-chrome.js'),
     'utf8'
   );
   const stylesSrc = fs.readFileSync(
@@ -628,7 +632,7 @@ test('面板宽度设置支持 4 档预设持久化、非法值回退与菜单/�
     assert.match(htmlSrc, new RegExp(`data-width="${w}"`));
   }
   assert.match(
-    rendererSrc,
+    shellChromeSrc,
     /else if \(item\.dataset\.width\)\s*\{\s*window\.SunsetMarkdownView\?\.setContentWidth\(item\.dataset\.width\);/
   );
   assert.match(stylesSrc, /\.width-option\.checked::before/);
@@ -640,4 +644,29 @@ test('面板宽度设置支持 4 档预设持久化、非法值回退与菜单/�
     stylesSrc,
     /\.markdown\.is-wysiwyg\s*\{[^}]*max-width:\s*var\(--doc-max-width,\s*860px\);/
   );
+});
+
+test('request-guard 并发请求令牌正确失效旧请求并支持显式 invalidate', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const guardSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'request-guard.js'),
+    'utf8'
+  );
+  const sandbox = { window: {} };
+  vm.runInNewContext(guardSrc, sandbox);
+  const guard = sandbox.window.SunsetRequestGuard.create();
+
+  assert.equal(guard.current(), 0);
+  const isFirst = guard.next();
+  assert.equal(isFirst(), true);
+  assert.equal(guard.current(), 1);
+
+  const isSecond = guard.next();
+  assert.equal(isFirst(), false);
+  assert.equal(isSecond(), true);
+  assert.equal(guard.current(), 2);
+
+  guard.invalidate();
+  assert.equal(isSecond(), false);
+  assert.equal(guard.current(), 3);
 });

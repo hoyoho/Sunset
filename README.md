@@ -1,51 +1,194 @@
 # Sunset
 
-本地优先的人机协同工程文档工作台，内置 Streamable HTTP **MCP（Model Context Protocol）** 服务，将需求分解、设计评审、结构化条目管理、版本冻结与项目记忆统一在一个基于本地目录与 SQLite 的工作区中。
+**本地优先的人机协同工程文档工作台** —— 基于本地文件系统与 SQLite（`node:sqlite`），内置 **Streamable HTTP MCP（Model Context Protocol）** 服务、多角色项目记忆引擎、双层会话归档与 **OpenCode V2** 记忆闭环插件，将需求分析、架构设计、结构化条目管理、版本冻结、行级评审与 AI Agent 长记忆统一在同一套工程工作区中。
 
-## 核心特性
+---
 
-- **12 类工程目录与类型治理**：初始化工作区自动生成 `01_原始需求` 至 `12_综合目录`（及 `09_问题跟踪` 下的 `需求变更 / 缺陷记录 / 综合问题`），按目录自动匹配自由文本或结构化 Markdown 表格模式。
-- **版本迭代与单向状态机**：版本化文档按 `*_v0.1.md`、`*_v0.2.md` 管理，状态仅允许单向流转 `editable（编辑） → review（评审） → baseline（基线）`；历史版本自动标记为 `stale（已陈旧）`，仅允许对最新版本迭代新版本。
-- **行级评审与版本对比**：在评审状态下可对正文/条目添加行级评论（`node:sqlite` 持久化），带评论时锁定编辑以防行号漂移；多版本文档支持直接在工具栏切换**版本对比**视图或通过 MCP `diff_versions` 核查改动。
-- **工程追溯与影响面分析**：通过 `check_traceability` 自动扫描 `SR → AR → TC → Commit` 及问题单的引用链，识别未拆解/未测试需求与断链，并支持按 `entryId` 分析上下游影响范围。
-- **本地持久化与安全防护**：`.sunset/sunset.db`（WAL 模式）保存文档状态、行级评论与 MCP 配置；删除走回收站阶段状态机与交互确认；MCP 绑定非本机地址时自动启用 Bearer Token 鉴权。
+## 整体架构与协同闭环
 
-## 目录与编辑模式
+```mermaid
+flowchart LR
+  User["开发者 / 评审人"] <-->|"所见即所得 & 源码编辑 / 行级评审"| Desktop["Sunset 桌面端 (Electron)"]
+  Agent["AI Agent / OpenCode V2"] <-->|"Streamable HTTP MCP (29 个可见工具)"| MCP["内置 MCP 服务 (:3927/mcp)"]
+  Plugin["OpenCode 记忆闭环插件"] -->|"冷启动 / 压缩镜像 / 双层 JSONL / 附件去重"| MCP
+  Desktop <--> FS["本地工程目录 (01–13 分类 + _vX.Y 版本隔离)"]
+  Desktop <--> DB[".sunset/sunset.db (状态 / 评论 / 索引 / 密钥)"]
+  MCP <--> FS
+  MCP <--> DB
+```
+
+---
+
+## 核心能力
+
+### 1. 13 类工程目录与类型治理
+- 初始化工作区自动生成 `01_原始需求` 至 `13_会话历史`，同时初始化 `09_问题跟踪`（`需求变更`、`缺陷记录`、`综合问题`）与 `10_项目记忆/共享`。
+- 按目录规则自动绑定编辑模式（**自由文本 Markdown** / **结构化表格条目** / **只读 `.jsonl` 日志**）、是否版本化、状态流转与可用 MCP 工具集。
+
+### 2. 物理版本隔离、单向状态机与附件管理
+- **物理版本目录**：版本化文档存于 `_v0.1/`、`_v0.2/` 子目录中（如 `04_架构设计/认证方案/_v0.1/认证方案_v0.1.md`），迭代新版本时自动继承同级非 `.md`/`.jsonl` 附件，相对引用 `./arch.png` 无需改名且不串版本。
+- **单向状态机**：版本化文档仅允许 `editable（编辑） → review（评审） → baseline（基线）` 单向流转；历史版本自动标记为 `stale（已陈旧）`，仅允许对最新版本执行迭代。
+- **通用附件管理**：支持单文件最大 `10MB` 的位图（`.png` / `.jpg` / `.jpeg` / `.webp` / `.gif` / `.bmp`）、矢量与图表源码（`.svg` / `.drawio` / `.excalidraw` / `.puml` / `.plantuml`）、`.pdf` 与文本数据（`.csv` / `.tsv` / `.json` / `.yaml` / `.yml` / `.xml` / `.txt` / `.log`）；通过 `read_asset` 读取位图时可直接返回原生 MCP image 块供多模态模型识图。
+
+### 3. 双模桌面编辑与阅读体验
+- **双模编辑**：内置 **ProseMirror 所见即所得**与 **CodeMirror 6 源码**两种编辑模式（`Ctrl+/` 快速切换），支持中文标点紧邻汉字（CJK 强调）双向无损解析、`KaTeX` 数学公式与表格单元格 `<br>` 往返。
+- **图表与媒体查看**：支持 `Mermaid` 渲染与 HTML 标签 SVG 净化；正文图片与 Mermaid 图表均支持右键「放大查看」悬浮查看器（滚轮/`Ctrl`+滚轮缩放、拖拽与快捷键重置）。
+- **编辑器视图设置**：菜单栏「设置 → 编辑器」提供格式工具栏开关、**代码折行**（同时控制代码块、源码视图与 `13_会话历史` `.jsonl` 日志）、**单行换行**与**面板宽度**（`标准` `860px` / `宽屏` `1120px` / `超宽` `1440px` / `全宽` `100%`）四档预设。
+- **行级评审、Diff 与工程追溯**：`review` 状态下支持行级评论，存在评论时自动锁定正文/条目修改以防行号漂移；多版本支持一键切换**版本对比**；`check_traceability` 自动检查 `SR → AR → TC → Commit` 追溯覆盖率、孤儿条目、断链与环引用。
+
+### 4. 多角色项目记忆与本地混合语义检索
+- **角色分目录 + 共享加权**：支持按角色建档（如 `10_项目记忆/架构师/...`、`10_项目记忆/开发/...`）并与 `10_项目记忆/共享` 协同检索；`save_memory` 自动查重并返回质量告警，支持 `supersedes` 淘汰旧结论与 `source` 证据路径锚定。
+- **混合语义检索**：内置中英文分词 + 概念向量词表 + RRF 融合排序，支持零字面重叠同义词召回；同时可在「设置 → Embedding 服务」配置外部兼容向量模型（失败自动离线降级）。
+- **记忆体检与压缩恢复**：`audit_memory` 确定性扫描重复、陈旧与失效 `source` 引用；`save_checkpoint` / `get_checkpoint` / `get_context_brief` 为会话压缩提供结构化现场恢复。
+
+### 5. `13_会话历史` 双层 JSONL 归档与 OpenCode V2 闭环
+- 每轮对话增量归档至 `13_会话历史/<sessionId>/transcript/transcript.jsonl`（精简版，超长工具输出按阈值折叠截断）与 `transcript_full/transcript_full.jsonl`（完整原文与 Thinking），两层文件保持严格 `1:1` 行号对齐。
+- 自动提取用户粘贴图片与 `read` 工具读取图片，按内容哈希去重写入对应会话附件目录并在 JSONL 记录中锚定相对引用；支持 Rewind / Compaction 同步回退；桌面端自动将 `13_会话历史` 锁定为只读等宽查看视图，并默认将其隔离在普通 `search_project` 之外。
+
+### 6. 本地持久化与安全边界
+- 所有写入强制校验工作区根路径、拒绝路径穿越与符号链接逃逸，采用临时文件原子替换（`atomic`）与写队列超时中止保护。
+- 文档状态、行级评论与 MCP 服务配置保存在 `.sunset/sunset.db`（WAL 模式）；删除文档进入回收站状态机；非本机监听自动生成并持久化 Bearer Token 到 `sunset.db`。
+
+---
+
+## 目录规范与工作区布局
+
+### 13 类工程目录
 
 | 分类 | 编辑模式 | 版本化 | 说明 |
 | --- | --- | --- | --- |
-| `01_原始需求`、`02_初始需求`、`04_架构设计`、`06_详细设计` | 自由文本 | 是 | 支持全文/局部替换、评论与版本迭代 |
-| `03_系统需求`、`05_分配需求`、`08_测试用例` | 结构化条目 | 是 | 基于 `## 标题` + 两列表格管理条目、乐观锁 `expectHash` |
-| `07_代码提交`、`09_问题跟踪` | 结构化条目 | 否 | 单文件管理上库记录、需求变更、缺陷与综合问题 |
-| `10_项目记忆` | 结构化条目 | 否 | 支持相似标题查重，删除条目需人工确认 |
-| `11_规范文件`、`12_综合目录` | 自由文本 | 否 | 支持创建多级子目录 |
+| `01_原始需求`、`02_初始需求` | 自由文本 | 是 | 支持全文/局部补丁替换、评论与 `_vX.Y/` 版本迭代 |
+| `03_系统需求`、`05_分配需求`、`08_测试用例` | 结构化条目 | 是 | 按 `## 标题` + 两列表格管理条目、乐观锁 `expectHash` 与版本迭代 |
+| `04_架构设计`、`06_详细设计` | 自由文本 | 是 | 支持全文/局部补丁、Mermaid/公式、版本化附件与迭代 |
+| `07_代码提交` | 结构化条目 | 否 | 单文件记录代码上库与提交关联 |
+| `09_问题跟踪` | 结构化条目 | 否 | 初始化含 `需求变更`、`缺陷记录`、`综合问题` 三个子目录 |
+| `10_项目记忆` | 结构化条目 | 否 | 初始化含 `共享` 目录，支持多角色子目录与 `save_memory` / `search_memory` / `audit_memory` |
+| `11_规范文件`、`12_综合目录` | 自由文本 | 否 | 支持多级子目录；`12_综合目录` 支持评审评论 |
+| `13_会话历史` | 只读 `.jsonl` | 否 | 按 `<sessionId>/transcript/` 与 `transcript_full/` 存储，默认隔离于全局搜索 |
+
+### 典型目录树示例
+
+```text
+<工作区根目录>/
+├── .sunset/
+│   └── sunset.db                              # 状态、行级评论、Checkpoint、MCP 鉴权密钥
+├── 04_架构设计/
+│   └── 认证方案/
+│       └── _v0.1/
+│           ├── 认证方案_v0.1.md
+│           └── arch.png                       # 随版本隔离并自动继承的附件
+├── 09_问题跟踪/
+│   ├── 需求变更/需求变更.md
+│   ├── 缺陷记录/缺陷记录.md
+│   └── 综合问题/综合问题.md
+├── 10_项目记忆/
+│   ├── 共享/
+│   └── DEV/
+└── 13_会话历史/
+    └── ses_xxxx/
+        ├── transcript/
+        │   ├── transcript.jsonl
+        │   └── paste-xxxx.png                 # 会话归档去重图片附件
+        └── transcript_full/
+            └── transcript_full.jsonl
+```
+
+---
 
 ## MCP 服务接入
 
-默认在打开工作区后于 `http://127.0.0.1:3927/mcp` 启动：
+打开工作区后，桌面端默认在 `http://127.0.0.1:3927/mcp` 启动 Streamable HTTP MCP 服务：
 
-- **本机监听（`127.0.0.1`）**：仅校验本机来源，无需 Token；可直接配合 `opencode.json` 等本地 MCP 客户端使用。
-- **非本机监听（`0.0.0.0` 或局域网 IP）**：自动生成并持久化 Bearer Token，可在「设置 → MCP 服务」中查看、复制或重置；请求头需携带 `Authorization: Bearer <token>`。
+- **本机监听（`127.0.0.1`）**：仅校验本机来源，无需 Bearer Token。
+- **非本机监听（`0.0.0.0` 或局域网 IP）**：首次启用时自动生成 Bearer Token 并持久化写入 `.sunset/sunset.db`（工程重启密钥不变），可在「设置 → MCP 服务」中查看、复制配置片段或重置密钥；客户端请求需携带 `Authorization: Bearer <token>`。
 
-常用 MCP 工具：
-- 浏览与检索：`get_file_view`、`get_info`、`get_outline`、`search_project`、`read_source`、`search_source`、`get_entries`
-- 版本与追溯：`diff_versions`、`check_traceability`、`iterate_document`、`set_status`
-- 写入与评审：`patch_entry`、`patch_source`、`write_source`、`manage_comments`
-- 附件管理：`save_asset`、`list_assets`、`read_asset`、`delete_asset`
-- 项目记忆：`get_context_brief`、`search_memory`、`save_memory`、`save_checkpoint`、`get_checkpoint`、`audit_memory`
+### 客户端配置示例（`opencode.json` / `opencode.jsonc`）
 
-## 开发与验证
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "sunset": {
+        "type": "remote",
+        "url": "http://127.0.0.1:3927/mcp",
+        "enabled": true
+        // 非本机监听时添加：
+        // "headers": { "Authorization": "Bearer <你的密钥>" }
+      }
+    }
+  }
+}
+```
+
+### MCP 工具一览（29 个对外可见工具）
+
+| 分组 | 工具名称 |
+| --- | --- |
+| 浏览与检索 | `get_file_view`、`get_info`、`get_outline`、`search_project`、`read_source`、`search_source`、`get_entries` |
+| 写入与版本 | `create_file`、`create_directory`、`patch_entry`、`patch_source`、`write_source`、`iterate_document`、`delete_file`、`delete_directory` |
+| 评审、Diff 与追溯 | `manage_comments`、`set_status`、`diff_versions`、`check_traceability` |
+| 通用附件 | `save_asset`、`list_assets`、`read_asset`、`delete_asset` |
+| 记忆与压缩恢复 | `get_context_brief`、`search_memory`、`save_memory`、`save_checkpoint`、`get_checkpoint`、`audit_memory` |
+
+> 注：另包含 `archive_session` 以及兼容旧工具名（`get_status`、`get_comments`、`add_comment`、`update_comment`、`delete_comment`）共 6 个后台/兼容工具，默认隐藏于 `tools/list` 以节省模型上下文，供插件与兼容客户端直接调用。
+
+---
+
+## OpenCode V2 插件安装与更新
+
+插件源码位于 `integrations/opencode/`，支持编译为独立单文件或生成离线 `.tgz` 部署到其他机器。详细说明见 [integrations/opencode/README.md](integrations/opencode/README.md)。
+
+### 首次安装（编译单文件并全局部署）
+
+在仓库根目录执行（设置 `ELECTRON_SKIP_BINARY_DOWNLOAD=1` 可跳过 ~110MB Electron 二进制下载）：
+
+```powershell
+# Windows PowerShell
+$env:ELECTRON_SKIP_BINARY_DOWNLOAD="1"
+npm install
+npm run opencode:build
+npm run opencode:install
+```
 
 ```bash
-# 准备前端 vendor 资源并启动应用
+# macOS / Linux
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install
+npm run opencode:build
+npm run opencode:install
+```
+
+### 已安装机器手动更新
+
+- **源码机器更新**（拉取最新代码后重新编译并覆盖全局插件目录）：
+
+  ```bash
+  git pull
+  npm run opencode:build
+  npm run opencode:install
+  ```
+
+- **离线 / 跨机打包分发**：在源码机执行 `npm run opencode:build` 后进入 `integrations/opencode` 执行 `npm pack`，将生成的 `opencode-sunset-memory-compaction-1.0.0.tgz` 拷贝到目标机器执行 `npm install -g ./opencode-sunset-memory-compaction-1.0.0.tgz && sunset-opencode-plugin --global`。
+
+---
+
+## 开发、测试与构建
+
+```bash
+# 准备前端 vendor 资源并启动桌面应用
 npm start
 
 # 运行单元测试与集成测试（node --test）
 npm test
 
-# 验证 Markdown / KaTeX / Mermaid 预览渲染与布局
+# 使用 Electron 验证 Markdown / KaTeX / Mermaid 实际渲染与布局
 npx electron scripts/check-markdown-preview.cjs
 
-# 构建 Windows 安装包与便携版（输出至 dist/）
+# 编译 OpenCode V2 单文件插件
+npm run opencode:build
+
+# 构建目录版 / Windows 安装包（dist/） / Linux RPM 包
+npm run pack
 npm run build
+npm run build:rpm
 ```

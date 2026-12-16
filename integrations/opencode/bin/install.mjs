@@ -283,13 +283,25 @@ function buildOptionsPatch(opts) {
   return patch;
 }
 
+function listPluginSourceFiles(packageRoot) {
+  const srcDir = path.join(packageRoot, 'src');
+  if (!fs.existsSync(srcDir)) return [];
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  return entries
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.endsWith('.ts') &&
+        !entry.name.endsWith('.test.ts')
+    )
+    .map((entry) => path.join(srcDir, entry.name))
+    .sort((a, b) => a.localeCompare(b));
+}
+
 async function resolveArtifactSource(packageRoot, dryRun) {
   const distFile = path.join(packageRoot, 'dist', 'index.mjs');
   const srcIndex = path.join(packageRoot, 'src', 'index.ts');
-  const srcInject = path.join(packageRoot, 'src', 'inject.ts');
-  const srcEndpoint = path.join(packageRoot, 'src', 'endpoint.ts');
-  const srcArchive = path.join(packageRoot, 'src', 'archive.ts');
-  const srcFiles = [srcIndex, srcInject, srcEndpoint, srcArchive];
+  const srcFiles = listPluginSourceFiles(packageRoot);
 
   const hasDist = fs.existsSync(distFile);
   let distStale = false;
@@ -324,13 +336,10 @@ async function resolveArtifactSource(packageRoot, dryRun) {
     }
   }
 
-  if (srcFiles.every((file) => fs.existsSync(file))) {
+  if (fs.existsSync(srcIndex) && srcFiles.length > 0) {
     return {
       kind: 'ts',
-      srcIndex,
-      srcInject,
-      srcEndpoint,
-      srcArchive,
+      srcFiles,
     };
   }
 
@@ -380,11 +389,11 @@ export async function installPlugin(rawOptions = {}) {
     } else {
       fs.rmSync(path.join(target.pluginDir, 'index.mjs'), { force: true });
       const srcOut = path.join(target.pluginDir, 'src');
+      fs.rmSync(srcOut, { recursive: true, force: true });
       fs.mkdirSync(srcOut, { recursive: true });
-      fs.copyFileSync(artifact.srcIndex, path.join(srcOut, 'index.ts'));
-      fs.copyFileSync(artifact.srcInject, path.join(srcOut, 'inject.ts'));
-      fs.copyFileSync(artifact.srcEndpoint, path.join(srcOut, 'endpoint.ts'));
-      fs.copyFileSync(artifact.srcArchive, path.join(srcOut, 'archive.ts'));
+      for (const srcFile of artifact.srcFiles) {
+        fs.copyFileSync(srcFile, path.join(srcOut, path.basename(srcFile)));
+      }
     }
   }
 

@@ -163,6 +163,45 @@ test('OpenCode 插件可编译为单文件并支持全局/工程安装、幂等�
     // 参数校验：非法 --url 和空 --pulse-interval 直接拦截
     assert.throws(() => parseArgs(['--url', 'ftp://bad.host']), /仅支持 http/);
     assert.throws(() => parseArgs(['--pulse-interval', '']), /非负整数/);
+
+    // 零依赖 TS 兜底安装应动态复制所有非测试 .ts 模块并排除 *.test.ts
+    const noDistPkgRoot = path.join(tmpRoot, 'offline-pkg');
+    const noDistSrc = path.join(noDistPkgRoot, 'src');
+    fs.mkdirSync(noDistSrc, { recursive: true });
+    fs.copyFileSync(
+      path.join(PLUGIN_ROOT, 'package.json'),
+      path.join(noDistPkgRoot, 'package.json')
+    );
+    for (const file of fs.readdirSync(path.join(PLUGIN_ROOT, 'src'))) {
+      if (file.endsWith('.ts')) {
+        fs.copyFileSync(path.join(PLUGIN_ROOT, 'src', file), path.join(noDistSrc, file));
+      }
+    }
+    const tsConfigDir = path.join(tmpRoot, 'ts-global-config');
+    const tsInstalled = await installPlugin({
+      mode: 'global',
+      configDir: tsConfigDir,
+      packageRoot: noDistPkgRoot,
+    });
+    assert.equal(tsInstalled.artifactKind, 'ts');
+    const copiedSrcFiles = fs.readdirSync(path.join(tsInstalled.pluginDir, 'src')).sort();
+    for (const expectedMod of [
+      'archive-types.ts',
+      'archive.ts',
+      'attachments.ts',
+      'endpoint.ts',
+      'host-adapter.ts',
+      'index.ts',
+      'inject.ts',
+      'redact.ts',
+    ]) {
+      assert.ok(copiedSrcFiles.includes(expectedMod), `缺少模块 ${expectedMod}`);
+    }
+    assert.equal(
+      copiedSrcFiles.some((name) => name.endsWith('.test.ts')),
+      false,
+      '不应将测试文件复制到目标插件目录'
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

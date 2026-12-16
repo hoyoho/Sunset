@@ -3,10 +3,6 @@ const directoryStatusEl = document.getElementById('directory-status');
 const outlineEl = document.getElementById('outline');
 const memoryPanelEl = document.getElementById('memory-panel');
 const sidebarTabEls = document.querySelectorAll('.sidebar-tab');
-const splitterEl = document.getElementById('splitter');
-const commentSplitterEl = document.getElementById('comment-splitter');
-const SIDE_PANE_MIN_WIDTH = 200;
-const SIDE_PANE_MAX_WIDTH = 560;
 const snapshotSelect = document.getElementById('snapshot-select');
 const snapshotLabelEl = document.getElementById('snapshot-label');
 const docStatusEl = document.getElementById('doc-status');
@@ -18,22 +14,6 @@ const wysiwygTableGroupEl = document.getElementById('wysiwyg-table-group');
 const docScrollEl = document.getElementById('doc-scroll');
 const markdownEl = document.getElementById('markdown');
 const menubarEl = document.getElementById('menubar');
-const toastEl = document.getElementById('toast');
-const newFileModalEl = document.getElementById('new-file-modal');
-const newFileTitleEl = document.getElementById('new-file-title');
-const newFileLabelEl = document.getElementById('new-file-label');
-const newFileHintEl = document.getElementById('new-file-hint');
-const newFileInputEl = document.getElementById('new-file-input');
-const newFileErrorEl = document.getElementById('new-file-error');
-const newFileSubmitEl = document.getElementById('new-file-submit');
-const newFileCancelEl = document.getElementById('new-file-cancel');
-const winMinEl = document.getElementById('win-min');
-const winMaxEl = document.getElementById('win-max');
-const winCloseEl = document.getElementById('win-close');
-const aboutModalEl = document.getElementById('about-modal');
-const aboutOsEl = document.getElementById('about-os');
-const aboutVersionEl = document.getElementById('about-version');
-const aboutCloseEl = document.getElementById('about-close');
 const unsavedModalEl = document.getElementById('unsaved-modal');
 const unsavedMessageEl = document.getElementById('unsaved-message');
 const unsavedDetailEl = document.getElementById('unsaved-detail');
@@ -50,9 +30,6 @@ let currentCapabilities = null;
 let documentVersions = [];
 let currentSource = '';
 let showSource = false;
-let toastTimer = null;
-let folderLoadToken = 0;
-let snapshotLoadToken = 0;
 let assetCacheBust = 0;
 const readingPositions = new Map();
 
@@ -170,18 +147,23 @@ function rememberReadingPosition() {
   readingPositions.set(key, docScrollEl.scrollTop);
   if (readingPositions.size > 100) readingPositions.delete(readingPositions.keys().next().value);
 }
-let capabilitiesLoadToken = 0;
-let renderToken = 0;
-let fsRefreshToken = 0;
-let snapshotSelectToken = 0;
+const folderLoadGuard = window.SunsetRequestGuard.create();
+const snapshotLoadGuard = window.SunsetRequestGuard.create();
+const capabilitiesLoadGuard = window.SunsetRequestGuard.create();
+const renderGuard = window.SunsetRequestGuard.create();
+const fsRefreshGuard = window.SunsetRequestGuard.create();
+const snapshotSelectGuard = window.SunsetRequestGuard.create();
 let iteratingDocument = false;
-let creatingFile = false;
-let newFileParent = null;
-let newFileMode = 'file';
 
 const editorCtrl = window.SunsetEditorController;
 const treeView = window.SunsetTreeView;
 const confirmModal = window.SunsetConfirmModal;
+const shellChrome = window.SunsetShellChrome;
+const fileDialogs = window.SunsetFileDialogs;
+const docInteractions = window.SunsetDocInteractions;
+const showToast = (message) => shellChrome.showToast(message);
+const showNewFileDialog = (parent = selectedFolder, mode = 'file') =>
+  fileDialogs.show(parent, mode);
 
 function errorText(error) {
   return String(error && error.message ? error.message : error).replace(
@@ -260,7 +242,7 @@ function finishContentRender() {
 }
 
 function renderMarkdown() {
-  const renderId = ++renderToken;
+  const isCurrentRender = renderGuard.next();
 
   if (!currentSnapshot) {
     editorCtrl.destroy();
@@ -384,7 +366,6 @@ function renderMarkdown() {
 
   window.SunsetCommentsPanel?.applyCommentMarkers();
   finishContentRender();
-  const isCurrentRender = () => renderId === renderToken;
   if (window.SunsetMarkdownView) {
     const highlightPromise = Promise.resolve(
       window.SunsetMarkdownView.highlightCodeBlocks?.(isCurrentRender)
@@ -491,7 +472,7 @@ function applyCapabilitiesUi({ syncEditor = true } = {}) {
 }
 
 async function refreshCapabilities() {
-  const token = ++capabilitiesLoadToken;
+  const isCurrent = capabilitiesLoadGuard.next();
 
   if (!rootDirectory || !selectedFolder || !window.sunset) {
     currentCapabilities = null;
@@ -508,12 +489,12 @@ async function refreshCapabilities() {
     );
   } catch (error) {
     caps = null;
-    if (token === capabilitiesLoadToken) {
+    if (isCurrent()) {
       showToast(`读取权限失败：${errorText(error)}`);
     }
   }
 
-  if (token !== capabilitiesLoadToken) return;
+  if (!isCurrent()) return;
 
   currentCapabilities = caps;
   applyCapabilitiesUi();
@@ -884,13 +865,13 @@ async function loadSnapshot(snapshot) {
   }
 
   rememberReadingPosition();
-  const token = ++snapshotLoadToken;
+  const isCurrent = snapshotLoadGuard.next();
   try {
     const [result, meta] = await Promise.all([
       window.sunset.readMarkdown(rootDirectory, snapshot.filePath),
       resolveSnapshotStatusAndCapabilities(snapshot),
     ]);
-    if (token !== snapshotLoadToken) return;
+    if (!isCurrent()) return;
 
     currentSnapshot = snapshot;
     currentSource =
@@ -899,7 +880,7 @@ async function loadSnapshot(snapshot) {
     editorCtrl.destroy();
     currentDocStatus = meta.status || null;
     currentCapabilities = meta.caps;
-    ++capabilitiesLoadToken;
+    capabilitiesLoadGuard.invalidate();
     if (currentDocStatus !== 'review') {
       window.SunsetCommentsPanel?.hidePopover();
     }
@@ -913,7 +894,7 @@ async function loadSnapshot(snapshot) {
     renderOutline();
     reportViewContext();
   } catch (error) {
-    if (token !== snapshotLoadToken) return;
+    if (!isCurrent()) return;
     currentSnapshot = null;
     currentSource = '';
     window.SunsetCommentsPanel?.hidePopover();
@@ -926,8 +907,8 @@ async function loadSnapshot(snapshot) {
 }
 
 async function loadFolder(node) {
-  const token = ++folderLoadToken;
-  ++snapshotLoadToken;
+  const isCurrent = folderLoadGuard.next();
+  snapshotLoadGuard.invalidate();
   rememberReadingPosition();
 
   // 调用方（selectFolderNode）已经确认过未保存的修改，这里只做清理
@@ -949,7 +930,7 @@ async function loadFolder(node) {
 
   try {
     const result = await window.sunset.scanFolder(rootDirectory, node.path);
-    if (token !== folderLoadToken) return;
+    if (!isCurrent()) return;
 
     if (!result || !result.exists) {
       updateStatusSelect(null);
@@ -973,7 +954,7 @@ async function loadFolder(node) {
 
     await loadSnapshot(versions[0]);
   } catch (error) {
-    if (token !== folderLoadToken) return;
+    if (!isCurrent()) return;
     showDocMessage('扫描文件夹失败', errorText(error));
   }
 }
@@ -995,8 +976,8 @@ function onFolderClick(node) {
 }
 
 function resetPreview(title, hint) {
-  ++folderLoadToken;
-  ++snapshotLoadToken;
+  folderLoadGuard.invalidate();
+  snapshotLoadGuard.invalidate();
   window.SunsetDiffView?.setActive(false);
   currentSnapshot = null;
   currentSource = '';
@@ -1015,7 +996,7 @@ async function refreshAfterFilesystemChange() {
     return;
   }
 
-  const token = ++fsRefreshToken;
+  const isCurrent = fsRefreshGuard.next();
   const targetRoot = rootDirectory;
   const targetFolderPath = selectedFolder.path;
 
@@ -1035,7 +1016,7 @@ async function refreshAfterFilesystemChange() {
     return;
   }
   if (
-    token !== fsRefreshToken ||
+    !isCurrent() ||
     rootDirectory !== targetRoot ||
     selectedFolder?.path !== targetFolderPath ||
     editorCtrl.isDirty()
@@ -1080,7 +1061,7 @@ async function refreshAfterFilesystemChange() {
     try {
       const latest = await window.sunset.readMarkdown(targetRoot, target.filePath);
       if (
-        token !== fsRefreshToken ||
+        !isCurrent() ||
         rootDirectory !== targetRoot ||
         selectedFolder?.path !== targetFolderPath ||
         editorCtrl.isDirty()
@@ -1257,7 +1238,7 @@ snapshotSelect.addEventListener('change', () => {
   const current = currentSnapshot;
   if (current && current.version === version) return;
 
-  const token = ++snapshotSelectToken;
+  const isCurrent = snapshotSelectGuard.next();
   const targetRoot = rootDirectory;
   const targetFolderPath = selectedFolder.path;
 
@@ -1265,7 +1246,7 @@ snapshotSelect.addEventListener('change', () => {
     .scanFolder(targetRoot, targetFolderPath)
     .then((result) => {
       if (
-        token !== snapshotSelectToken ||
+        !isCurrent() ||
         rootDirectory !== targetRoot ||
         selectedFolder?.path !== targetFolderPath
       ) {
@@ -1284,399 +1265,6 @@ snapshotSelect.addEventListener('change', () => {
       showToast(`切换快照失败：${errorText(error)}`);
     });
 });
-
-markdownEl.addEventListener('contextmenu', (event) => {
-  const targetEl = event.target instanceof Element ? event.target : event.target?.parentElement;
-  const mermaidSvg = targetEl?.closest('.mermaid-block svg, .pm-mermaid-preview svg');
-  if (mermaidSvg) {
-    event.preventDefault();
-    const actions = [
-      {
-        label: '放大查看',
-        onClick: () => window.SunsetMediaViewer?.openSvg(mermaidSvg),
-      },
-    ];
-    const block = mermaidSvg.closest('.md-block');
-    if (block && !editorCtrl.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
-      actions.push({
-        label: '添加评论',
-        onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
-      });
-    }
-    window.SunsetRecords.showActionMenu(actions, event.clientX, event.clientY);
-    return;
-  }
-
-  const imgEl = targetEl?.closest('img');
-  if (imgEl && (imgEl.currentSrc || imgEl.getAttribute('src'))) {
-    const rawSrc = imgEl.dataset?.rawSrc || imgEl.getAttribute('src') || '';
-    const isBroken = imgEl.complete && imgEl.naturalWidth === 0;
-    const actions = [];
-    if (!isBroken) {
-      actions.push({
-        label: '放大查看',
-        onClick: () =>
-          window.SunsetMediaViewer?.openImage(imgEl, {
-            title: imgEl.alt?.trim() || undefined,
-          }),
-      });
-    }
-    if (rootDirectory && currentSnapshot?.filePath && rawSrc) {
-      const diskPath = window.SunsetMarkdownView?.resolveDocumentAssetDiskPath?.(
-        rootDirectory,
-        currentSnapshot.filePath,
-        rawSrc
-      );
-      if (diskPath) {
-        actions.push({
-          label: '本地打开',
-          onClick: async () => {
-            try {
-              const err = await window.sunset.openPath(rootDirectory, diskPath);
-              if (err) showToast(`打开附件失败：${err}`);
-            } catch (error) {
-              showToast(`打开附件失败：${errorText(error)}`);
-            }
-          },
-        });
-      }
-    }
-    const block = imgEl.closest('.md-block');
-    if (block && !editorCtrl.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
-      actions.push({
-        label: '添加评论',
-        onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
-      });
-    }
-    if (actions.length > 0) {
-      event.preventDefault();
-      window.SunsetRecords.showActionMenu(actions, event.clientX, event.clientY);
-      return;
-    }
-  }
-
-  if (
-    currentCapabilities?.typeId === 'project-memory' &&
-    editorCtrl.getActiveEditor()?.kind === 'wysiwyg'
-  ) {
-    if (editorCtrl.isDirty()) {
-      event.preventDefault();
-      showToast('当前有未保存修改，请先保存后再删除记忆条目');
-      return;
-    }
-    const pmRoot = markdownEl.querySelector('.ProseMirror');
-    let el = event.target instanceof Element ? event.target : event.target?.parentElement;
-    while (el && el.parentElement !== pmRoot) {
-      el = el.parentElement;
-    }
-    let headingEl = el;
-    while (headingEl && headingEl.tagName !== 'H2') {
-      headingEl = headingEl.previousElementSibling;
-    }
-    if (headingEl && headingEl.tagName === 'H2') {
-      event.preventDefault();
-      const title = headingEl.textContent.trim();
-      const sameTitleHeadings = [...pmRoot.querySelectorAll('h2')].filter(
-        (node) => node.textContent.trim() === title
-      );
-      const headingIndex = Math.max(0, sameTitleHeadings.indexOf(headingEl));
-      window.SunsetRecords.showMemoryBlockMenu(null, event, {
-        title,
-        headingIndex,
-      });
-    }
-    return;
-  }
-
-  const block = event.target.closest('.md-block');
-  if (!block) return;
-  event.preventDefault();
-
-  if (currentCapabilities?.typeId === 'project-memory') {
-    window.SunsetRecords.showMemoryBlockMenu(block, event);
-    return;
-  }
-
-  window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY);
-});
-
-markdownEl.addEventListener('click', (event) => {
-  const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
-  if (!link || editorCtrl.isEditing()) return;
-  const href = link.getAttribute('href') || '';
-  if (!href || href.startsWith('#') || /^https?:\/\//i.test(href)) return;
-  if (!rootDirectory || !currentSnapshot?.filePath) return;
-  const diskPath = window.SunsetMarkdownView?.resolveDocumentAssetDiskPath?.(
-    rootDirectory,
-    currentSnapshot.filePath,
-    href
-  );
-  if (!diskPath) return;
-  event.preventDefault();
-  window.sunset
-    .openPath(rootDirectory, diskPath)
-    .then((err) => {
-      if (err) showToast(`打开附件失败：${err}`);
-    })
-    .catch((error) => {
-      showToast(`打开附件失败：${errorText(error)}`);
-    });
-});
-
-markdownEl.addEventListener('dblclick', (event) => {
-  const block = event.target.closest('.md-block');
-  if (!block) return;
-  event.preventDefault();
-  window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY);
-});
-
-function enableSplitterDrag(splitter, property, fromRight, label) {
-  let dragging = false;
-  const root = document.documentElement;
-  const defaultWidth = parseFloat(getComputedStyle(root).getPropertyValue(property));
-  function setWidth(requested) {
-    const width = Math.min(Math.max(requested, SIDE_PANE_MIN_WIDTH), SIDE_PANE_MAX_WIDTH);
-    root.style.setProperty(property, `${width}px`);
-    splitter.setAttribute('aria-valuenow', String(width));
-  }
-  splitter.tabIndex = 0;
-  splitter.title = `${label}：拖动或按左右键调整，双击恢复默认宽度`;
-  splitter.setAttribute('aria-label', label);
-  splitter.setAttribute('aria-valuemin', SIDE_PANE_MIN_WIDTH);
-  splitter.setAttribute('aria-valuemax', SIDE_PANE_MAX_WIDTH);
-  setWidth(defaultWidth);
-  splitter.addEventListener('dblclick', () => setWidth(defaultWidth));
-  splitter.addEventListener('keydown', (event) => {
-    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
-    event.preventDefault();
-    const delta = (event.key === 'ArrowRight' ? 16 : -16) * (fromRight ? -1 : 1);
-    setWidth(event.key === 'Home' ? defaultWidth : Number(splitter.getAttribute('aria-valuenow')) + delta);
-  });
-
-  splitter.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
-    dragging = true;
-    splitter.setPointerCapture(event.pointerId);
-    splitter.classList.add('dragging');
-  });
-
-  splitter.addEventListener('pointermove', (event) => {
-    if (!dragging) return;
-    setWidth(fromRight ? window.innerWidth - event.clientX : event.clientX);
-  });
-
-  const stopDragging = () => {
-    dragging = false;
-    splitter.classList.remove('dragging');
-  };
-
-  splitter.addEventListener('pointerup', stopDragging);
-  splitter.addEventListener('pointercancel', stopDragging);
-}
-
-enableSplitterDrag(splitterEl, '--sidebar-width', false, '文件侧栏宽度');
-enableSplitterDrag(commentSplitterEl, '--comment-width', true, '评论栏宽度');
-
-function closeMenus() {
-  for (const menu of menubarEl.querySelectorAll('.menu.open')) {
-    menu.classList.remove('open');
-  }
-  for (const submenu of menubarEl.querySelectorAll('.submenu-parent.open')) {
-    submenu.classList.remove('open');
-  }
-}
-
-for (const trigger of menubarEl.querySelectorAll('.menu-trigger')) {
-  trigger.addEventListener('click', (event) => {
-    event.stopPropagation();
-    const menu = trigger.closest('.menu');
-    const isOpen = menu.classList.contains('open');
-    closeMenus();
-    if (!isOpen) menu.classList.add('open');
-  });
-}
-
-menubarEl.addEventListener('mouseover', (event) => {
-  if (!menubarEl.querySelector('.menu.open')) return;
-  const menu = event.target.closest('.menu');
-  if (!menu || menu.classList.contains('open')) return;
-  closeMenus();
-  menu.classList.add('open');
-});
-
-document.addEventListener('click', closeMenus);
-
-function showToast(message) {
-  toastEl.textContent = message;
-  toastEl.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastEl.hidden = true;
-  }, 2800);
-}
-
-function showNewFileError(message) {
-  newFileErrorEl.textContent = message;
-  newFileErrorEl.hidden = false;
-}
-
-async function showNewFileDialog(parent = selectedFolder, mode = 'file') {
-  if (!rootDirectory) {
-    showToast('请先通过「文件 → 打开目录」选择根目录');
-    return;
-  }
-  if (!parent) {
-    showToast('请先在左侧选择文件夹');
-    return;
-  }
-
-  const status = parent === selectedFolder ? currentDocStatus : undefined;
-
-  let caps = null;
-  try {
-    caps = await window.sunset.getCapabilities(
-      rootDirectory,
-      parent.path,
-      status
-    );
-  } catch {
-    caps = null;
-  }
-
-  const canCreate =
-    caps?.state?.canCreateDocument ??
-    (parent === selectedFolder
-      ? currentDocStatus === null || currentDocStatus === 'editable'
-      : true);
-  if (!canCreate) {
-    showToast(
-      mode === 'directory' ? '当前状态不可新增目录' : '当前状态不可新增文件'
-    );
-    return;
-  }
-  if (mode !== 'directory' && caps?.capabilities?.createFile === false) {
-    showToast('当前目录不支持新增文件');
-    return;
-  }
-
-  newFileMode = mode;
-  newFileParent = parent;
-  newFileTitleEl.textContent =
-    mode === 'directory' ? '新增目录' : '新增文件';
-  newFileLabelEl.textContent =
-    mode === 'directory' ? '目录名称' : '文件名称';
-  newFileHintEl.textContent =
-    mode === 'directory'
-      ? `将在「${parent.name}」下新增目录`
-      : `将在「${parent.name}」下新增文件`;
-  newFileInputEl.value = '';
-  newFileErrorEl.hidden = true;
-  newFileErrorEl.textContent = '';
-  window.SunsetDialogs.open(newFileModalEl);
-  newFileInputEl.focus();
-}
-
-function hideNewFileDialog() {
-  window.SunsetDialogs.close(newFileModalEl);
-  newFileErrorEl.hidden = true;
-  newFileErrorEl.textContent = '';
-  newFileParent = null;
-  newFileMode = 'file';
-}
-
-function hideAboutModal() {
-  window.SunsetDialogs.close(aboutModalEl);
-}
-
-async function openAbout() {
-  let info = {};
-  try {
-    if (window.sunset && window.sunset.getAppInfo) {
-      info = await window.sunset.getAppInfo();
-    }
-  } catch {
-    info = {};
-  }
-
-  const platformName =
-    info.platform === 'win32'
-      ? 'Windows'
-      : info.platform === 'darwin'
-        ? 'macOS'
-        : info.platform === 'linux'
-          ? 'Linux'
-          : 'Windows';
-  const archName =
-    info.arch === 'x64'
-      ? 'x64'
-      : info.arch === 'arm64'
-        ? 'ARM64'
-        : info.arch === 'ia32'
-          ? 'x86'
-          : info.arch || '';
-  const os = `for ${platformName}${archName ? ` (${archName})` : ''}`;
-
-  aboutOsEl.textContent = os;
-  aboutVersionEl.textContent = `version ${info.version || '1.0.0'}`;
-  window.SunsetDialogs.open(aboutModalEl);
-  aboutCloseEl.focus();
-}
-
-async function submitNewFile() {
-  if (creatingFile || !rootDirectory) return;
-
-  const parent = newFileParent || selectedFolder;
-  if (!parent) return;
-
-  const name = newFileInputEl.value.trim();
-  if (!name) {
-    showNewFileError(
-      newFileMode === 'directory' ? '请输入目录名称' : '请输入文件名称'
-    );
-    newFileInputEl.focus();
-    return;
-  }
-
-  creatingFile = true;
-  newFileSubmitEl.disabled = true;
-
-  try {
-    if (newFileMode === 'directory') {
-      const result = await window.sunset.createDirectory(
-        rootDirectory,
-        parent.path,
-        name
-      );
-      hideNewFileDialog();
-      showToast(`已创建目录 ${result.name}`);
-      treeView.expandPath(parent.path);
-      await treeView.refresh();
-      return;
-    }
-
-    const result = await window.sunset.createMarkdown(
-      rootDirectory,
-      parent.path,
-      name
-    );
-
-    hideNewFileDialog();
-    showToast(`已创建 ${result.fileName}`);
-
-    treeView.expandPath(parent.path);
-    await treeView.refresh();
-
-    const node = treeView.findNodeByPath(result.folderPath);
-    if (node) {
-      await selectFolderNode(node);
-    }
-  } catch (error) {
-    showNewFileError(errorText(error));
-  } finally {
-    creatingFile = false;
-    newFileSubmitEl.disabled = false;
-  }
-}
 
 async function openDirectory() {
   if (!window.sunset) return;
@@ -1842,198 +1430,6 @@ async function iterateDocument() {
     showToast(`迭代失败：${errorText(error)}`);
   } finally {
     iteratingDocument = false;
-  }
-}
-
-menubarEl.addEventListener('click', (event) => {
-  const item = event.target.closest('.menu-item');
-  if (!item) return;
-
-  if (item.dataset.submenu) {
-    event.stopPropagation();
-    item.closest('.submenu-parent')?.classList.toggle('open');
-    return;
-  }
-
-  if (item.dataset.theme) {
-    window.SunsetTheme.applyTheme(item.dataset.theme);
-  } else if (item.dataset.render) {
-    window.SunsetMarkdownView?.toggleRenderSetting(item.dataset.render);
-  } else if (item.dataset.width) {
-    window.SunsetMarkdownView?.setContentWidth(item.dataset.width);
-  } else if (item.dataset.action === 'open-directory') {
-    openDirectory();
-  } else if (item.dataset.action === 'init-directory') {
-    initDirectory();
-  } else if (item.dataset.action === 'close-directory') {
-    closeDirectory();
-  } else if (item.dataset.action === 'new-file') {
-    showNewFileDialog();
-  } else if (item.dataset.action === 'iterate') {
-    iterateDocument();
-  } else if (item.dataset.action === 'find') {
-    window.SunsetSearchPanel?.open();
-  } else if (item.dataset.action === 'replace') {
-    window.SunsetSearchPanel?.open({ replace: true });
-  } else if (item.dataset.action === 'mcp-settings') {
-    window.SunsetMcpModal?.open();
-  } else if (item.dataset.action === 'embedding-settings') {
-    window.SunsetEmbeddingModal?.open();
-  } else if (item.dataset.action === 'about') {
-    openAbout();
-  } else if (item.dataset.action === 'quit') {
-    requestAppClose();
-  }
-
-  closeMenus();
-});
-
-document.addEventListener('keydown', (event) => {
-  if (event.defaultPrevented) return;
-  const modal = window.SunsetDialogs.top();
-  if (modal) {
-    if (modal === window.SunsetMediaViewer?.getElement()) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        window.SunsetMediaViewer.close();
-      } else if (event.key === '+' || event.key === '=') {
-        event.preventDefault();
-        window.SunsetMediaViewer.zoomIn();
-      } else if (event.key === '-' || event.key === '_') {
-        event.preventDefault();
-        window.SunsetMediaViewer.zoomOut();
-      } else if (event.key === '0') {
-        event.preventDefault();
-        window.SunsetMediaViewer.resetView();
-      }
-      return;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      if (modal === editorCtrl.getUnsavedModalEl()) editorCtrl.closeUnsavedDialog('cancel');
-      else if (modal === confirmModal.getElement()) confirmModal.cancelCurrent();
-      else if (modal === newFileModalEl) hideNewFileDialog();
-      else if (modal === window.SunsetMcpModal?.getElement()) {
-        window.SunsetMcpModal.close();
-      } else if (modal === window.SunsetEmbeddingModal?.getElement()) {
-        window.SunsetEmbeddingModal.close();
-      } else if (modal === aboutModalEl) hideAboutModal();
-      else window.SunsetRecords.closeDialog();
-    }
-    return;
-  }
-  const withModifier = event.ctrlKey || event.metaKey;
-
-  if (withModifier && !event.altKey && event.key.toLowerCase() === 's') {
-    if (editorCtrl.isEditing()) {
-      event.preventDefault();
-      editorCtrl.save();
-      return;
-    }
-  }
-  if (withModifier && !event.altKey && !event.shiftKey && (event.key === '/' || event.code === 'Slash')) {
-    if (currentSnapshot) {
-      event.preventDefault();
-      sourceToggleEl.click();
-      return;
-    }
-  }
-  if (withModifier && !event.altKey && event.key.toLowerCase() === 'f') {
-    event.preventDefault();
-    window.SunsetSearchPanel?.open();
-    return;
-  }
-  if (withModifier && !event.altKey && event.key.toLowerCase() === 'h') {
-    event.preventDefault();
-    window.SunsetSearchPanel?.open({ replace: true });
-    return;
-  }
-  if (event.key === 'F3') {
-    event.preventDefault();
-    window.SunsetSearchPanel?.step(event.shiftKey ? -1 : 1);
-    return;
-  }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') {
-    event.preventDefault();
-    openDirectory();
-  }
-  if (event.key === 'Escape') {
-    if (window.SunsetSearchPanel?.isOpen()) {
-      event.preventDefault();
-      window.SunsetSearchPanel.close();
-      return;
-    }
-    closeMenus();
-    window.SunsetRecords.hideMenu();
-  }
-});
-
-// Ctrl + 滚轮缩放：整个窗口跟着 Chromium 的页面缩放走，
-// 这样正文、行号、侧栏比例一致，不用给每处字号再维护一套倍率。
-const ZOOM_WHEEL_INTERVAL_MS = 90;
-let lastZoomWheelAt = 0;
-
-function applyZoom(level) {
-  if (window.sunset && window.sunset.windowControls) {
-    window.sunset.windowControls.setZoom(level);
-  }
-}
-
-document.addEventListener(
-  'wheel',
-  (event) => {
-    if (window.SunsetMediaViewer?.isOpen()) return;
-    if (!event.ctrlKey && !event.metaKey) return;
-    // 拦住默认的滚动 / 页面缩放
-    event.preventDefault();
-    if (event.deltaY === 0) return;
-
-    // 触控板一次捏合会连发很多事件，节流成「一档一档」
-    const now = Date.now();
-    if (now - lastZoomWheelAt < ZOOM_WHEEL_INTERVAL_MS) return;
-    lastZoomWheelAt = now;
-
-    applyZoom(window.SunsetZoom.stepLevel(event.deltaY < 0 ? 1 : -1));
-  },
-  { passive: false }
-);
-
-newFileCancelEl.addEventListener('click', hideNewFileDialog);
-newFileSubmitEl.addEventListener('click', submitNewFile);
-
-newFileInputEl.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') {
-    event.preventDefault();
-    submitNewFile();
-  }
-});
-
-newFileModalEl.addEventListener('pointerdown', (event) => {
-  if (event.target === newFileModalEl) hideNewFileDialog();
-});
-
-aboutCloseEl.addEventListener('click', hideAboutModal);
-aboutModalEl.addEventListener('pointerdown', (event) => {
-  if (event.target === aboutModalEl) hideAboutModal();
-});
-
-if (window.sunset && window.sunset.windowControls) {
-  const controls = window.sunset.windowControls;
-
-  const setMaximized = (maximized) => {
-    winMaxEl.classList.toggle('maximized', Boolean(maximized));
-    winMaxEl.setAttribute('aria-label', maximized ? '还原' : '最大化');
-  };
-
-  winMinEl.addEventListener('click', () => controls.minimize());
-  winMaxEl.addEventListener('click', async () => {
-    setMaximized(await controls.toggleMaximize());
-  });
-  winCloseEl.addEventListener('click', () => requestAppClose());
-
-  controls.onMaximizedChange(setMaximized);
-  if (controls.onCloseRequested) {
-    controls.onCloseRequested(() => requestAppClose());
   }
 }
 
@@ -2316,11 +1712,56 @@ if (window.SunsetMemoryPanel && memoryPanelEl) {
   });
 }
 
+shellChrome.init({
+  onOpenDirectory: openDirectory,
+  onInitDirectory: initDirectory,
+  onCloseDirectory: closeDirectory,
+  onNewFile: () => showNewFileDialog(),
+  onIterate: iterateDocument,
+  onQuit: requestAppClose,
+  onToggleSource: () => sourceToggleEl.click(),
+  getEditorCtrl: () => editorCtrl,
+  getConfirmModal: () => confirmModal,
+  getNewFileModalEl: () => fileDialogs.getElement(),
+  hideNewFileDialog: () => fileDialogs.hide(),
+  getCurrentSnapshot: () => currentSnapshot,
+});
+
+fileDialogs.init({
+  getRootDirectory: () => rootDirectory,
+  getSelectedFolder: () => selectedFolder,
+  getCurrentDocStatus: () => currentDocStatus,
+  expandAndRefreshTree: async (parentPath) => {
+    treeView.expandPath(parentPath);
+    await treeView.refresh();
+  },
+  onFileCreated: async (parentPath, folderPath) => {
+    treeView.expandPath(parentPath);
+    await treeView.refresh();
+    const node = treeView.findNodeByPath(folderPath);
+    if (node) {
+      await selectFolderNode(node);
+    }
+  },
+  showToast,
+  errorText,
+});
+
+docInteractions.init({
+  markdownEl,
+  getRootDirectory: () => rootDirectory,
+  getCurrentSnapshot: () => currentSnapshot,
+  getCurrentCapabilities: () => currentCapabilities,
+  getEditorCtrl: () => editorCtrl,
+  showToast,
+  errorText,
+});
+
 document.addEventListener('sunset-theme-changed', () => {
   if (editorCtrl.isEditing() || !currentSnapshot) return;
   renderMarkdown();
 });
 
 window.SunsetTheme.applyTheme(window.SunsetTheme.loadTheme() || 'dark');
-applyZoom(window.SunsetZoom.currentLevel());
+shellChrome.applyZoom(window.SunsetZoom.currentLevel());
 bootstrap();
