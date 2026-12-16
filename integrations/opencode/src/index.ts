@@ -65,6 +65,8 @@ interface Options {
   foldChunkSize?: unknown;
   /** 连续多少次工具调用未写入 Sunset 时触发一次写入脉冲提醒，默认 15；设为 0 关闭。 */
   pulseInterval?: unknown;
+  /** 是否在系统临时目录写出诊断快照 sunset-opencode-plugin-status.json，默认 false（也可设 SUNSET_PLUGIN_DEBUG=1）。 */
+  debug?: unknown;
 }
 
 const DEBUG_SNAPSHOT_ENABLED =
@@ -251,8 +253,11 @@ function capMap<V>(map: Map<string, V>, limit = 200): void {
   }
 }
 
-function writeDiagnosticSnapshot(snapshot: Record<string, unknown>): void {
-  if (!DEBUG_SNAPSHOT_ENABLED) return;
+function writeDiagnosticSnapshot(
+  snapshot: Record<string, unknown>,
+  enabled = DEBUG_SNAPSHOT_ENABLED
+): void {
+  if (!enabled) return;
   try {
     fs.writeFileSync(
       STATUS_FILE_PATH,
@@ -266,7 +271,7 @@ function writeDiagnosticSnapshot(snapshot: Record<string, unknown>): void {
 
 function appendArchivePointer(baseNotice: string, archiveRef: string): string {
   if (!archiveRef) return baseNotice;
-  return `${baseNotice}\n> 会话归档（JSONL，1行1步）：先查 compact 版 \`${archiveRef}\`（\`search_source\` / \`read_source\`）；命中行含 \`truncated_fields\` 时，用同一行号读取 \`transcript_full\`（\`read_source(..., document="transcript_full", offset=<line>, limit=1)\`）。`;
+  return `${baseNotice}\n> 会话归档（JSONL，1行1步）：先查 compact 版 \`${archiveRef}\`（\`search_source\` / \`read_source\`）；命中行含 \`truncated_fields\` 时，用同一行号读取 \`transcript_full\`（\`read_source(..., document="transcript_full", offset=<line>, limit=1)\`）；含 \`attachments[].asset\` 图片指针时用 \`read_asset(..., document="transcript", name="<asset>")\` 回看。`;
 }
 
 function buildFallbackPostNotice(options: Options, archiveRef: string): string {
@@ -295,6 +300,11 @@ export default Plugin.define({
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Options;
     const ctxRecord = asRecord(ctx);
+    const debugEnabled =
+      DEBUG_SNAPSHOT_ENABLED ||
+      options.debug === true ||
+      String(options.debug ?? "").trim() === "1" ||
+      String(options.debug ?? "").trim().toLowerCase() === "true";
     const envEnabled = String(process.env.SUNSET_PLUGIN_ENABLED ?? "")
       .trim()
       .toLowerCase();
@@ -303,10 +313,13 @@ export default Plugin.define({
       envEnabled === "0" ||
       envEnabled === "false"
     ) {
-      writeDiagnosticSnapshot({
-        phase: "setup-disabled",
-        ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
-      });
+      writeDiagnosticSnapshot(
+        {
+          phase: "setup-disabled",
+          ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+        },
+        debugEnabled
+      );
       return;
     }
 
@@ -348,6 +361,7 @@ export default Plugin.define({
     const syncedSummaryHashes = new Set<string>();
     const inFlightSyncs = new Set<string>();
     const pulsedBuckets = new Map<string, number>();
+    let lastContextSnapshot: Record<string, unknown> | null = null;
     const archiveStates = new Map<string, ArchiveState>();
     const archiveQueues = new Map<string, Promise<void>>();
     const sessionCompactionCheckpoints = new Map<
@@ -745,17 +759,20 @@ export default Plugin.define({
       projectDir: initialDir,
       options,
     });
-    writeDiagnosticSnapshot({
-      phase: "setup",
-      ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
-      resolvedDir: initialDir,
-      endpoint: {
-        active: initialEndpoint.active,
-        reason: initialEndpoint.reason,
-        source: initialEndpoint.source,
-        url: initialEndpoint.url,
+    writeDiagnosticSnapshot(
+      {
+        phase: "setup",
+        ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+        resolvedDir: initialDir,
+        endpoint: {
+          active: initialEndpoint.active,
+          reason: initialEndpoint.reason,
+          source: initialEndpoint.source,
+          url: initialEndpoint.url,
+        },
       },
-    });
+      debugEnabled
+    );
     if (initialEndpoint.active) {
       void probeAndWarmBrief(initialEndpoint, { force: true, timeoutMs: 1200 });
     }
@@ -773,19 +790,22 @@ export default Plugin.define({
           allowDefaultFallback: sunsetDetectedInEvent,
         });
         if (!(await ensureEndpointReady(endpoint, 800))) {
-          writeDiagnosticSnapshot({
-            phase: "compaction-skipped",
-            ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
-            resolvedDir,
-            sunsetDetectedInEvent,
-            endpoint: {
-              active: endpoint.active,
-              reason: endpoint.reason,
-              source: endpoint.source,
-              url: endpoint.url,
+          writeDiagnosticSnapshot(
+            {
+              phase: "compaction-skipped",
+              ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+              resolvedDir,
+              sunsetDetectedInEvent,
+              endpoint: {
+                active: endpoint.active,
+                reason: endpoint.reason,
+                source: endpoint.source,
+                url: endpoint.url,
+              },
+              healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
             },
-            healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
-          });
+            debugEnabled
+          );
           return;
         }
 
@@ -824,23 +844,26 @@ export default Plugin.define({
         const ready = await ensureEndpointReady(endpoint, 800);
 
         if (!ready) {
-          writeDiagnosticSnapshot({
-            phase: "context-skipped",
-            ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
-            eventKeys: a1 ? Object.keys(a1) : [],
-            secondArgKeys: a2 ? Object.keys(a2) : [],
-            hasMessages: Array.isArray(holder?.messages),
-            messageCount: messages.length,
-            resolvedDir,
-            sunsetDetectedInEvent,
-            endpoint: {
-              active: endpoint.active,
-              reason: endpoint.reason,
-              source: endpoint.source,
-              url: endpoint.url,
+          writeDiagnosticSnapshot(
+            {
+              phase: "context-skipped",
+              ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
+              eventKeys: a1 ? Object.keys(a1) : [],
+              secondArgKeys: a2 ? Object.keys(a2) : [],
+              hasMessages: Array.isArray(holder?.messages),
+              messageCount: messages.length,
+              resolvedDir,
+              sunsetDetectedInEvent,
+              endpoint: {
+                active: endpoint.active,
+                reason: endpoint.reason,
+                source: endpoint.source,
+                url: endpoint.url,
+              },
+              healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
             },
-            healthy: endpoint.url ? isEndpointHealthy(endpoint.url) : false,
-          });
+            debugEnabled
+          );
           return;
         }
 
@@ -989,28 +1012,104 @@ export default Plugin.define({
           }
         }
 
-        if (DEBUG_SNAPSHOT_ENABLED) {
+        if (debugEnabled) {
+          const describeDataKind = (val: unknown): string => {
+            if (val === undefined) return "undefined";
+            if (val === null) return "null";
+            if (val instanceof URL) return "URL";
+            if (ArrayBuffer.isView(val)) return "ArrayBufferView";
+            if (Array.isArray(val)) return `array(${val.length})`;
+            return typeof val;
+          };
+          const describePart = (part: unknown): Record<string, unknown> => {
+            const p = asRecord(part);
+            if (!p) return { type: typeof part };
+            const out = asRecord(p.output);
+            const st = asRecord(p.state);
+            const src = asRecord(p.source);
+            const fileObj = asRecord(p.file);
+            const mediaObj =
+              p.media !== undefined &&
+              typeof p.media === "object" &&
+              p.media !== null &&
+              !(p.media instanceof URL) &&
+              !ArrayBuffer.isView(p.media) &&
+              !Array.isArray(p.media)
+                ? asRecord(p.media)
+                : null;
+            const subArr = Array.isArray(p.content)
+              ? p.content
+              : Array.isArray(out?.value)
+                ? (out.value as unknown[])
+                : Array.isArray(st?.content)
+                  ? (st.content as unknown[])
+                  : null;
+            return {
+              type: p.type,
+              keys: Object.keys(p),
+              ...(p.mime ?? p.mediaType ?? p.mimeType ?? p.contentType
+                ? { mime: p.mime ?? p.mediaType ?? p.mimeType ?? p.contentType }
+                : {}),
+              ...(p.data !== undefined ? { dataKind: describeDataKind(p.data) } : {}),
+              ...(p.media !== undefined ? { mediaKind: describeDataKind(p.media) } : {}),
+              ...(mediaObj ? { mediaKeys: Object.keys(mediaObj) } : {}),
+              ...(p.value !== undefined ? { valueKind: describeDataKind(p.value) } : {}),
+              ...(fileObj ? { fileKeys: Object.keys(fileObj) } : {}),
+              ...(typeof p.uri === "string" ? { hasUri: true } : {}),
+              ...(typeof p.url === "string" ? { hasUrl: true } : {}),
+              ...(src ? { sourceType: src.type } : {}),
+              ...(out ? { outputKeys: Object.keys(out), outputType: out.type } : {}),
+              ...(subArr
+                ? {
+                    subParts: subArr.map((sp) => {
+                      const sr = asRecord(sp);
+                      return sr
+                        ? {
+                            type: sr.type,
+                            keys: Object.keys(sr),
+                            ...(sr.mime ?? sr.mediaType ?? sr.mimeType
+                              ? { mime: sr.mime ?? sr.mediaType ?? sr.mimeType }
+                              : {}),
+                            ...(sr.data !== undefined
+                              ? { dataKind: describeDataKind(sr.data) }
+                              : {}),
+                            ...(typeof sr.uri === "string" ? { hasUri: true } : {}),
+                            ...(typeof sr.url === "string" ? { hasUrl: true } : {}),
+                          }
+                        : { type: typeof sp };
+                    }),
+                  }
+                : {}),
+            };
+          };
           const messageShapes = messages.map((msg) => {
             const m = asRecord(msg);
             const content = m?.content;
+            const extraFiles = Array.isArray(m?.files)
+              ? { files: (m.files as unknown[]).map(describePart) }
+              : {};
+            const extraAtts = Array.isArray(m?.attachments)
+              ? { attachments: (m.attachments as unknown[]).map(describePart) }
+              : {};
             if (!Array.isArray(content)) {
-              return { role: m?.role, contentType: typeof content };
+              return {
+                role: m?.role,
+                keys: m ? Object.keys(m) : [],
+                contentType: typeof content,
+                ...extraFiles,
+                ...extraAtts,
+              };
             }
             return {
               role: m?.role,
-              parts: content.map((part) => {
-                const p = asRecord(part);
-                const out = asRecord(p?.output);
-                return {
-                  type: p?.type,
-                  keys: p ? Object.keys(p) : [],
-                  ...(out ? { outputKeys: Object.keys(out), outputType: out.type } : {}),
-                };
-              }),
+              ...(m && (m.files || m.attachments) ? { keys: Object.keys(m) } : {}),
+              parts: content.map(describePart),
+              ...extraFiles,
+              ...extraAtts,
             };
           });
 
-          writeDiagnosticSnapshot({
+          lastContextSnapshot = {
             phase: "context-ok",
             ctxKeys: ctxRecord ? Object.keys(ctxRecord) : [],
             eventKeys: a1 ? Object.keys(a1) : [],
@@ -1031,7 +1130,8 @@ export default Plugin.define({
             foldedCount,
             coldInjected,
             recoveryInjected: recovered,
-          });
+          };
+          writeDiagnosticSnapshot(lastContextSnapshot, debugEnabled);
         }
       } catch (error) {
         console.error("[sunset-memory-compaction] context hook failed:", error);
@@ -1096,14 +1196,18 @@ export default Plugin.define({
               enqueueDualTranscriptWrite(sid, sessionCtx.endpoint, res);
             }
 
-            if (DEBUG_SNAPSHOT_ENABLED) {
-              writeDiagnosticSnapshot({
-                phase: "event-sync",
-                kind,
-                sid,
-                isModelContext: fetched.isModelContext,
-                fetchedCount: fetched.messages.length,
-              });
+            if (debugEnabled) {
+              writeDiagnosticSnapshot(
+                {
+                  phase: "event-sync",
+                  kind,
+                  sid,
+                  isModelContext: fetched.isModelContext,
+                  fetchedCount: fetched.messages.length,
+                  ...(lastContextSnapshot ? { lastContext: lastContextSnapshot } : {}),
+                },
+                debugEnabled
+              );
             }
           } catch {
             // event sync 容错：绝不干扰 OpenCode 主流程

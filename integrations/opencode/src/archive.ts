@@ -671,8 +671,8 @@ function sniffImageFormat(buf: Buffer): { ext: string; mime: string } | null {
     return { ext: "bmp", mime: "image/bmp" };
   }
   if (!buf.includes(0x00)) {
-    const head = buf.subarray(0, 4096).toString("utf8");
-    if (/<svg\b/i.test(head)) {
+    const head = buf.subarray(0, 4096).toString("utf8").replace(/^\uFEFF/, "").trimStart();
+    if (/^(?:<\?xml\b|<!doctype\s+svg\b|<svg\b)/i.test(head) && /<svg\b/i.test(head)) {
       return { ext: "svg", mime: "image/svg+xml" };
     }
   }
@@ -703,10 +703,44 @@ function parseDataUrl(raw: string): { mime: string; base64: string } | null {
 }
 
 function binaryLikeToBase64(val: unknown): string {
+  if (!val || typeof val !== "object") return "";
   if (Buffer.isBuffer(val)) return val.toString("base64");
-  if (val instanceof Uint8Array) return Buffer.from(val).toString("base64");
-  if (val instanceof ArrayBuffer) return Buffer.from(new Uint8Array(val)).toString("base64");
+  if (ArrayBuffer.isView(val)) {
+    return Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString("base64");
+  }
+  if (
+    val instanceof ArrayBuffer ||
+    Object.prototype.toString.call(val) === "[object ArrayBuffer]"
+  ) {
+    return Buffer.from(new Uint8Array(val as ArrayBuffer)).toString("base64");
+  }
+  const rec = val as Record<string, unknown>;
+  if (
+    rec.type === "Buffer" &&
+    Array.isArray(rec.data) &&
+    rec.data.length > 0 &&
+    rec.data.every((item) => typeof item === "number")
+  ) {
+    return Buffer.from(rec.data as number[]).toString("base64");
+  }
   return "";
+}
+
+function isUrlLike(val: unknown): val is { href: string; protocol?: string } {
+  if (!val || typeof val !== "object") return false;
+  if (val instanceof URL) return true;
+  const rec = val as Record<string, unknown>;
+  return typeof rec.href === "string" && typeof rec.protocol === "string";
+}
+
+function normalizeBase64String(raw: string): string {
+  let clean = raw.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!clean) return "";
+  const mod = clean.length % 4;
+  if (mod === 1) return "";
+  if (mod === 2) clean += "==";
+  else if (mod === 3) clean += "=";
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(clean) ? clean : "";
 }
 
 function looksLikePathOrUrl(raw: string): boolean {
@@ -718,36 +752,125 @@ function looksLikePathOrUrl(raw: string): boolean {
   return raw.startsWith("/") && !/^\/9j\//.test(raw) && /\.[a-z0-9]{2,5}$/i.test(raw);
 }
 
+function mimeFromImageFilename(name: unknown): string {
+  if (typeof name !== "string") return "";
+  const lower = name.trim().toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".bmp")) return "image/bmp";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  return "";
+}
+
+function hasNonImageFilenameExtension(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return /\.[a-z0-9]{1,8}$/i.test(trimmed) && !mimeFromImageFilename(trimmed);
+}
+
 interface CachedExtractedAttachment {
   pType: string;
   rawRef: unknown;
+  uriRef: unknown;
+  mediaRef: unknown;
+  mediaDataRef: unknown;
+  inlineDataRef: unknown;
   sourceDataRef: unknown;
   mimeHint: string;
+  filenameHint: string;
+  allowUntyped: boolean;
   out: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null;
 }
 
 const extractedAttachmentCache = new WeakMap<object, CachedExtractedAttachment>();
 
 function extractSingleImageAttachment(
-  part: Record<string, unknown>
+  part: Record<string, unknown>,
+  options?: { allowUntyped?: boolean }
 ): { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null {
   const pType = String(part.type ?? "").toLowerCase();
   const sourceObj =
     part.source && typeof part.source === "object" && !Array.isArray(part.source)
       ? (part.source as Record<string, unknown>)
       : null;
+  const mediaObj =
+    part.media &&
+    typeof part.media === "object" &&
+    !Array.isArray(part.media) &&
+    !isUrlLike(part.media) &&
+    !binaryLikeToBase64(part.media)
+      ? (part.media as Record<string, unknown>)
+      : null;
+  const inlineDataObj =
+    part.inlineData && typeof part.inlineData === "object" && !Array.isArray(part.inlineData)
+      ? (part.inlineData as Record<string, unknown>)
+      : part.inline_data && typeof part.inline_data === "object" && !Array.isArray(part.inline_data)
+        ? (part.inline_data as Record<string, unknown>)
+        : null;
   const rawRef =
-    part.source ?? part.image ?? part.data ?? part.image_url ?? part.url ?? null;
-  const sourceDataRef = sourceObj ? (sourceObj.data ?? sourceObj.url ?? null) : null;
-  const mimeHint = String(part.mime ?? part.mediaType ?? part.mimeType ?? "");
+    part.source ??
+    part.media ??
+    part.image ??
+    part.data ??
+    part.image_url ??
+    part.url ??
+    part.uri ??
+    part.bytes ??
+    part.base64 ??
+    null;
+  const uriRef = part.uri ?? null;
+  const mediaRef = part.media ?? null;
+  const mediaDataRef = mediaObj
+    ? (mediaObj.data ??
+      mediaObj.url ??
+      mediaObj.uri ??
+      mediaObj.bytes ??
+      mediaObj.base64 ??
+      mediaObj.source ??
+      null)
+    : null;
+  const inlineDataRef = inlineDataObj ? (inlineDataObj.data ?? null) : null;
+  const sourceDataRef = sourceObj ? (sourceObj.data ?? sourceObj.url ?? sourceObj.uri ?? null) : null;
+  const mimeHint = String(
+    part.mime ??
+      part.mediaType ??
+      part.mimeType ??
+      part.media_type ??
+      part.contentType ??
+      sourceObj?.mime ??
+      sourceObj?.media_type ??
+      sourceObj?.mediaType ??
+      sourceObj?.mimeType ??
+      mediaObj?.mime ??
+      mediaObj?.mediaType ??
+      mediaObj?.mimeType ??
+      mediaObj?.media_type ??
+      mediaObj?.contentType ??
+      inlineDataObj?.mimeType ??
+      inlineDataObj?.mime ??
+      ""
+  ).trim();
+  const filenameHint = String(
+    part.filename ?? part.name ?? mediaObj?.filename ?? mediaObj?.name ?? ""
+  ).trim();
+  const allowUntyped = Boolean(options?.allowUntyped);
 
   const cached = extractedAttachmentCache.get(part);
   if (
     cached &&
     cached.pType === pType &&
     cached.rawRef === rawRef &&
+    cached.uriRef === uriRef &&
+    cached.mediaRef === mediaRef &&
+    cached.mediaDataRef === mediaDataRef &&
+    cached.inlineDataRef === inlineDataRef &&
     cached.sourceDataRef === sourceDataRef &&
-    cached.mimeHint === mimeHint
+    cached.mimeHint === mimeHint &&
+    cached.filenameHint === filenameHint &&
+    cached.allowUntyped === allowUntyped
   ) {
     return cached.out;
   }
@@ -755,6 +878,7 @@ function extractSingleImageAttachment(
   let mime = "";
   let base64Data = "";
   let remoteUrl = "";
+  let sniffRequired = false;
 
   const cacheReturn = (
     value: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null
@@ -762,8 +886,14 @@ function extractSingleImageAttachment(
     extractedAttachmentCache.set(part, {
       pType,
       rawRef,
+      uriRef,
+      mediaRef,
+      mediaDataRef,
+      inlineDataRef,
       sourceDataRef,
       mimeHint,
+      filenameHint,
+      allowUntyped,
       out: value,
     });
     return value;
@@ -781,117 +911,185 @@ function extractSingleImageAttachment(
     } else if (looksLikePathOrUrl(trimmed)) {
       remoteUrl = trimmed;
     } else {
+      mime = mime || fallbackMime;
       base64Data = trimmed;
     }
   };
 
-  if (pType === "image" || pType === "media" || pType === "image-data" || pType === "file-data") {
-    const explicitMime = mimeHint.trim().toLowerCase();
-    const requiresExplicitImageMime = pType === "media" || pType === "file-data";
-    if (requiresExplicitImageMime && explicitMime && !explicitMime.startsWith("image/")) {
-      return cacheReturn(null);
+  const assignAnyPayload = (val: unknown, fallbackMime: string): boolean => {
+    if (val === undefined || val === null) return false;
+    if (typeof val === "string") {
+      assignStringOrDataUrl(val, fallbackMime);
+      return Boolean(base64Data || remoteUrl);
     }
-
-    if (sourceObj) {
-      mime = String(sourceObj.media_type ?? sourceObj.mediaType ?? sourceObj.mimeType ?? "image/png");
-      if (String(sourceObj.type ?? "").toLowerCase() === "base64" && typeof sourceObj.data === "string") {
-        const trimmedData = sourceObj.data.trim();
-        const parsedData = parseDataUrl(trimmedData);
-        if (parsedData) {
-          mime = parsedData.mime || mime;
-          base64Data = parsedData.base64;
-        } else {
-          base64Data = trimmedData;
-        }
-      } else if (typeof sourceObj.url === "string") {
-        assignStringOrDataUrl(sourceObj.url, mime);
-      }
-    } else if (typeof part.image === "string") {
-      mime = explicitMime || "image/png";
-      assignStringOrDataUrl(part.image, mime);
-    } else if (part.image && typeof part.image === "object") {
-      if (part.image instanceof URL) {
-        remoteUrl = part.image.href;
-        mime = explicitMime || "image/*";
-      } else {
-        const b64 = binaryLikeToBase64(part.image);
-        if (b64) {
-          mime = explicitMime || "image/png";
-          base64Data = b64;
-        }
-      }
-    } else if (typeof part.data === "string") {
-      const parsedFromData = parseDataUrl(part.data.trim());
-      if (requiresExplicitImageMime && !explicitMime && !parsedFromData?.mime.startsWith("image/")) {
-        return cacheReturn(null);
-      }
-      mime = explicitMime || parsedFromData?.mime || "image/png";
-      assignStringOrDataUrl(part.data, mime);
-    } else if (part.data && typeof part.data === "object") {
-      if (requiresExplicitImageMime && !explicitMime) {
-        return cacheReturn(null);
-      }
-      const b64 = binaryLikeToBase64(part.data);
+    if (isUrlLike(val)) {
+      assignStringOrDataUrl(val.href, fallbackMime);
+      return Boolean(base64Data || remoteUrl);
+    }
+    if (typeof val === "object") {
+      const b64 = binaryLikeToBase64(val);
       if (b64) {
-        mime = explicitMime || "image/png";
+        mime = mime || fallbackMime;
         base64Data = b64;
+        return true;
       }
     }
+    return false;
+  };
 
-    if (requiresExplicitImageMime && !mime.toLowerCase().startsWith("image/")) {
-      return cacheReturn(null);
+  const tryExtractFromPayloadObj = (
+    obj: Record<string, unknown> | null,
+    fallbackMime: string
+  ): boolean => {
+    if (!obj) return false;
+    const objMime = String(
+      obj.mime ?? obj.media_type ?? obj.mediaType ?? obj.mimeType ?? obj.contentType ?? fallbackMime
+    ).trim();
+    const effectiveFallback = objMime || fallbackMime;
+    for (const key of ["data", "url", "uri", "bytes", "base64", "image"] as const) {
+      if (assignAnyPayload(obj[key], effectiveFallback)) return true;
+    }
+    if (obj.source && typeof obj.source === "object" && !Array.isArray(obj.source)) {
+      if (tryExtractFromPayloadObj(obj.source as Record<string, unknown>, effectiveFallback)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const detectMimeFromAnyDataUrl = (vals: unknown[]): string => {
+    for (const v of vals) {
+      const s = typeof v === "string" ? v.trim() : isUrlLike(v) ? v.href.trim() : "";
+      if (!s) continue;
+      const parsed = parseDataUrl(s);
+      if (parsed?.mime) return parsed.mime;
+    }
+    return "";
+  };
+
+  const explicitMime = mimeHint.toLowerCase();
+
+  if (inlineDataObj && typeof inlineDataObj.data === "string") {
+    const inlineMime = (
+      String(inlineDataObj.mimeType ?? inlineDataObj.mime ?? mimeHint)
+        .trim()
+        .toLowerCase() || (pType === "image" ? "image/png" : "")
+    );
+    if (inlineMime.startsWith("image/")) {
+      assignStringOrDataUrl(inlineDataObj.data, inlineMime);
+    }
+  } else if (pType === "image" || pType === "image-data" || pType === "image_data") {
+    const fallback = explicitMime || mimeFromImageFilename(filenameHint) || "image/png";
+    tryExtractFromPayloadObj(sourceObj, fallback) || tryExtractFromPayloadObj(mediaObj, fallback);
+    if (!base64Data && !remoteUrl) {
+      for (const candidate of [
+        part.image,
+        part.media,
+        part.data,
+        part.bytes,
+        part.base64,
+        part.uri,
+        part.url,
+      ]) {
+        if (assignAnyPayload(candidate, fallback)) break;
+      }
     }
   } else if (
     pType === "image_url" ||
     pType === "image-url" ||
     pType === "input_image" ||
-    pType === "file-url"
+    pType === "file-url" ||
+    pType === "file_url"
   ) {
-    const rawUrl =
-      typeof part.image_url === "string"
+    const rawUrlVal =
+      typeof part.image_url === "string" || isUrlLike(part.image_url)
         ? part.image_url
         : part.image_url && typeof part.image_url === "object"
-          ? String((part.image_url as Record<string, unknown>).url ?? "")
-          : typeof part.url === "string"
-            ? part.url
-            : "";
-    const trimmed = rawUrl.trim();
+          ? ((part.image_url as Record<string, unknown>).url ??
+            (part.image_url as Record<string, unknown>).uri)
+          : part.url ?? part.uri ?? "";
+    const trimmed =
+      typeof rawUrlVal === "string"
+        ? rawUrlVal.trim()
+        : isUrlLike(rawUrlVal)
+          ? rawUrlVal.href.trim()
+          : "";
     const parsedData = parseDataUrl(trimmed);
+    const isFileUrlType = pType === "file-url" || pType === "file_url";
     if (parsedData && parsedData.mime.startsWith("image/")) {
       mime = parsedData.mime;
       base64Data = parsedData.base64;
     } else if (
       trimmed &&
       !/^data:/i.test(trimmed) &&
-      (pType !== "file-url" || mimeHint.trim().toLowerCase().startsWith("image/"))
+      (!isFileUrlType || explicitMime.startsWith("image/"))
     ) {
-      mime = mimeHint.trim() || "image/*";
+      mime = explicitMime || "image/*";
       remoteUrl = trimmed;
     }
-  } else if (pType === "file") {
-    const fileMime = mimeHint.toLowerCase();
-    const urlData = typeof part.url === "string" ? parseDataUrl(part.url.trim()) : null;
-    const effectiveMime = fileMime || urlData?.mime || "";
-    if (!effectiveMime.startsWith("image/")) {
+  } else if (
+    pType === "file" ||
+    pType === "media" ||
+    pType === "file-data" ||
+    pType === "file_data" ||
+    pType === "blob" ||
+    pType === "binary" ||
+    pType === "attachment" ||
+    pType === "input_file" ||
+    (!pType && allowUntyped)
+  ) {
+    if (explicitMime && !explicitMime.startsWith("image/")) {
       return cacheReturn(null);
     }
+    const dataUrlMime = detectMimeFromAnyDataUrl([
+      part.media,
+      part.uri,
+      part.url,
+      part.data,
+      part.image,
+      sourceObj?.data,
+      sourceObj?.url,
+      sourceObj?.uri,
+      mediaObj?.data,
+      mediaObj?.url,
+      mediaObj?.uri,
+    ]);
+    const effectiveMime =
+      explicitMime || dataUrlMime || mimeFromImageFilename(filenameHint);
+    const allowMagicSniffOnly =
+      !effectiveMime &&
+      pType === "media" &&
+      part.media !== undefined &&
+      !hasNonImageFilenameExtension(filenameHint);
+    if (!effectiveMime.startsWith("image/") && !allowMagicSniffOnly) {
+      return cacheReturn(null);
+    }
+    sniffRequired = allowMagicSniffOnly;
     mime = effectiveMime;
-    if (typeof part.data === "string") {
-      assignStringOrDataUrl(part.data, mime);
-    } else if (part.data instanceof URL) {
-      remoteUrl = part.data.href;
-    } else if (part.data && typeof part.data === "object") {
-      base64Data = binaryLikeToBase64(part.data);
-    } else if (typeof part.url === "string") {
-      assignStringOrDataUrl(part.url, mime);
+    tryExtractFromPayloadObj(sourceObj, mime) || tryExtractFromPayloadObj(mediaObj, mime);
+    if (!base64Data && !remoteUrl) {
+      for (const candidate of [
+        part.media,
+        part.data,
+        part.uri,
+        part.url,
+        part.bytes,
+        part.base64,
+        part.image,
+      ]) {
+        if (assignAnyPayload(candidate, mime)) break;
+      }
+    }
+    if (allowMagicSniffOnly && !base64Data) {
+      return cacheReturn(null);
     }
   }
 
   let out: { meta: ArchiveAttachmentMeta; assetItem?: ArchivedAssetItem } | null = null;
   if (base64Data) {
-    const cleanB64 = base64Data.replace(/\s+/g, "");
+    const cleanB64 = normalizeBase64String(base64Data);
     const normalizedMime = (mime || "image/png").split(";")[0].trim().toLowerCase();
-    if (/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64) && cleanB64.length > 0 && cleanB64.length % 4 === 0) {
+    if (cleanB64) {
       const buf = Buffer.from(cleanB64, "base64");
       if (buf.length > 0) {
         if (buf.length > MAX_ARCHIVED_ASSET_BYTES) {
@@ -901,9 +1099,11 @@ function extractSingleImageAttachment(
         } else {
           const detected = sniffImageFormat(buf);
           if (!detected) {
-            out = {
-              meta: { type: "image", mime: normalizedMime, bytes: buf.length, skipped: "unsupported" },
-            };
+            if (!sniffRequired) {
+              out = {
+                meta: { type: "image", mime: normalizedMime, bytes: buf.length, skipped: "unsupported" },
+              };
+            }
           } else {
             const hash16 = createHash("sha256").update(buf).digest("hex").slice(0, 16);
             const name = `img-${hash16}.${detected.ext}`;
@@ -915,7 +1115,7 @@ function extractSingleImageAttachment(
         }
       }
     }
-  } else if (remoteUrl) {
+  } else if (remoteUrl && !sniffRequired) {
     out = {
       meta: {
         type: "image",
@@ -931,13 +1131,38 @@ function extractSingleImageAttachment(
 function collectAttachmentsFromContainer(
   container: unknown,
   attachments: ArchiveAttachmentMeta[],
-  assetItems: ArchivedAssetItem[]
+  assetItems: ArchivedAssetItem[],
+  options?: { allowUntyped?: boolean }
 ): void {
   if (!Array.isArray(container)) return;
+  const recursePayloadObj = (obj: unknown): void => {
+    if (Array.isArray(obj)) {
+      collectAttachmentsFromContainer(obj, attachments, assetItems);
+      return;
+    }
+    if (!obj || typeof obj !== "object") return;
+    const rec = obj as Record<string, unknown>;
+    if (Array.isArray(rec.value)) {
+      collectAttachmentsFromContainer(rec.value, attachments, assetItems);
+    }
+    if (Array.isArray(rec.content)) {
+      collectAttachmentsFromContainer(rec.content, attachments, assetItems);
+    }
+    if (Array.isArray(rec.parts)) {
+      collectAttachmentsFromContainer(rec.parts, attachments, assetItems);
+    }
+    if (Array.isArray(rec.files)) {
+      collectAttachmentsFromContainer(rec.files, attachments, assetItems, { allowUntyped: true });
+    }
+    if (Array.isArray(rec.attachments)) {
+      collectAttachmentsFromContainer(rec.attachments, attachments, assetItems, { allowUntyped: true });
+    }
+  };
+
   for (const part of container) {
     if (!part || typeof part !== "object") continue;
     const p = part as Record<string, unknown>;
-    const extracted = extractSingleImageAttachment(p);
+    const extracted = extractSingleImageAttachment(p, options);
     if (extracted) {
       attachments.push(extracted.meta);
       if (extracted.assetItem) {
@@ -945,26 +1170,18 @@ function collectAttachmentsFromContainer(
       }
       continue;
     }
-    const pType = String(p.type ?? "").toLowerCase();
-    if (pType === "tool_result" || pType === "tool-result") {
-      if (Array.isArray(p.content)) {
-        collectAttachmentsFromContainer(p.content, attachments, assetItems);
-      }
-      const outObj = p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
-      if (outObj && Array.isArray(outObj.value)) {
-        collectAttachmentsFromContainer(outObj.value, attachments, assetItems);
-      }
-      const resObj = p.result && typeof p.result === "object" ? (p.result as Record<string, unknown>) : null;
-      if (resObj && Array.isArray(resObj.value)) {
-        collectAttachmentsFromContainer(resObj.value, attachments, assetItems);
-      }
+    if (Array.isArray(p.content)) {
+      collectAttachmentsFromContainer(p.content, attachments, assetItems);
     }
-    const stateObj = p.state && typeof p.state === "object" && !Array.isArray(p.state)
-      ? (p.state as Record<string, unknown>)
-      : null;
-    if (stateObj && Array.isArray(stateObj.attachments)) {
-      collectAttachmentsFromContainer(stateObj.attachments, attachments, assetItems);
+    if (Array.isArray(p.files)) {
+      collectAttachmentsFromContainer(p.files, attachments, assetItems, { allowUntyped: true });
     }
+    if (Array.isArray(p.attachments)) {
+      collectAttachmentsFromContainer(p.attachments, attachments, assetItems, { allowUntyped: true });
+    }
+    recursePayloadObj(p.output);
+    recursePayloadObj(p.result);
+    recursePayloadObj(p.state);
   }
 }
 
@@ -1008,6 +1225,13 @@ function buildMessageRecordPair(
   const toolResults: ExtractedToolResult[] = [];
   const attachments: ArchiveAttachmentMeta[] = [];
   const assetItems: ArchivedAssetItem[] = [];
+
+  if (Array.isArray(msg.files)) {
+    collectAttachmentsFromContainer(msg.files, attachments, assetItems, { allowUntyped: true });
+  }
+  if (Array.isArray(msg.attachments)) {
+    collectAttachmentsFromContainer(msg.attachments, attachments, assetItems, { allowUntyped: true });
+  }
 
   if (typeof msg.content === "string") {
     if (role === "tool") {
@@ -1095,6 +1319,9 @@ function buildMessageRecordPair(
         if (cleaned) textChunks.push(cleaned);
       }
     }
+  } else if (typeof msg.text === "string") {
+    const cleaned = redactSecrets(stripInjectedNotices(msg.text));
+    if (cleaned) textChunks.push(cleaned);
   }
 
   const contentText = textChunks.join("\n\n").trim();
@@ -1269,7 +1496,22 @@ export function normalizeContextMessages(raw: unknown): unknown[] | null {
         ? (rec.info as Record<string, unknown>)
         : null;
     if (info && typeof info.role === "string" && Array.isArray(rec.parts)) {
-      return { role: info.role, content: rec.parts };
+      const filesArr = Array.isArray(rec.files)
+        ? rec.files
+        : Array.isArray(info.files)
+          ? info.files
+          : null;
+      const attsArr = Array.isArray(rec.attachments)
+        ? rec.attachments
+        : Array.isArray(info.attachments)
+          ? info.attachments
+          : null;
+      return {
+        role: info.role,
+        content: rec.parts,
+        ...(filesArr ? { files: filesArr } : {}),
+        ...(attsArr ? { attachments: attsArr } : {}),
+      };
     }
     return item;
   });
@@ -1842,11 +2084,11 @@ export function formatContextBriefNotice(
   const footer: string[] = [];
   if (effectiveArchiveRef) {
     footer.push(
-      `> 会话归档（JSONL，1行1步）：先查 compact 版 \`${effectiveArchiveRef}\`（\`search_source\` / \`read_source\`）；命中行含 \`truncated_fields\` 时，用同一行号读取 \`transcript_full\`（\`read_source(..., document="transcript_full", offset=<line>, limit=1)\`）；跨早期会话回忆请用 \`search_project(query, typeId="session-archive")\`。`
+      `> 会话归档（JSONL，1行1步）：先查 compact 版 \`${effectiveArchiveRef}\`（\`search_source\` / \`read_source\`）；命中行含 \`truncated_fields\` 时，用同一行号读取 \`transcript_full\`（\`read_source(..., document="transcript_full", offset=<line>, limit=1)\`）；含 \`attachments[].asset\` 图片指针时用 \`read_asset(..., document="transcript", name="<asset>")\` 回看；跨早期会话回忆请用 \`search_project(query, typeId="session-archive")\`。`
     );
   } else {
     footer.push(
-      "> 如需翻查更早冷会话细节，可用 `search_project(query, typeId=\"session-archive\")` 检索各会话 `transcript`，命中行含 `truncated_fields` 时用同一行号读取 `transcript_full`。"
+      "> 如需翻查更早冷会话细节，可用 `search_project(query, typeId=\"session-archive\")` 检索各会话 `transcript`，命中行含 `truncated_fields` 时用同一行号读取 `transcript_full`，含 `attachments[].asset` 时用 `read_asset(..., document=\"transcript\", name=\"<asset>\")` 回看图片。"
     );
   }
   footer.push(

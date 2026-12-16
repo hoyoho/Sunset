@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import {
   COLD_START_TAG,
   DEFAULT_COMPACTION_DIRECTIVE,
@@ -1288,4 +1289,167 @@ test("OpenCode 插件审阅回归：裸恢复指令升级注入、1800截断提�
   const pluginEntrySrc = fs.readFileSync(path.join(import.meta.dirname, "index.ts"), "utf8");
   assert.equal(pluginEntrySrc.includes("getSessionArchiveState"), false);
   assert.match(pluginEntrySrc, /getArchiveState\(/);
+
+  // 8. 恢复简报尾注均包含 attachments[].asset -> read_asset 图片回看提示
+  const withRefFooter = formatContextBriefNotice(
+    { role: "DEV", checkpoint: { goal: "g", nextSteps: "n" } },
+    { tag: RECOVERY_TAG, archiveRef: "13_会话历史/ses_demo/transcript", isRecovery: true }
+  );
+  assert.match(withRefFooter, /attachments\[\]\.asset/);
+  assert.match(withRefFooter, /read_asset\([^)]*document="transcript"/);
+
+  const withoutRefFooter = formatContextBriefNotice(
+    { role: "shared" },
+    { tag: COLD_START_TAG }
+  );
+  assert.match(withoutRefFooter, /attachments\[\]\.asset/);
+  assert.match(withoutRefFooter, /read_asset\([^)]*document="transcript"/);
+
+  // 9. OpenCode V2 真实图片结构回归：read uri / source.type=inline / top-level files / URL(data:) / 跨 Realm Uint8Array
+  const crossRealmBytes = vm.runInNewContext(
+    "new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])"
+  );
+  const v2Msgs: Array<Record<string, unknown>> = [
+    // (a) 用户消息：顶层 msg.files 无 type + source: { type: "inline" }
+    {
+      role: "user",
+      content: "@image.png 测试落盘",
+      files: [
+        {
+          data: pngB64,
+          mime: "image/png",
+          source: { type: "inline" },
+          name: "image.png",
+        },
+      ],
+    },
+    // (b) content part 带 source: { type: "inline" } + part.data
+    {
+      role: "user",
+      content: [
+        {
+          type: "image",
+          mime: "image/png",
+          source: { type: "inline" },
+          data: pngB64,
+        },
+      ],
+    },
+    // (c) OpenCode V2 read 工具：uri: "data:image/png;base64,..." 位于 tool-result content / output.value / state.content，且非图片 PDF 仍拒收
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "read_uri_1",
+          toolName: "read",
+          output: {
+            type: "content",
+            value: [
+              { type: "text", text: "Image read successfully" },
+              {
+                type: "file",
+                uri: `data:image/png;base64,${pngB64}`,
+                mime: "image/png",
+                name: "logo.png",
+              },
+              {
+                type: "file",
+                uri: "data:application/pdf;base64,JVBERi0xLjQ=",
+                mime: "application/pdf",
+              },
+            ],
+          },
+        },
+      ],
+    },
+    // (d) V2 session_part 风格：type="tool" + state.content 含 uri
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool",
+          name: "read",
+          state: {
+            status: "completed",
+            content: [
+              { type: "text", text: "Image read successfully" },
+              { type: "file", uri: `data:image/png;base64,${pngB64}`, mime: "image/png" },
+            ],
+          },
+        },
+      ],
+    },
+    // (e) new URL("data:image/png;base64,...") 与跨 Realm Uint8Array
+    {
+      role: "user",
+      content: [
+        { type: "file", mediaType: "image/png", data: new URL(`data:image/png;base64,${pngB64}`) },
+        { type: "image", image: new URL(`data:image/png;base64,${pngB64}`) },
+        { type: "file", mediaType: "image/png", data: crossRealmBytes },
+      ],
+    },
+  ];
+
+  const v2Res = collectUnarchivedTurns(v2Msgs, createArchiveState());
+  const v2CompactLines = v2Res.compactChunk.split("\n").map((line) => JSON.parse(line));
+  assert.equal(v2CompactLines.length, 5);
+  assert.equal(v2Res.compactChunk.includes(pngB64), false);
+  assert.equal(v2Res.fullChunk.includes(pngB64), false);
+
+  // (a) 顶层 msg.files
+  assert.equal(v2CompactLines[0].attachments.length, 1);
+  assert.match(v2CompactLines[0].attachments[0].asset, /^img-.*\.png$/);
+  // (b) source.type=inline + part.data
+  assert.equal(v2CompactLines[1].attachments.length, 1);
+  assert.match(v2CompactLines[1].attachments[0].asset, /^img-.*\.png$/);
+  // (c) tool-result uri (PDF 仍被忽略，仅 1 张 PNG)
+  assert.equal(v2CompactLines[2].attachments.length, 1);
+  assert.match(v2CompactLines[2].attachments[0].asset, /^img-.*\.png$/);
+  // (d) state.content uri
+  assert.equal(v2CompactLines[3].attachments.length, 1);
+  assert.match(v2CompactLines[3].attachments[0].asset, /^img-.*\.png$/);
+  // (e) URL(data:) 必须走解码落盘而非 remoteUrl，跨 Realm Uint8Array 必须落盘
+  assert.equal(v2CompactLines[4].attachments.length, 3);
+  assert.equal(v2CompactLines[4].attachments[0].url, undefined);
+  assert.equal(v2CompactLines[4].attachments[1].url, undefined);
+  assert.match(v2CompactLines[4].attachments[0].asset, /^img-.*\.png$/);
+  assert.match(v2CompactLines[4].attachments[1].asset, /^img-.*\.png$/);
+  assert.match(v2CompactLines[4].attachments[2].asset, /^img-.*\.png$/);
+  // 同图去重后 assetsToSave 共有 2 个不同内容文件（pngB64 + crossRealmBytes）
+  assert.equal(v2Res.assetsToSave.length, 2);
+
+  // 10. OpenCode V2 用户贴图真实结构：{ type: "media", media: ..., filename: "image.png" }
+  const mediaMsgs: Array<Record<string, unknown>> = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "@image.png 贴图测试" },
+        { type: "media", media: `data:image/png;base64,${pngB64}`, filename: "image.png" },
+        { type: "media", media: pngB64, filename: "image.png" },
+        { type: "media", media: new Uint8Array(jpegBytes), filename: "photo.jpg" },
+        { type: "media", media: { mime: "image/png", data: pngB64 }, filename: "image.png" },
+        // OpenCode V2 真实 nested source 形态
+        {
+          type: "media",
+          filename: "image.png",
+          media: { mediaType: "image/png", kind: "image", source: { type: "base64", data: pngB64 } },
+        },
+        // 非图片 PDF / 纯文本 / 含 <svg> 字样的文本笔记必须继续被严格拒绝（不生成虚假 skipped）
+        { type: "media", media: { mimeType: "application/pdf", data: "JVBERi0xLjQ=" }, filename: "doc.pdf" },
+        { type: "media", media: Buffer.from("plain text not an image"), filename: "notes.txt" },
+        { type: "media", media: Buffer.from("<svg><rect/></svg>"), filename: "notes.txt" },
+        { type: "media", media: Buffer.from("note: mention <svg> here"), filename: "readme" },
+      ],
+    },
+  ];
+  const mediaRes = collectUnarchivedTurns(mediaMsgs, createArchiveState());
+  const mediaLine = JSON.parse(mediaRes.compactChunk);
+  assert.equal(mediaLine.attachments.length, 5);
+  assert.match(mediaLine.attachments[0].asset, /^img-.*\.png$/);
+  assert.match(mediaLine.attachments[1].asset, /^img-.*\.png$/);
+  assert.match(mediaLine.attachments[2].asset, /^img-.*\.jpg$/);
+  assert.match(mediaLine.attachments[3].asset, /^img-.*\.png$/);
+  assert.match(mediaLine.attachments[4].asset, /^img-.*\.png$/);
+  assert.equal(mediaRes.assetsToSave.length, 2);
 });
