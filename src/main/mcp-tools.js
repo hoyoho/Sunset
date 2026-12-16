@@ -915,9 +915,9 @@ function createToolDefinitions(workspace) {
           format: {
             type: 'string',
             enum: ['markdown', 'jsonl'],
-            default: 'markdown',
+            default: 'jsonl',
             description:
-              'markdown 保留标题与空行（默认）；jsonl 原样按单换行追加/覆盖（不加 # 标题与空行），确保 transcript 与 transcript_full 严格 1:1 同行号对齐',
+              'jsonl 按单换行写入 13_会话历史/<sessionId>/<document>/<document>.jsonl（默认，确保 transcript 与 transcript_full 严格 1:1 同行号对齐）；markdown 保留标题与空行分段',
           },
           title: {
             type: 'string',
@@ -938,7 +938,7 @@ function createToolDefinitions(workspace) {
           ...VIEW_KEY_SCHEMA,
           name: {
             type: 'string',
-            description: '相对附件文件名或子路径，如 arch.png 或 images/arch.png（不能包含 .. 或 .md，且需在白名单内）',
+            description: '相对附件文件名或子路径，如 arch.png 或 images/arch.png（不能包含 ..、.md 或 .jsonl，且需在白名单内）',
           },
           sourcePath: {
             type: 'string',

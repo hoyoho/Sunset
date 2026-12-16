@@ -288,12 +288,14 @@ body {
 }
 
 .theme-option,
-.render-option {
+.render-option,
+.width-option {
   padding-left: 28px;
 }
 
 .theme-option::before,
-.render-option::before {
+.render-option::before,
+.width-option::before {
   content: '✓';
   position: absolute;
   left: 12px;
@@ -302,7 +304,8 @@ body {
 }
 
 .theme-option.checked::before,
-.render-option.checked::before {
+.render-option.checked::before,
+.width-option.checked::before {
   visibility: visible;
 }
 
@@ -325,6 +328,10 @@ body {
   justify-content: space-between;
 }
 
+.submenu .submenu-trigger {
+  padding-left: 28px;
+}
+
 .menu-arrow {
   color: var(--text-muted);
   font-size: 14px;
@@ -345,9 +352,9 @@ body {
   z-index: 31;
 }
 
-.submenu-parent:hover .submenu,
-.submenu-parent:focus-within .submenu,
-.submenu-parent.open .submenu {
+.submenu-parent:hover > .submenu,
+.submenu-parent:focus-within > .submenu,
+.submenu-parent.open > .submenu {
   display: block;
 }
 
@@ -991,7 +998,7 @@ mark.search-hit-current {
 
 .markdown {
   width: 100%;
-  max-width: 860px;
+  max-width: var(--doc-max-width, 860px);
   margin: 0 auto;
   line-height: 1.7;
   flex: 0 0 auto;
@@ -1015,6 +1022,23 @@ mark.search-hit-current {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.markdown.is-source-view:not(.wrap-code) {
+  overflow-x: auto;
+}
+
+.markdown.is-source-view:not(.wrap-code)[data-content-width='full'] {
+  max-width: none;
+  margin: 0;
+  width: max-content;
+  min-width: 100%;
+  overflow-x: visible;
+}
+
+.markdown.is-source-view:not(.wrap-code) .md-block {
+  min-width: max-content;
+  grid-template-columns: 52px minmax(max-content, 1fr);
 }
 
 .source-editor-wrap {
@@ -1105,9 +1129,14 @@ mark.search-hit-current {
 .md-block-body.source-line {
   font-family: 'Cascadia Code', Consolas, monospace;
   font-size: 12.5px;
-  white-space: pre-wrap;
-  word-break: break-word;
+  white-space: pre;
   min-height: 1.7em;
+}
+
+.markdown.wrap-code .md-block-body.source-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .md-block-body > :first-child {
@@ -2125,7 +2154,7 @@ body.no-comments .comment-splitter {
 /* ---------- WYSIWYG（ProseMirror）与 CodeMirror 6 源码编辑 ---------- */
 
 .markdown.is-wysiwyg {
-  max-width: 860px;
+  max-width: var(--doc-max-width, 860px);
   width: 100%;
   margin: 0 auto;
   flex: 1 0 auto;

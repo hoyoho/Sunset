@@ -1,10 +1,23 @@
 (function () {
   const RENDER_SETTINGS_KEY = 'sunset-render-settings';
+  const CONTENT_WIDTH_VALUES = {
+    standard: '860px',
+    wide: '1120px',
+    'extra-wide': '1440px',
+    full: 'none',
+  };
   const DEFAULT_RENDER_SETTINGS = {
     breaks: false,
     wrapCode: false,
     showToolbar: true,
+    contentWidth: 'standard',
   };
+
+  function normalizeContentWidth(value) {
+    return Object.prototype.hasOwnProperty.call(CONTENT_WIDTH_VALUES, value)
+      ? value
+      : 'standard';
+  }
 
   let deps = null;
   let renderSettings = loadRenderSettings();
@@ -139,6 +152,7 @@
         breaks: stored.breaks === true,
         wrapCode: stored.wrapCode === true,
         showToolbar: stored.showToolbar !== false,
+        contentWidth: normalizeContentWidth(stored.contentWidth),
       };
     } catch {
       return { ...DEFAULT_RENDER_SETTINGS };
@@ -161,6 +175,12 @@
         renderSettings[option.dataset.render] === true
       );
     }
+    for (const option of deps.menubarEl.querySelectorAll('.width-option')) {
+      option.classList.toggle(
+        'checked',
+        option.dataset.width === renderSettings.contentWidth
+      );
+    }
   }
 
   function applyRenderSettings({ rerender = false } = {}) {
@@ -168,8 +188,14 @@
       ensureMarkedCjkTokenizer();
       marked.setOptions({ gfm: true, breaks: renderSettings.breaks });
     }
+    const widthKey = normalizeContentWidth(renderSettings.contentWidth);
+    const widthCss = CONTENT_WIDTH_VALUES[widthKey];
     if (deps?.markdownEl) {
       deps.markdownEl.classList.toggle('wrap-code', renderSettings.wrapCode);
+      deps.markdownEl.style?.setProperty('--doc-max-width', widthCss);
+      if (deps.markdownEl.dataset) {
+        deps.markdownEl.dataset.contentWidth = widthKey;
+      }
     }
     deps?.onRenderSettingsChanged?.({ ...renderSettings });
     syncRenderSettingsMenu();
@@ -184,6 +210,14 @@
     renderSettings = { ...renderSettings, [key]: !renderSettings[key] };
     saveRenderSettings();
     applyRenderSettings({ rerender: key === 'breaks' });
+  }
+
+  function setContentWidth(widthKey) {
+    const normalized = normalizeContentWidth(widthKey);
+    if (renderSettings.contentWidth === normalized) return;
+    renderSettings = { ...renderSettings, contentWidth: normalized };
+    saveRenderSettings();
+    applyRenderSettings({ rerender: false });
   }
 
   function getSettings() {
@@ -346,6 +380,8 @@
     init,
     applyRenderSettings,
     toggleRenderSetting,
+    setContentWidth,
+    CONTENT_WIDTH_VALUES,
     getSettings,
     isMermaidToken,
     configureMermaid,

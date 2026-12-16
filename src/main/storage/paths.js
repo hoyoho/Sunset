@@ -95,8 +95,8 @@ async function assertRealPathWithinRoot(rootDir, targetPath) {
 function resolveMarkdownPath(rootDir, filePath) {
   const target = resolveWithinRoot(rootDir, filePath);
   assertNotMetaPath(rootDir, target);
-  if (!/\.md$/i.test(target)) {
-    throw new Error('仅支持 Markdown 文件');
+  if (!/\.(?:md|jsonl)$/i.test(target)) {
+    throw new Error('仅支持 Markdown 或 JSONL 文档文件');
   }
   return target;
 }

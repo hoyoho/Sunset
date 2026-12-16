@@ -619,6 +619,13 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
     content: ['line 1', 'UNIQUE_STACK_TRACE_LINE', 'line 3'].join('\n'),
   });
   assert.equal(archived.archiveRef, '13_会话历史/mcp-sess-42/output-deadbeef');
+  assert.equal(archived.fileName, 'output-deadbeef.jsonl');
+  assert.equal(
+    fs.existsSync(
+      path.join(ctx.root, '13_会话历史', 'mcp-sess-42', 'output-deadbeef', 'output-deadbeef.jsonl')
+    ),
+    true
+  );
 
   const searchRes = await call('search_source', {
     category: archived.category,
@@ -669,6 +676,7 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
     content: compact1,
   });
   assert.equal(appendRes.startLine, 2);
+  assert.equal(appendRes.fileName, 'transcript.jsonl');
 
   await call('archive_session', {
     sessionId: 'mcp-jsonl-1',
@@ -677,6 +685,34 @@ test('MCP archive_session 写入 13_会话历史并支持 search_source 与 read
     format: 'jsonl',
     content: [full0, full1].join('\n'),
   });
+
+  assert.equal(
+    fs.existsSync(path.join(ctx.root, '13_会话历史', 'mcp-jsonl-1', 'transcript', 'transcript.jsonl')),
+    true
+  );
+  assert.equal(
+    fs.existsSync(path.join(ctx.root, '13_会话历史', 'mcp-jsonl-1', 'transcript_full', 'transcript_full.jsonl')),
+    true
+  );
+  const assetsList = await call('list_assets', {
+    category: appendRes.category,
+    document: 'transcript',
+  });
+  assert.deepEqual(assetsList.assets, []);
+  const badAssetExt = await ctx.service.dispatch({
+    id: 99,
+    method: 'tools/call',
+    params: {
+      name: 'save_asset',
+      arguments: {
+        category: appendRes.category,
+        document: 'transcript',
+        name: 'extra.jsonl',
+        textContent: '{"a":1}\n',
+      },
+    },
+  });
+  assert.equal(badAssetExt.result.isError, true);
 
   const line2Read = await call('read_source', {
     category: appendRes.category,

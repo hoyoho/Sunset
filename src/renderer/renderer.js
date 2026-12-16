@@ -292,10 +292,20 @@ function renderMarkdown() {
 
   editorCtrl.leave();
   docScrollEl.classList.remove('is-message');
-  markdownEl.classList.remove('has-message', 'is-editing', 'is-wysiwyg', 'is-source-editing');
+  markdownEl.classList.remove(
+    'has-message',
+    'is-editing',
+    'is-wysiwyg',
+    'is-source-editing',
+    'is-source-view',
+    'is-raw-log'
+  );
   markdownEl.replaceChildren();
 
-  if (showSource) {
+  const rawLog = isRawLogDocument();
+  if (showSource || rawLog) {
+    markdownEl.classList.add('is-source-view');
+    if (rawLog) markdownEl.classList.add('is-raw-log');
     renderSource(currentSource);
     finishContentRender();
     return;
@@ -397,7 +407,13 @@ function renderMarkdown() {
 function showDocMessage(title, hint) {
   editorCtrl.leave();
   window.SunsetSearchPanel?.close();
-  markdownEl.classList.remove('is-editing', 'is-wysiwyg', 'is-source-editing');
+  markdownEl.classList.remove(
+    'is-editing',
+    'is-wysiwyg',
+    'is-source-editing',
+    'is-source-view',
+    'is-raw-log'
+  );
   docScrollEl.classList.add('is-message');
   markdownEl.classList.add('has-message');
 
@@ -664,9 +680,15 @@ docStatusEl.addEventListener('change', async () => {
   }
 });
 
+function isRawLogDocument() {
+  if (!currentSnapshot) return false;
+  if (/\.jsonl$/i.test(currentSnapshot.filePath || '')) return true;
+  return currentCapabilities?.typeId === 'session-archive';
+}
+
 // 基础编辑能力判断（与源码/预览无关）：类型允许 + 最新版本 + 无评论锁。
 function hasBaseEditPermission() {
-  if (!currentSnapshot) return false;
+  if (!currentSnapshot || isRawLogDocument()) return false;
 
   const caps = currentCapabilities?.capabilities || {};
   // guiSourceEdit 由主进程按文档类型算好：自由文本看 writeSource，
@@ -745,7 +767,7 @@ function renderOutline() {
 
   const source = editorCtrl.getLiveSource();
 
-  if (!currentSnapshot || !source) {
+  if (!currentSnapshot || !source || isRawLogDocument()) {
     outlineEl.append(empty);
     return;
   }
@@ -1183,6 +1205,7 @@ iterateButtonEl.addEventListener('click', () => {
 });
 
 sourceToggleEl.addEventListener('click', async () => {
+  if (isRawLogDocument()) return;
   window.SunsetDiffView?.setActive(false);
 
   if (showSource) {
@@ -1836,6 +1859,8 @@ menubarEl.addEventListener('click', (event) => {
     window.SunsetTheme.applyTheme(item.dataset.theme);
   } else if (item.dataset.render) {
     window.SunsetMarkdownView?.toggleRenderSetting(item.dataset.render);
+  } else if (item.dataset.width) {
+    window.SunsetMarkdownView?.setContentWidth(item.dataset.width);
   } else if (item.dataset.action === 'open-directory') {
     openDirectory();
   } else if (item.dataset.action === 'init-directory') {
@@ -2147,6 +2172,7 @@ editorCtrl.init({
     currentSource = value;
   },
   isShowingSource: () => showSource,
+  isRawLogDocument,
   canEditSourceNow,
   canEditWysiwygNow,
   getSidebarView: () => sidebarView,
@@ -2163,7 +2189,7 @@ if (window.SunsetMarkdownView) {
     menubarEl,
     markdownEl,
     docScrollEl,
-    isShowingSource: () => showSource,
+    isShowingSource: () => showSource || isRawLogDocument(),
     isEditing: () => editorCtrl.isEditing(),
     onRenderSettingsChanged: (settings) => {
       const active = editorCtrl.getActiveEditor();

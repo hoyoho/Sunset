@@ -16,6 +16,18 @@ function isVersionDirName(name) {
   return VERSION_DIR_PATTERN.test(String(name ?? '').trim());
 }
 
+function isPlainDocumentFile(name, type) {
+  return type?.id === 'session-archive'
+    ? /\.jsonl$/i.test(name)
+    : /\.md$/i.test(name);
+}
+
+function stripPlainDocumentExt(name, type) {
+  return type?.id === 'session-archive'
+    ? name.replace(/\.jsonl$/i, '')
+    : name.replace(/\.md$/i, '');
+}
+
 function documentFolderOfFile(filePath, rootDir) {
   const dir = path.dirname(String(filePath ?? ''));
   if (rootDir && samePath(dir, rootDir)) return dir;
@@ -55,14 +67,14 @@ async function hasDocumentLeafContent(rootDir, dirPath, entries) {
   const folderName = path.basename(dirPath);
 
   if (type.versioned === false) {
-    const mdFiles = entries.filter(
-      (entry) => entry.isFile() && /\.md$/i.test(entry.name)
+    const plainFiles = entries.filter(
+      (entry) => entry.isFile() && isPlainDocumentFile(entry.name, type)
     );
-    if (mdFiles.length === 0) return false;
+    if (plainFiles.length === 0) return false;
     if (
-      mdFiles.some(
+      plainFiles.some(
         (entry) =>
-          entry.name.replace(/\.md$/i, '').toLowerCase() ===
+          stripPlainDocumentExt(entry.name, type).toLowerCase() ===
           folderName.toLowerCase()
       )
     ) {
@@ -78,13 +90,15 @@ async function hasDocumentLeafContent(rootDir, dirPath, entries) {
         continue;
       }
       try {
-        const subEntries = await fs.readdir(path.join(dirPath, entry.name), {
+        const subDir = path.join(dirPath, entry.name);
+        const subType = getTypeForFolderPath(rootDir, subDir);
+        const subEntries = await fs.readdir(subDir, {
           withFileTypes: true,
         });
         if (
           subEntries.some(
             (sub) =>
-              (sub.isFile() && /\.md$/i.test(sub.name)) ||
+              (sub.isFile() && isPlainDocumentFile(sub.name, subType)) ||
               (sub.isDirectory() && isVersionDirName(sub.name))
           )
         ) {
@@ -220,19 +234,19 @@ async function scanFolder(rootDir, folderPath) {
       continue;
     }
 
-    if (/\.md$/i.test(entry.name)) plainFiles.push(entry.name);
+    if (isPlainDocumentFile(entry.name, type)) plainFiles.push(entry.name);
   }
 
   if (type.versioned === false) {
     const preferred = plainFiles.find(
-      (name) => name.replace(/\.md$/i, '') === folderName
+      (name) => stripPlainDocumentExt(name, type) === folderName
     );
     const fileName =
       preferred ||
       plainFiles.sort((a, b) => a.localeCompare(b, 'zh-CN'))[0];
 
     if (fileName) {
-      const base = fileName.replace(/\.md$/i, '');
+      const base = stripPlainDocumentExt(fileName, type);
       versions.set('0.1', {
         version: '0.1',
         base,

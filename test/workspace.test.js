@@ -597,6 +597,7 @@ test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，che
       content: '## [001] User\n\n排查构建报错\n\n## [002] Assistant\n\nERROR_TOKEN_99',
     });
     assert.equal(first.status, 'created');
+    assert.equal(first.fileName, 'transcript.jsonl');
     assert.equal(first.archiveRef, '13_会话历史/sess_alpha_01/transcript');
     assert.equal(first.startLine, 1);
 
@@ -607,7 +608,7 @@ test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，che
       content: '## [003] Tool\n\nALL_GREEN',
     });
     assert.equal(second.status, 'appended');
-    assert.equal(second.startLine, first.totalLines + 2);
+    assert.equal(second.startLine, first.totalLines + 1);
     assert.ok(second.endLine > second.startLine);
 
     const hit = await workspace.searchSource(first.category, 'transcript', {
@@ -646,8 +647,17 @@ test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，che
     });
     assert.equal(j1.startLine, 1);
     assert.equal(j1.totalLines, 1);
+    assert.equal(j1.fileName, 'transcript.jsonl');
     assert.equal(j2.startLine, 2);
     assert.equal(j2.totalLines, 2);
+    assert.equal(
+      fs.existsSync(path.join(ctx.root, '13_会话历史', 'sess_jsonl_01', 'transcript', 'transcript.jsonl')),
+      true
+    );
+    assert.equal(
+      fs.existsSync(path.join(ctx.root, '13_会话历史', 'sess_jsonl_01', 'transcript', 'transcript.md')),
+      false
+    );
     const jRead = await workspace.readSource(j1.category, 'transcript', { offset: 2, limit: 1 });
     assert.equal(JSON.parse(jRead.content).step_index, 1);
 
@@ -661,6 +671,17 @@ test('workspace.archiveSession 写入 13_会话历史并隔离记忆检索，che
     assert.equal(jReplace.totalLines, 1);
     const jReadAfter = await workspace.readSource(j1.category, 'transcript', { offset: 1, limit: 1 });
     assert.equal(JSON.parse(jReadAfter.content).content, 'rewound-0');
+
+    // 验证 13_会话历史 仅识别 .jsonl，不再兼容 .md，且 listAssets 不列出 .jsonl 主文件
+    const mdIgnoredFolder = path.join(ctx.root, '13_会话历史', 'sess_only_md', 'transcript');
+    fs.mkdirSync(mdIgnoredFolder, { recursive: true });
+    fs.writeFileSync(path.join(mdIgnoredFolder, 'transcript.md'), '{"ignored":true}\n', 'utf8');
+    await assert.rejects(
+      () => workspace.readSource('13_会话历史/sess_only_md', 'transcript'),
+      (err) => err.code === 'NO_DOCUMENT_VERSION'
+    );
+    const jsonlAssets = await workspace.listAssets('13_会话历史/sess_jsonl_01', 'transcript');
+    assert.deepEqual(jsonlAssets.assets, []);
   } finally {
     ctx.cleanup();
   }

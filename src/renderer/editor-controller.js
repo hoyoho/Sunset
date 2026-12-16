@@ -65,19 +65,25 @@
 
   function updateEditControls() {
     if (!deps) return;
+    const rawLog = Boolean(deps.isRawLogDocument?.());
     const showSource = deps.isShowingSource();
-    const visualLabel = deps.canEditWysiwygNow() ? '编辑' : '预览';
-    deps.sourceToggleEl.hidden = false;
-    deps.sourceToggleEl.textContent = showSource ? visualLabel : '源码';
-    deps.sourceToggleEl.title = showSource
-      ? `切换到${visualLabel}视图 (Ctrl+/)`
-      : '切换到源码视图 (Ctrl+/)';
-    deps.sourceToggleEl.classList.toggle('active', showSource);
+    if (rawLog) {
+      deps.sourceToggleEl.hidden = true;
+    } else {
+      const visualLabel = deps.canEditWysiwygNow() ? '编辑' : '预览';
+      deps.sourceToggleEl.hidden = false;
+      deps.sourceToggleEl.textContent = showSource ? visualLabel : '源码';
+      deps.sourceToggleEl.title = showSource
+        ? `切换到${visualLabel}视图 (Ctrl+/)`
+        : '切换到源码视图 (Ctrl+/)';
+      deps.sourceToggleEl.classList.toggle('active', showSource);
+    }
 
     if (deps.wysiwygToolbarEl) {
       const showToolbar =
         window.SunsetMarkdownView?.getSettings?.().showToolbar !== false;
       deps.wysiwygToolbarEl.hidden = !(
+        !rawLog &&
         showToolbar &&
         !showSource &&
         activeEditor?.kind === 'wysiwyg'
@@ -192,7 +198,7 @@
     }
 
     deps.docScrollEl.classList.remove('is-message');
-    deps.markdownEl.classList.remove('has-message');
+    deps.markdownEl.classList.remove('has-message', 'is-source-view', 'is-raw-log');
     deps.markdownEl.classList.add('is-editing');
     deps.markdownEl.replaceChildren();
 

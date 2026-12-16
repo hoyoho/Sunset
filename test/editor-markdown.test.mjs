@@ -443,3 +443,201 @@ test('CJK 强调高阶边界（*** / 内置* / 嵌套 / emoji / ~~）与带空�
     'D:/Work/Proj/04/doc/_v0.1/测试\u3000图.png'
   );
 });
+
+test('桌面渲染器将 .jsonl 与 session-archive 锁定为只读等宽源码视图', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const rendererSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'renderer.js'),
+    'utf8'
+  );
+  const editorCtrlSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'editor-controller.js'),
+    'utf8'
+  );
+  const stylesSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'styles.css'),
+    'utf8'
+  );
+
+  assert.match(rendererSrc, /function isRawLogDocument\(\)/);
+  assert.match(rendererSrc, /\\\.jsonl\$\/i\.test\(currentSnapshot\.filePath/);
+  assert.match(rendererSrc, /currentCapabilities\?\.typeId === 'session-archive'/);
+  assert.match(rendererSrc, /if \(!currentSnapshot \|\| isRawLogDocument\(\)\) return false;/);
+  assert.match(rendererSrc, /const rawLog = isRawLogDocument\(\);\s*if \(showSource \|\| rawLog\)/);
+  assert.match(rendererSrc, /markdownEl\.classList\.add\('is-source-view'\)/);
+  assert.match(rendererSrc, /markdownEl\.classList\.add\('is-raw-log'\)/);
+  assert.match(rendererSrc, /if \(!currentSnapshot \|\| !source \|\| isRawLogDocument\(\)\)/);
+  assert.match(
+    rendererSrc,
+    /window\.SunsetMarkdownView\.init\(\{[\s\S]*?isShowingSource:\s*\(\)\s*=>\s*showSource\s*\|\|\s*isRawLogDocument\(\)/
+  );
+  assert.match(editorCtrlSrc, /const rawLog = Boolean\(deps\.isRawLogDocument\?\.\(\)\);/);
+  assert.match(editorCtrlSrc, /deps\.sourceToggleEl\.hidden = true;/);
+  assert.match(editorCtrlSrc, /!rawLog\s*&&\s*showToolbar/);
+  assert.match(
+    editorCtrlSrc,
+    /deps\.markdownEl\.classList\.remove\('has-message',\s*'is-source-view',\s*'is-raw-log'\)/
+  );
+
+  assert.match(
+    stylesSrc,
+    /\.markdown\.is-source-view:not\(\.wrap-code\)\s*\{[^}]*overflow-x:\s*auto;/
+  );
+  assert.doesNotMatch(
+    stylesSrc,
+    /\.markdown\.is-source-view:not\(\.wrap-code\)\s*\{[^}]*max-width:\s*none;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.markdown\.is-source-view:not\(\.wrap-code\)\[data-content-width='full'\]\s*\{[^}]*max-width:\s*none;[^}]*width:\s*max-content;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.markdown\.is-source-view:not\(\.wrap-code\)\s+\.md-block\s*\{[^}]*min-width:\s*max-content;/
+  );
+  assert.doesNotMatch(
+    stylesSrc,
+    /\.markdown\.is-raw-log[^{]*\{[^}]*max-width:\s*none;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.md-block-body\.source-line\s*\{[^}]*white-space:\s*pre;/
+  );
+  assert.match(
+    stylesSrc,
+    /\.markdown\.wrap-code\s+\.md-block-body\.source-line\s*\{[^}]*white-space:\s*pre-wrap;/
+  );
+});
+
+test('面板宽度设置支持 4 档预设持久化、非法值回退与菜单/样式联动', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const mvSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'markdown-view.js'),
+    'utf8'
+  );
+  const htmlSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'index.html'),
+    'utf8'
+  );
+  const rendererSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'renderer.js'),
+    'utf8'
+  );
+  const stylesSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'renderer', 'styles.css'),
+    'utf8'
+  );
+
+  const storage = new Map();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      toggle(name, force) {
+        if (force === undefined) {
+          if (set.has(name)) set.delete(name);
+          else set.add(name);
+          return set.has(name);
+        }
+        if (force) set.add(name);
+        else set.delete(name);
+        return Boolean(force);
+      },
+      contains(name) {
+        return set.has(name);
+      },
+    };
+  };
+
+  const widthOptions = ['standard', 'wide', 'extra-wide', 'full'].map((w) => ({
+    dataset: { width: w },
+    classList: makeClassList(),
+  }));
+  const styleProps = new Map();
+  const markdownEl = {
+    classList: makeClassList(),
+    dataset: {},
+    style: {
+      setProperty(k, v) {
+        styleProps.set(k, v);
+      },
+    },
+  };
+  const menubarEl = {
+    querySelectorAll(selector) {
+      if (selector === '.width-option') return widthOptions;
+      return [];
+    },
+  };
+
+  const sandbox = {
+    window: {},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+  };
+  vm.runInNewContext(mvSrc, sandbox);
+  const mv = sandbox.window.SunsetMarkdownView;
+  mv.init({
+    menubarEl,
+    markdownEl,
+    docScrollEl: { scrollTop: 0 },
+    isShowingSource: () => false,
+    isEditing: () => false,
+    renderMarkdown: () => {},
+  });
+
+  assert.equal(mv.getSettings().contentWidth, 'standard');
+  assert.equal(styleProps.get('--doc-max-width'), '860px');
+  assert.equal(widthOptions[0].classList.contains('checked'), true);
+
+  for (const [key, expectedCss, idx] of [
+    ['wide', '1120px', 1],
+    ['extra-wide', '1440px', 2],
+    ['full', 'none', 3],
+  ]) {
+    mv.setContentWidth(key);
+    assert.equal(mv.getSettings().contentWidth, key);
+    assert.equal(styleProps.get('--doc-max-width'), expectedCss);
+    assert.equal(markdownEl.dataset.contentWidth, key);
+    assert.equal(
+      JSON.parse(storage.get('sunset-render-settings')).contentWidth,
+      key
+    );
+    widthOptions.forEach((opt, i) => {
+      assert.equal(opt.classList.contains('checked'), i === idx);
+    });
+  }
+
+  mv.setContentWidth('__proto__');
+  assert.equal(mv.getSettings().contentWidth, 'standard');
+  assert.equal(styleProps.get('--doc-max-width'), '860px');
+  mv.setContentWidth('invalid');
+  assert.equal(mv.getSettings().contentWidth, 'standard');
+
+  assert.match(
+    htmlSrc,
+    /data-submenu="editor"[\s\S]*?data-submenu="content-width"[\s\S]*?data-width="standard"/
+  );
+  assert.doesNotMatch(
+    htmlSrc,
+    /data-submenu="content-width"[\s\S]*?class="menu-shortcut"/
+  );
+  assert.match(stylesSrc, /\.submenu-parent:hover\s*>\s*\.submenu/);
+  for (const w of ['standard', 'wide', 'extra-wide', 'full']) {
+    assert.match(htmlSrc, new RegExp(`data-width="${w}"`));
+  }
+  assert.match(
+    rendererSrc,
+    /else if \(item\.dataset\.width\)\s*\{\s*window\.SunsetMarkdownView\?\.setContentWidth\(item\.dataset\.width\);/
+  );
+  assert.match(stylesSrc, /\.width-option\.checked::before/);
+  assert.match(
+    stylesSrc,
+    /\.markdown\s*\{[^}]*max-width:\s*var\(--doc-max-width,\s*860px\);/
+  );
+  assert.match(
+    stylesSrc,
+    /\.markdown\.is-wysiwyg\s*\{[^}]*max-width:\s*var\(--doc-max-width,\s*860px\);/
+  );
+});

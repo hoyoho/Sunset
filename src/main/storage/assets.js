@@ -70,8 +70,8 @@ function normalizeAssetName(name) {
 
   const fileName = cleanSegments[cleanSegments.length - 1];
   const ext = path.extname(fileName).toLowerCase();
-  if (ext === '.md') {
-    throw new Error('附件不能使用 .md 扩展名');
+  if (ext === '.md' || ext === '.jsonl') {
+    throw new Error('附件不能使用 .md 或 .jsonl 扩展名');
   }
   const spec = ASSET_TYPES[ext];
   if (!spec) {
@@ -373,7 +373,7 @@ async function listAssetFiles(rootDir, versionDir) {
         continue;
       }
       if (!entry.isFile()) continue;
-      if (isTop && /\.md$/i.test(entry.name)) continue;
+      if (isTop && /\.(?:md|jsonl)$/i.test(entry.name)) continue;
 
       const ext = path.extname(entry.name).toLowerCase();
       const spec = ASSET_TYPES[ext];

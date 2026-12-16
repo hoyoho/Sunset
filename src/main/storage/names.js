@@ -31,7 +31,8 @@ function normalizeName(value, options = {}) {
   let name = String(value ?? '').trim();
 
   if (options.stripMarkdown) {
-    name = path.basename(name).replace(/\.md$/i, '').trim();
+    const extPattern = options.stripJsonl ? /\.(?:md|jsonl)$/i : /\.md$/i;
+    name = path.basename(name).replace(extPattern, '').trim();
   }
 
   if (!name) throw new Error(`缺少${field}`);

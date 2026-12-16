@@ -19,9 +19,11 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   const parent = resolveWithinRoot(rootDir, folderPath);
   assertNotMetaPath(rootDir, parent);
   await assertRealPathWithinRoot(rootDir, parent);
+  const type = getTypeForFolderPath(rootDir, folderPath);
   const base = normalizeName(baseName, {
     field: '文件名称',
     stripMarkdown: true,
+    stripJsonl: type.id === 'session-archive',
   });
 
   const folder = path.join(parent, base);
@@ -39,9 +41,12 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   }
   await assertRealPathWithinRoot(rootDir, folder);
 
-  const type = getTypeForFolderPath(rootDir, folderPath);
   const isVersioned = type.versioned !== false;
-  const fileName = isVersioned ? `${base}_v0.1.md` : `${base}.md`;
+  const fileName = isVersioned
+    ? `${base}_v0.1.md`
+    : type.id === 'session-archive'
+      ? `${base}.jsonl`
+      : `${base}.md`;
   const targetDir = isVersioned ? path.join(folder, '_v0.1') : folder;
   let versionDirCreated = false;
   if (isVersioned) {
@@ -140,7 +145,7 @@ async function copyAssetsBetweenDirs(
       continue;
     }
 
-    if (!entry.isFile() || /\.md$/i.test(entry.name)) continue;
+    if (!entry.isFile() || /\.(?:md|jsonl)$/i.test(entry.name)) continue;
     const ext = path.extname(entry.name).toLowerCase();
     if (!ASSET_TYPES[ext]) continue;
 

@@ -40,7 +40,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
       document = 'transcript',
       content,
       mode = 'append',
-      format = 'markdown',
+      format = 'jsonl',
       title,
     } = args;
 
@@ -61,6 +61,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
     const safeDoc = normalizeName(document || 'transcript', {
       field: '归档文档',
       stripMarkdown: true,
+      stripJsonl: true,
     });
 
     const categoryDir = resolveWithinRoot(
@@ -75,7 +76,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
       root,
       path.join(root, SESSION_HISTORY_CATEGORY, safeSession, safeDoc)
     );
-    const filePath = path.join(docFolder, `${safeDoc}.md`);
+    const filePath = path.join(docFolder, `${safeDoc}.jsonl`);
 
     assertNotTimedOut();
     await ensureSafeDir(root, categoryDir);
@@ -104,6 +105,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
         status: 'unchanged',
         category,
         document: safeDoc,
+        fileName: path.basename(filePath),
         archiveRef,
         startLine: totalLines,
         endLine: totalLines,
@@ -164,6 +166,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
       status: existing === null ? 'created' : mode === 'replace' ? 'replaced' : 'appended',
       category,
       document: safeDoc,
+      fileName: path.basename(filePath),
       archiveRef,
       startLine,
       endLine,
