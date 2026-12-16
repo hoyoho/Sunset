@@ -39,6 +39,7 @@ export interface ExtractedToolResult {
 export interface ArchivedTurnEntry {
   role: string;
   baseSig: string;
+  lineNo: number;
   compactLine: string;
   fullLine: string;
 }
@@ -69,6 +70,7 @@ export interface ArchiveState {
   archivedAssetNames: Set<string>;
   retainedBytes: number;
   canReplace: boolean;
+  diskBaselineSynced: boolean;
 }
 
 export interface ArchiveCollectResult {

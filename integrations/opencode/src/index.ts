@@ -27,9 +27,11 @@ import {
   createArchiveState,
   foldOldToolOutputs,
   formatContextBriefNotice,
+  hydrateArchiveBaseline,
   markAssetArchived,
   normalizeContextMessages,
   pruneOversizedToolOutputs,
+  reconcileArchiveDiskLines,
   sanitizeSessionId,
   type ArchiveCollectResult,
   type ArchiveState,
@@ -363,6 +365,7 @@ export default Plugin.define({
     const pulsedBuckets = new Map<string, number>();
     let lastContextSnapshot: Record<string, unknown> | null = null;
     const archiveStates = new Map<string, ArchiveState>();
+    const baselineSyncInFlight = new Map<string, Promise<void>>();
     const archiveQueues = new Map<string, Promise<void>>();
     const sessionCompactionCheckpoints = new Map<
       string,
@@ -393,7 +396,7 @@ export default Plugin.define({
       args: Record<string, unknown>,
       timeoutMs = 2500,
       { affectHealth = true }: { affectHealth?: boolean } = {}
-    ): Promise<{ ok: boolean; data: unknown }> {
+    ): Promise<{ ok: boolean; data: unknown; isToolError?: boolean }> {
       if (!endpoint.active || !endpoint.url) {
         return { ok: false, data: null };
       }
@@ -439,7 +442,7 @@ export default Plugin.define({
         > | null;
         if (!json || json.error) return { ok: false, data: null };
         const result = json.result as Record<string, unknown> | undefined;
-        if (result?.isError) return { ok: false, data: null };
+        if (result?.isError) return { ok: false, data: null, isToolError: true };
         markEndpointHealth(endpoint.url, true);
 
         const content = result?.content;
@@ -558,6 +561,80 @@ export default Plugin.define({
       return state;
     }
 
+    async function ensureArchiveBaselineSynced(
+      key: string,
+      endpoint: ResolvedSunsetEndpoint
+    ): Promise<void> {
+      if (!archiveEnabled || !endpoint.active) return;
+      const state = getArchiveState(key);
+      if (state.diskBaselineSynced) return;
+
+      const existing = baselineSyncInFlight.get(key);
+      if (existing) {
+        await existing;
+        return;
+      }
+
+      const promise = (async () => {
+        const safeSession = sanitizeSessionId(key);
+        const category = `13_会话历史/${safeSession}`;
+        const res = await callSunsetTool(
+          endpoint,
+          "read_source",
+          {
+            category,
+            document: "transcript_full",
+            offset: 1,
+            limit: 1,
+          },
+          1000,
+          { affectHealth: false }
+        );
+        if (res.isToolError) {
+          hydrateArchiveBaseline(state, 0);
+          return;
+        }
+        if (!res.ok || !res.data || typeof res.data !== "object") {
+          return;
+        }
+        const rec = res.data as Record<string, unknown>;
+        const rawTotal =
+          typeof rec.totalLines === "number" && Number.isFinite(rec.totalLines)
+            ? Math.max(0, Math.floor(rec.totalLines))
+            : 0;
+        let exactLines = rawTotal;
+        if (rawTotal === 1) {
+          exactLines = String(rec.content ?? "") === "" ? 0 : 1;
+        } else if (rawTotal >= 2) {
+          const lastRes = await callSunsetTool(
+            endpoint,
+            "read_source",
+            {
+              category,
+              document: "transcript_full",
+              offset: rawTotal,
+              limit: 1,
+            },
+            1000,
+            { affectHealth: false }
+          );
+          if (!lastRes.ok || !lastRes.data || typeof lastRes.data !== "object") {
+            return;
+          }
+          const lastRec = lastRes.data as Record<string, unknown>;
+          if (String(lastRec.content ?? "") === "") {
+            exactLines = rawTotal - 1;
+          }
+        }
+        hydrateArchiveBaseline(state, exactLines);
+      })().finally(() => {
+        baselineSyncInFlight.delete(key);
+      });
+
+      baselineSyncInFlight.set(key, promise);
+      await promise;
+    }
+
     function enqueueDualTranscriptWrite(
       key: string,
       endpoint: ResolvedSunsetEndpoint,
@@ -592,6 +669,13 @@ export default Plugin.define({
           3000
         );
         if (!compactRes.ok) return;
+        const fullData =
+          fullRes.data && typeof fullRes.data === "object"
+            ? (fullRes.data as Record<string, unknown>)
+            : null;
+        if (typeof fullData?.totalLines === "number") {
+          reconcileArchiveDiskLines(getArchiveState(key), fullData.totalLines);
+        }
         if (result.assetsToSave.length > 0) {
           const category = `13_会话历史/${safeSession}`;
           const archiveState = getArchiveState(key);
@@ -664,6 +748,7 @@ export default Plugin.define({
       const res = collectUnarchivedTurns(messages, state, {
         isCompactionSummary: isCompactionSummaryMessage,
         allowEmptyRewind,
+        emitLineNumbers: state.diskBaselineSynced,
       });
       enqueueDualTranscriptWrite(key, endpoint, res);
       if (res.rewoundCompactions > 0 && autoCheckpoint) {
@@ -814,6 +899,9 @@ export default Plugin.define({
         capMap(lastSessionContext, 50);
         pendingRecovery.add(key);
         capSet(pendingRecovery, 200);
+        if (archiveEnabled) {
+          await ensureArchiveBaselineSynced(key, endpoint);
+        }
         archiveTurnsAsync(key, endpoint, messages);
         void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1500 });
         injectCompactionDirective(
@@ -876,7 +964,10 @@ export default Plugin.define({
           : "";
         const force = pendingRecovery.has(key);
 
-        // a) 捕获原始全文（在截断和折叠之前执行），并拿到各消息对应的精确行号
+        // a) 先对齐历史磁盘行号基线，再捕获原始全文（在截断和折叠之前执行），并拿到各消息对应的精确行号
+        if (archiveEnabled) {
+          await ensureArchiveBaselineSynced(key, endpoint);
+        }
         const archiveState = getArchiveState(key);
         const messageLines = archiveTurnsAsync(key, endpoint, messages);
 
@@ -1183,6 +1274,7 @@ export default Plugin.define({
             const fetched = await fetchSessionMessages(sid);
             if (!fetched) return;
 
+            await ensureArchiveBaselineSynced(sid, sessionCtx.endpoint);
             if (fetched.isModelContext) {
               archiveTurnsAsync(
                 sid,

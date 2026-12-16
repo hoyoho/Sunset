@@ -79,7 +79,45 @@ export function createArchiveState(): ArchiveState {
     archivedAssetNames: new Set<string>(),
     retainedBytes: 0,
     canReplace: true,
+    diskBaselineSynced: false,
   };
+}
+
+export function hydrateArchiveBaseline(
+  state: ArchiveState,
+  diskTotalLines: number
+): void {
+  const lines = Number.isFinite(diskTotalLines)
+    ? Math.max(0, Math.floor(diskTotalLines))
+    : 0;
+  state.diskBaselineSynced = true;
+  if (state.currentEpochTurns.length > 0 || state.committedEpochs.length > 0) {
+    if (lines > state.nextStepIndex) {
+      state.nextStepIndex = lines;
+      state.canReplace = false;
+      state.committedEpochs = [];
+    }
+    return;
+  }
+  state.committedCount = lines;
+  state.nextStepIndex = lines;
+  if (lines > 0) {
+    state.canReplace = false;
+    state.committedEpochs = [];
+  }
+}
+
+export function reconcileArchiveDiskLines(
+  state: ArchiveState,
+  diskTotalLines: number
+): void {
+  if (!Number.isInteger(diskTotalLines) || diskTotalLines < 0) return;
+  state.diskBaselineSynced = true;
+  if (diskTotalLines > state.nextStepIndex) {
+    state.nextStepIndex = diskTotalLines;
+    state.canReplace = false;
+    state.committedEpochs = [];
+  }
 }
 
 interface BuiltMessageRecordPair {
@@ -365,6 +403,7 @@ export function collectUnarchivedTurns(
     isCompactionSummary?: (message: unknown) => boolean;
     nowIso?: string;
     allowEmptyRewind?: boolean;
+    emitLineNumbers?: boolean;
   }
 ): ArchiveCollectResult {
   if (!Array.isArray(messages) || messages.length === 0) {
@@ -444,11 +483,22 @@ export function collectUnarchivedTurns(
     return k;
   };
 
-  const buildMessageLines = (): Map<unknown, number> => {
+  const buildMessageLines = (
+    matchedCount: number,
+    appendedLines: Map<unknown, number>
+  ): Map<unknown, number> => {
     const map = new Map<unknown, number>();
-    const count = Math.min(incoming.length, state.currentEpochTurns.length);
-    for (let j = 0; j < count; j += 1) {
-      map.set(incoming[j].msg, state.committedCount + j + 1);
+    if (options?.emitLineNumbers === false) return map;
+    const prefixCount = Math.min(
+      matchedCount,
+      incoming.length,
+      state.currentEpochTurns.length
+    );
+    for (let j = 0; j < prefixCount; j += 1) {
+      map.set(incoming[j].msg, state.currentEpochTurns[j].lineNo);
+    }
+    for (const [msg, lineNo] of appendedLines) {
+      map.set(msg, lineNo);
     }
     return map;
   };
@@ -479,22 +529,31 @@ export function collectUnarchivedTurns(
 
   const appendIncomingRange = (
     items: IncomingTurn[]
-  ): { compactLines: string[]; fullLines: string[]; assetsToSave: ArchivedAssetItem[] } => {
+  ): {
+    compactLines: string[];
+    fullLines: string[];
+    assetsToSave: ArchivedAssetItem[];
+    appendedLines: Map<unknown, number>;
+  } => {
     const compactLines: string[] = [];
     const fullLines: string[] = [];
     const assetsToSave: ArchivedAssetItem[] = [];
+    const appendedLines = new Map<unknown, number>();
     const batchSeenAssets = new Set<string>();
     for (const item of items) {
       if (item.pair.isStub) continue;
       const stepIndex = state.nextStepIndex;
+      const lineNo = stepIndex + 1;
       state.nextStepIndex += 1;
       const { compactLine, fullLine } = item.pair.serializePair(stepIndex, timestamp);
       state.currentEpochTurns.push({
         role: item.pair.role,
         baseSig: item.pair.baseSig,
+        lineNo,
         compactLine: state.canReplace ? compactLine : "",
         fullLine: state.canReplace ? fullLine : "",
       });
+      appendedLines.set(item.msg, lineNo);
       if (state.canReplace) {
         state.retainedBytes += utf8ByteLength(fullLine) + 1;
         if (state.retainedBytes > MAX_RETAINED_REPLACE_BYTES) {
@@ -509,18 +568,19 @@ export function collectUnarchivedTurns(
         assetsToSave.push(asset);
       }
     }
-    return { compactLines, fullLines, assetsToSave };
+    return { compactLines, fullLines, assetsToSave, appendedLines };
   };
 
   const finalizeRewindResult = (
     tailItems: IncomingTurn[],
-    rewoundCompactions: number
+    rewoundCompactions: number,
+    matchedCount: number
   ): ArchiveCollectResult => {
     if (state.canReplace) {
       state.retainedBytes = recalcRetainedBytes();
     }
     const added = appendIncomingRange(tailItems);
-    const messageLines = buildMessageLines();
+    const messageLines = buildMessageLines(matchedCount, added.appendedLines);
 
     if (state.canReplace) {
       const allCompact: string[] = [];
@@ -583,7 +643,7 @@ export function collectUnarchivedTurns(
       rewound: false,
       rewoundCompactions: 0,
       epoch: state.epoch,
-      messageLines: buildMessageLines(),
+      messageLines: buildMessageLines(matchPrefix, added.appendedLines),
       assetsToSave: added.assetsToSave,
     };
   }
@@ -610,7 +670,7 @@ export function collectUnarchivedTurns(
           0
         );
         state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
-        return finalizeRewindResult(incoming.slice(k), rewoundCompactions);
+        return finalizeRewindResult(incoming.slice(k), rewoundCompactions, k);
       }
     }
 
@@ -622,7 +682,7 @@ export function collectUnarchivedTurns(
       state.epoch = 0;
       state.nextStepIndex = 0;
       state.retainedBytes = 0;
-      return finalizeRewindResult(incoming, rewoundCompactions);
+      return finalizeRewindResult(incoming, rewoundCompactions, 0);
     }
   }
 
@@ -631,7 +691,7 @@ export function collectUnarchivedTurns(
     if (state.canReplace) {
       state.committedEpochs.push([...state.currentEpochTurns]);
     }
-    state.committedCount += state.currentEpochTurns.length;
+    state.committedCount = state.nextStepIndex;
     state.currentEpochTurns = [];
     state.epoch += 1;
     const added = appendIncomingRange(incoming);
@@ -646,15 +706,17 @@ export function collectUnarchivedTurns(
       rewound: false,
       rewoundCompactions: 0,
       epoch: state.epoch,
-      messageLines: buildMessageLines(),
+      messageLines: buildMessageLines(0, added.appendedLines),
       assetsToSave: added.assetsToSave,
     };
   }
 
-  // 4. 同周期内 Rewind 同步裁剪（方案 B）
+  // 4. 同周期内 Rewind 同步裁剪（方案 B）；若已退化为仅追加模式则保持 nextStepIndex 单调递增
   state.currentEpochTurns = state.currentEpochTurns.slice(0, matchPrefix);
-  state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
-  return finalizeRewindResult(incoming.slice(matchPrefix), 0);
+  if (state.canReplace) {
+    state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
+  }
+  return finalizeRewindResult(incoming.slice(matchPrefix), 0, matchPrefix);
 }
 
 /**
@@ -692,6 +754,7 @@ export function collectTrailingAssistantTurn(
   state.currentEpochTurns.push({
     role: pair.role,
     baseSig: pair.baseSig,
+    lineNo: stepIndex + 1,
     compactLine: state.canReplace ? compactLine : "",
     fullLine: state.canReplace ? fullLine : "",
   });
@@ -851,14 +914,14 @@ export function foldOldToolOutputs(
         continue;
       }
 
-      const turnIdx = String(i + 1).padStart(3, "0");
+      const turnTag = lineNo ? `line:${lineNo}` : `#${String(i + 1).padStart(3, "0")}`;
       const firstLine = raw.split(/\r?\n/)[0].trim().slice(0, 100);
       const summaryLine = firstLine ? ` | 首行: ${firstLine}` : "";
       const readHint = lineNo
         ? `read_source(category="${category}", document="transcript_full", offset=${lineNo}, limit=1)`
         : `search_source / read_source（category="${category}", document="transcript_full"）`;
       block.setText(
-        `[${FOLDED_TURN_MARKER} #${turnIdx} | ${block.label} | 原 ${raw.length} 字符${summaryLine}] 完整记录位于 Sunset（${readHint}），需要细节时请按需回读。`
+        `[${FOLDED_TURN_MARKER} ${turnTag} | ${block.label} | 原 ${raw.length} 字符${summaryLine}] 完整记录位于 Sunset（${readHint}），需要细节时请按需回读。`
       );
       foldedCount += 1;
     }

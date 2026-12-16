@@ -30,9 +30,11 @@ import {
   createArchiveState,
   foldOldToolOutputs,
   formatContextBriefNotice,
+  hydrateArchiveBaseline,
   markAssetArchived,
   normalizeContextMessages,
   pruneOversizedToolOutputs,
+  reconcileArchiveDiskLines,
   redactSecrets,
 } from "./archive.ts";
 
@@ -1452,4 +1454,151 @@ test("OpenCode 插件审阅回归：裸恢复指令升级注入、1800截断提�
   assert.match(mediaLine.attachments[3].asset, /^img-.*\.png$/);
   assert.match(mediaLine.attachments[4].asset, /^img-.*\.png$/);
   assert.equal(mediaRes.assetsToSave.length, 2);
+});
+
+test("OpenCode 插件：跨压缩绝对行号、重启恢复基线对齐、超 1.4MB 后 Rewind 不漂移与折叠 line 标签", () => {
+  // 1. 跨压缩绝对行号 + 折叠标签显示绝对 line:<n>
+  const state = createArchiveState();
+  const epoch0Msgs = Array.from({ length: 10 }, (_, idx) => ({
+    role: idx % 2 === 0 ? "user" : "assistant",
+    content: `epoch0-turn-${idx}`,
+  }));
+  const res0 = collectUnarchivedTurns(epoch0Msgs, state, {
+    nowIso: "2026-12-16T16:00:00Z",
+  });
+  assert.equal(res0.newTurns, 10);
+  assert.equal(res0.messageLines.get(epoch0Msgs[9]), 10);
+
+  // 压缩后开始新 epoch（模拟第 11..20 行）
+  const epoch1Msgs: Array<Record<string, unknown>> = [
+    {
+      role: "user",
+      content: "## Objective\n- Finish migration\n\n## Work State\n### Completed\n- Phase 1",
+    },
+    ...Array.from({ length: 9 }, (_, idx) => ({
+      role: "tool",
+      name: "bash",
+      content: idx === 4 ? "LONG_OUT_" + "x".repeat(2500) : "FOLD_BODY_" + "y".repeat(700),
+    })),
+  ];
+  const res1 = collectUnarchivedTurns(epoch1Msgs, state, {
+    nowIso: "2026-12-16T16:05:00Z",
+  });
+  assert.equal(state.epoch, 1);
+  assert.equal(res1.messageLines.get(epoch1Msgs[0]), 11);
+  assert.equal(res1.messageLines.get(epoch1Msgs[5]), 16);
+  assert.equal(res1.messageLines.get(epoch1Msgs[9]), 20);
+
+  const folded = foldOldToolOutputs(epoch1Msgs, {
+    sessionId: "sess-compact-abs",
+    keepRecentMessages: 4,
+    chunkSize: 4,
+    minFoldChars: 200,
+    messageLines: res1.messageLines,
+  });
+  assert.equal(folded, 3);
+  const foldedText = String(epoch1Msgs[1].content);
+  assert.match(foldedText, /\[SUNSET_FOLDED_TURN: line:12 \|/);
+  assert.doesNotMatch(foldedText, /SUNSET_FOLDED_TURN: #00/);
+  assert.match(foldedText, /offset=12, limit=1/);
+
+  const pruneRes = pruneOversizedToolOutputs(epoch1Msgs, {
+    sessionId: "sess-compact-abs",
+    thresholdChars: 1200,
+    headChars: 250,
+    tailChars: 200,
+    messageLines: res1.messageLines,
+  });
+  assert.equal(pruneRes.prunedCount, 1);
+  const prunedText = String(epoch1Msgs[5].content);
+  assert.match(prunedText, /SUNSET_ARCHIVED_OUTPUT: line:16/);
+  assert.match(prunedText, /offset=16, limit=1/);
+
+  // 2. 重启 / 恢复旧会话：磁盘已有 1000 行，hydrateArchiveBaseline 后绝不返回第 1..3 行
+  const resumedState = createArchiveState();
+  hydrateArchiveBaseline(resumedState, 1000);
+  assert.equal(resumedState.diskBaselineSynced, true);
+  assert.equal(resumedState.canReplace, false);
+  assert.equal(resumedState.committedCount, 1000);
+  assert.equal(resumedState.nextStepIndex, 1000);
+
+  const resumedMsgs: Array<Record<string, unknown>> = [
+    { role: "user", content: "after restart turn 1" },
+    { role: "tool", name: "bash", content: "BIG_" + "z".repeat(2500) },
+    { role: "assistant", content: "after restart turn 3" },
+  ];
+  const resumedRes = collectUnarchivedTurns(resumedMsgs, resumedState, {
+    nowIso: "2026-12-16T16:10:00Z",
+    emitLineNumbers: resumedState.diskBaselineSynced,
+  });
+  assert.equal(resumedRes.mode, "append");
+  const resumedRecords = resumedRes.fullChunk.split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(
+    resumedRecords.map((r) => r.step_index),
+    [1000, 1001, 1002]
+  );
+  assert.equal(resumedRes.messageLines.get(resumedMsgs[0]), 1001);
+  assert.equal(resumedRes.messageLines.get(resumedMsgs[1]), 1002);
+  assert.equal(resumedRes.messageLines.get(resumedMsgs[2]), 1003);
+
+  const resumedPrune = pruneOversizedToolOutputs(resumedMsgs, {
+    sessionId: "sess-resumed-1000",
+    thresholdChars: 1200,
+    headChars: 250,
+    tailChars: 200,
+    messageLines: resumedRes.messageLines,
+  });
+  assert.equal(resumedPrune.prunedCount, 1);
+  assert.match(String(resumedMsgs[1].content), /line:1002/);
+  assert.match(String(resumedMsgs[1].content), /offset=1002, limit=1/);
+
+  // 3. 基线探针失败（emitLineNumbers: false）时不得给出可能错误的 offset=1
+  const unsyncedState = createArchiveState();
+  const unsyncedMsgs: Array<Record<string, unknown>> = [
+    { role: "tool", name: "bash", content: "UNSYNCED_" + "w".repeat(2500) },
+  ];
+  const unsyncedRes = collectUnarchivedTurns(unsyncedMsgs, unsyncedState, {
+    emitLineNumbers: unsyncedState.diskBaselineSynced,
+  });
+  assert.equal(unsyncedRes.messageLines.size, 0);
+  pruneOversizedToolOutputs(unsyncedMsgs, {
+    sessionId: "sess-unsynced",
+    thresholdChars: 1200,
+    headChars: 250,
+    tailChars: 200,
+    messageLines: unsyncedRes.messageLines,
+  });
+  assert.doesNotMatch(String(unsyncedMsgs[0].content), /offset=\d+/);
+  assert.match(String(unsyncedMsgs[0].content), /search_source/);
+
+  // 4. 仅追加模式下（canReplace === false，如超过 1.4MB 或重启后）发生 Rewind 不倒扣磁盘行号
+  const rewindMsgs = [
+    resumedMsgs[0],
+    resumedMsgs[1],
+    { role: "user", content: "branched new question after rewind" },
+  ];
+  const rewindRes = collectUnarchivedTurns(rewindMsgs, resumedState, {
+    nowIso: "2026-12-16T16:12:00Z",
+    emitLineNumbers: resumedState.diskBaselineSynced,
+  });
+  assert.equal(rewindRes.rewound, true);
+  assert.equal(rewindRes.mode, "append");
+  assert.equal(rewindRes.messageLines.get(resumedMsgs[0]), 1001);
+  assert.equal(rewindRes.messageLines.get(resumedMsgs[1]), 1002);
+  // 新分支记录追加在原 1003 之后，即第 1004 行（step_index=1003），不再错误倒回 1002
+  const branchedRecord = JSON.parse(rewindRes.fullChunk);
+  assert.equal(branchedRecord.step_index, 1003);
+  assert.equal(rewindRes.messageLines.get(rewindMsgs[2]), 1004);
+
+  // 5. 服务端 totalLines 校准可追平本地行号（含外部追加场景）
+  reconcileArchiveDiskLines(resumedState, 1050);
+  const tailMsg = { role: "user", content: "turn after external sync" };
+  const afterCalRes = collectUnarchivedTurns(
+    [...rewindMsgs, tailMsg],
+    resumedState,
+    { nowIso: "2026-12-16T16:15:00Z" }
+  );
+  const calRecord = JSON.parse(afterCalRes.fullChunk);
+  assert.equal(calRecord.step_index, 1050);
+  assert.equal(afterCalRes.messageLines.get(tailMsg), 1051);
 });
