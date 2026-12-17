@@ -260,6 +260,7 @@ function createToolDefinitions(workspace) {
           },
           type: {
             type: 'string',
+            enum: ['constraint', 'pitfall', 'decision', 'fact', 'workflow'],
             description: '按大类过滤：constraint / pitfall / decision / fact / workflow（或中文别名）',
           },
           scope: { type: 'string', description: '按作用域加权匹配（如 src/main/mcp）' },
@@ -293,13 +294,13 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_memory',
       description:
-        '保存可指导后续任务的长期项目记忆（红线约束 constraint、踩坑避雷 pitfall、关键决策 decision、环境事实 fact、流程经验 workflow）。传 role + type 时自动路由到对应角色目录及大类文档，不存在则自动创建（省略 role 写入共享目录）。一次性任务进度与工作现场请改用 save_checkpoint。更新旧条目传 entryId（可传 expectHash）；取代旧结论传 supersedes 自动标记旧条目为 superseded；返回 similar_entries 时表示尚未写入，确认非重复后传 allowSimilar=true。',
+        '保存、更正或作废长期项目记忆（5 大类 enum：constraint 红线约束 / pitfall 踩坑避雷 / decision 关键决策 / fact 环境事实 / workflow 流程经验；传 role+type 自动路由或建档，省略 role 或传 shared 写共享目录；短期现场改用 save_checkpoint）。① 原地更正错误记忆：传 entryId + 新 title/content（推荐带 expectHash）；② 单独作废/撤回错误记忆：传 entryId + status="archived"（无需重填 title/content，默认检索会自动过滤）；③ 写入新结论并作废旧结论：传 supersedes 自动标旧条目为 superseded。若返回 saved=false（如 status="similar_entries"）表示尚未入库，按 hint 决定改用 entryId、supersedes 或传 allowSimilar=true 强制写入。',
       inputSchema: {
         type: 'object',
         properties: {
           role: {
             type: 'string',
-            description: '写入的目标角色目录（如 DEV/ARCH/TEST/QA；省略或传 shared 写入「共享」目录，不存在自动创建）',
+            description: '写入的目标角色目录（可扩展自由命名，常用 DEV/ARCH/TEST/QA；省略或传 shared 写入「共享」目录，不存在自动创建）',
           },
           category: VIEW_KEY_SCHEMA.category,
           document: VIEW_KEY_SCHEMA.document,
@@ -307,6 +308,7 @@ function createToolDefinitions(workspace) {
           content: { type: 'string', description: '写明适用条件和可执行结论，必要时补充原因或例外' },
           type: {
             type: 'string',
+            enum: ['constraint', 'pitfall', 'decision', 'fact', 'workflow'],
             description: '记忆大类：constraint（红线与约束）/ pitfall（踩坑与避雷）/ decision（关键决策）/ fact（环境与事实）/ workflow（流程与经验）',
           },
           scope: { type: 'string', description: '适用模块/路径作用域，如 global、kernel/dsi、src/main/mcp' },
@@ -314,7 +316,7 @@ function createToolDefinitions(workspace) {
           status: {
             type: 'string',
             enum: ['active', 'superseded', 'archived'],
-            description: '条目状态，新建默认 active',
+            description: '条目状态：新建默认 active；单独作废/撤回错误记忆时传 entryId + status="archived"（无需重填 title/content）；被新结论取代时由 supersedes 自动标为 superseded',
           },
           pinned: {
             type: 'boolean',
@@ -328,7 +330,7 @@ function createToolDefinitions(workspace) {
             description:
               '标签（逗号分隔字符串或字符串数组，建议填 2-5 个同义词或症状关键词提升召回）',
           },
-          entryId: { type: 'string', description: '更新已有条目时传入，支持自动跨文档定位' },
+          entryId: { type: 'string', description: '原地更正或作废已有条目时传入，支持自动跨文档定位（仅作废时只需配合 status="archived"）' },
           expectHash: { type: 'string', description: '乐观锁 hash，更新时推荐传入' },
           supersedes: {
             oneOf: [

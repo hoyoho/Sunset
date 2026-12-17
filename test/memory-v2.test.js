@@ -356,6 +356,7 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
     tags: '支付,超时,红线',
   });
   assert.equal(shared.status, 'inserted');
+  assert.equal(shared.saved, true);
   assert.equal(shared.warnings, undefined);
 
   // DEV 尝试跨角色写入高度相似条目 -> 被全局查重拦截（不再放行重复）
@@ -368,6 +369,8 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
     tags: '支付,超时',
   });
   assert.equal(dupAttempt.status, 'similar_entries');
+  assert.equal(dupAttempt.saved, false);
+  assert.match(dupAttempt.hint, /尚未写入/);
   assert.equal(dupAttempt.similar[0].id, shared.entry.id);
   assert.equal(dupAttempt.similar[0].role, 'shared');
 
@@ -379,7 +382,38 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
     content: '调试了接口。',
   });
   assert.equal(noisy.status, 'inserted');
+  assert.equal(noisy.saved, true);
   assert.ok(Array.isArray(noisy.warnings) && noisy.warnings.length >= 2);
+
+  // 验证单独作废错误记忆：无需重填 title/content，传 entryId + status="archived" 即原地作废并从默认检索排除
+  const { data: voided } = await ctx.call('save_memory', {
+    entryId: noisy.entry.id,
+    status: 'archived',
+  });
+  assert.equal(voided.saved, true);
+  assert.equal(voided.status, 'updated');
+  assert.equal(voided.entry.title, '2026-12-13 今日进度记录');
+  assert.ok(voided.changed.includes('status'));
+  const archivedSearch = await ctx.workspace.searchMemory({
+    query: '调试了接口',
+    status: 'archived',
+    recordHits: false,
+  });
+  const archivedDetail = await ctx.workspace.getEntries(
+    voided.category,
+    voided.document,
+    { entryId: noisy.entry.id }
+  );
+  assert.equal(archivedDetail.entry.fields.status, 'archived');
+  assert.equal(archivedDetail.entry.fields.content, '调试了接口。');
+  const afterVoidSearch = await ctx.workspace.searchMemory({
+    query: '调试了接口',
+    recordHits: false,
+  });
+  assert.equal(
+    afterVoidSearch.entries.some((item) => item.id === noisy.entry.id),
+    false
+  );
 });
 
 test('证据来源 source 锚定与 audit_memory 失效路径检测', async (t) => {

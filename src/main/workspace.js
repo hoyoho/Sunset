@@ -796,6 +796,7 @@ function createWorkspaceService(getRootDir, options = {}) {
         result = insertEntry(data.raw, fields, config);
         if (options.checkSimilar && similar.length > 0) {
           return {
+            saved: false,
             status: 'similar_entries',
             similar: similar.map((match) => {
               const entry = findEntryView(data.raw, match.id, config);
@@ -805,6 +806,7 @@ function createWorkspaceService(getRootDir, options = {}) {
                 preview: String(entry.fields.content ?? '').slice(0, 200),
               };
             }),
+            hint: '当前文档已存在相似生效记忆，尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true 强制写入。',
           };
         }
       } else if (operation === 'delete') {

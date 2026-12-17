@@ -342,9 +342,10 @@ function createWorkspaceMemoryOps(ctx) {
         );
         if (globalSimilar.length > 0) {
           return {
+            saved: false,
             status: 'similar_entries',
             similar: globalSimilar,
-            hint: '全库（跨角色/跨文档）已存在相似生效记忆，未写入。如为同一主题请传 entryId 更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
+            hint: '全库（跨角色/跨文档）已存在相似生效记忆，尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
           };
         }
       }
@@ -377,7 +378,13 @@ function createWorkspaceMemoryOps(ctx) {
             if (roleDocs.length === 1) {
               [target] = roleDocs;
             } else if (roleDocs.length > 1) {
-              return { status: 'select_document', role: roleInfo.key, documents: roleDocs };
+              return {
+                saved: false,
+                status: 'select_document',
+                role: roleInfo.key,
+                documents: roleDocs,
+                hint: '该角色目录下存在多个记忆文档，尚未写入；请传 type（自动路由到大类文档）或显式传 category + document。',
+              };
             } else {
               target = await ensureMemoryDocument(roleInfo, DEFAULT_ROLE_DOCUMENT);
             }
@@ -385,7 +392,14 @@ function createWorkspaceMemoryOps(ctx) {
         } else {
           const documents = await memoryDocuments();
           if (documents.length !== 1) {
-            return { status: documents.length ? 'select_document' : 'no_document', documents };
+            return {
+              saved: false,
+              status: documents.length ? 'select_document' : 'no_document',
+              documents,
+              hint: documents.length
+                ? '项目记忆存在多个文档，尚未写入；请传 role + type 自动路由，或显式传 category + document。'
+                : '项目记忆下暂无文档，尚未写入；请传 role + type（或先 create_file）自动创建对应记忆文档。',
+            };
           }
           [target] = documents;
         }
@@ -454,12 +468,15 @@ function createWorkspaceMemoryOps(ctx) {
             })
           : [];
 
+      const saved = finalStatus === 'inserted' || finalStatus === 'updated';
+
       return {
         ...target,
         role: extractRoleFromCategory(target.category),
         ...result,
         ...(supersededResults ? { superseded: supersededResults } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
+        saved,
         status: finalStatus,
       };
     },

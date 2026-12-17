@@ -93,6 +93,16 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
   assert.ok(names.includes('get_file_view'));
   assert.ok(names.includes('patch_entry'));
   assert.ok(names.includes('manage_comments'));
+  for (const toolName of ['save_memory', 'search_memory']) {
+    const schemaTool = list.json.result.tools.find((tool) => tool.name === toolName);
+    assert.deepEqual(schemaTool.inputSchema.properties.type.enum, [
+      'constraint',
+      'pitfall',
+      'decision',
+      'fact',
+      'workflow',
+    ]);
+  }
   for (const hidden of [
     'archive_session',
     'get_status',
@@ -200,7 +210,10 @@ test('MCP 项目记忆发现、查重与更新', async (t) => {
     return JSON.parse(response.result.content[0].text);
   }
 
-  assert.equal((await call('save_memory', draft)).status, 'no_document');
+  const emptySave = await call('save_memory', draft);
+  assert.equal(emptySave.status, 'no_document');
+  assert.equal(emptySave.saved, false);
+  assert.match(emptySave.hint, /未写入/);
   await ctx.workspace.createFile(category, '开发');
   for (const partial of [{ category }, { document: '开发' }]) {
     const response = await ctx.service.dispatch({
@@ -222,7 +235,10 @@ test('MCP 项目记忆发现、查重与更新', async (t) => {
     call('save_memory', draft),
   ]);
   assert.equal(first.status, 'inserted');
+  assert.equal(first.saved, true);
   assert.equal(second.status, 'similar_entries');
+  assert.equal(second.saved, false);
+  assert.match(second.hint, /尚未写入/);
   assert.equal(second.similar[0].id, first.entry.id);
   assert.equal(second.similar[0].preview, draft.content);
 
@@ -244,16 +260,22 @@ test('MCP 项目记忆发现、查重与更新', async (t) => {
     content: '提交前运行全部测试',
   });
   assert.equal(updated.status, 'updated');
+  assert.equal(updated.saved, true);
   assert.equal(updated.entry.id, first.entry.id);
-  assert.equal((await call('save_memory', { ...draft, allowSimilar: true })).status, 'inserted');
+  const forcedInsert = await call('save_memory', { ...draft, allowSimilar: true });
+  assert.equal(forcedInsert.status, 'inserted');
+  assert.equal(forcedInsert.saved, true);
   assert.equal((await call('search_memory', {})).total, 2);
 
   await ctx.workspace.createFile(category, '发布');
   const selection = await call('save_memory', draft);
   assert.equal(selection.status, 'select_document');
+  assert.equal(selection.saved, false);
+  assert.match(selection.hint, /尚未写入/);
   assert.equal(selection.documents.length, 2);
   const explicit = await call('save_memory', { ...draft, category, document: '发布' });
   assert.equal(explicit.status, 'inserted');
+  assert.equal(explicit.saved, true);
   assert.equal(explicit.document, '发布');
 });
 
