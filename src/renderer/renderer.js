@@ -154,6 +154,7 @@ function rememberReadingPosition() {
 }
 const folderLoadGuard = window.SunsetRequestGuard.create();
 const snapshotLoadGuard = window.SunsetRequestGuard.create();
+const statusLoadGuard = window.SunsetRequestGuard.create();
 const capabilitiesLoadGuard = window.SunsetRequestGuard.create();
 const renderGuard = window.SunsetRequestGuard.create();
 const fsRefreshGuard = window.SunsetRequestGuard.create();
@@ -565,6 +566,8 @@ function renderStatusOptions(status) {
 }
 
 function updateStatusSelect(status) {
+  // 提交评审或确认基线后，之前发出的状态查询不应覆盖新状态。
+  statusLoadGuard.invalidate();
   if (status !== currentDocStatus) {
     commentOverride = null;
     if (status === 'review') document.body.classList.remove('focus-mode');
@@ -579,6 +582,8 @@ function updateStatusSelect(status) {
 
 async function refreshVersionStatus() {
   const snapshot = currentSnapshot;
+  const latestRequest = statusLoadGuard.next();
+  const isCurrent = () => snapshot === currentSnapshot && latestRequest();
   if (!currentSnapshot || !selectedFolder || documentVersions.length === 0) {
     updateStatusSelect(null);
     return;
@@ -598,12 +603,12 @@ async function refreshVersionStatus() {
     status = state.status || 'baseline';
   } catch (error) {
     status = 'baseline';
-    if (snapshot === currentSnapshot) {
+    if (isCurrent()) {
       showToast(`读取文档状态失败：${errorText(error)}`);
     }
   }
 
-  if (snapshot === currentSnapshot) await updateStatusSelect(status);
+  if (isCurrent()) await updateStatusSelect(status);
 }
 
 statusNextEl.addEventListener('click', async () => {
@@ -868,6 +873,7 @@ async function loadSnapshot(snapshot) {
     editorCtrl.destroy();
     currentDocStatus = meta.status || null;
     currentCapabilities = meta.caps;
+    statusLoadGuard.invalidate();
     capabilitiesLoadGuard.invalidate();
     if (currentDocStatus !== 'review') {
       window.SunsetCommentsPanel?.hidePopover();
@@ -1051,17 +1057,14 @@ async function refreshAfterFilesystemChange() {
     ) || versions[0];
   snapshotSelect.value = target.version;
 
-  // 若正在编辑当前文件，且磁盘正文与本地一致（例如 Ctrl+S 自写触发的 fs.watch），
-  // 跳过 loadSnapshot() 以免销毁编辑器、清空撤销历史和跳转光标。
-  if (
-    editorCtrl.isEditing() &&
-    currentSnapshot &&
-    target.filePath.toLowerCase() === currentSnapshot.filePath.toLowerCase()
-  ) {
+  // 同一版本正文未变时保留快照，避免打断状态确认或销毁编辑器的撤销历史。
+  const snapshot = currentSnapshot;
+  if (snapshot && target.version === snapshot.version && target.filePath === snapshot.filePath) {
     try {
       const latest = await window.sunset.readMarkdown(targetRoot, target.filePath);
       if (
         !isCurrent() ||
+        currentSnapshot !== snapshot ||
         rootDirectory !== targetRoot ||
         selectedFolder?.path !== targetFolderPath ||
         editorCtrl.isDirty()
@@ -1073,8 +1076,10 @@ async function refreshAfterFilesystemChange() {
         const comments = Array.isArray(latest?.comments) ? latest.comments : [];
         window.SunsetCommentsPanel?.setComments(target.filePath, comments);
         window.SunsetCommentsPanel?.renderComments();
+        window.SunsetCommentsPanel?.applyCommentMarkers();
         refreshRenderedAssets();
         await refreshVersionStatus();
+        if (currentSnapshot === snapshot && window.SunsetDiffView?.isActive()) renderMarkdown();
         return;
       }
     } catch {

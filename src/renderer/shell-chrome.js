@@ -259,6 +259,8 @@
           const newFileModalEl = deps?.getNewFileModalEl?.();
           if (editorCtrl && modal === editorCtrl.getUnsavedModalEl()) {
             editorCtrl.closeUnsavedDialog('cancel');
+          } else if (modal === window.SunsetSaveConflict?.getElement()) {
+            window.SunsetSaveConflict.cancel();
           } else if (confirmModal && modal === confirmModal.getElement()) {
             confirmModal.cancelCurrent();
           } else if (newFileModalEl && modal === newFileModalEl) {

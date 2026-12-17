@@ -457,6 +457,15 @@ test('Markdown 三方合并覆盖增删、相邻行、空文件、重复修改�
   assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'a\r\nb\r\nC\r\n'), 'A\r\nb\r\nC\r\n');
 });
 
+test('Markdown 三方合并优先使用磁盘换行符，磁盘无换行时沿用原文格式', () => {
+  const { mergeMarkdown } = require('../src/main/diff');
+  const base = 'a\r\nb';
+  const local = 'x\r\na\r\nb';
+  assert.equal(mergeMarkdown(base, local, 'a'), 'x\r\na');
+  assert.equal(mergeMarkdown(base, local, 'a\n'), 'x\na\n');
+  assert.equal(mergeMarkdown('a\nb', local, 'a'), 'x\na');
+});
+
 test('text-similarity 标题归一化与相似度计算', () => {
   assert.equal(textSimilarity.normalizeComparableTitle(' Auth-Flow: v2! '), 'authflowv2');
   assert.equal(textSimilarity.titleSimilarity('Auth Flow!', 'auth-flow'), 1);

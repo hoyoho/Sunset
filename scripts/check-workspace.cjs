@@ -96,18 +96,38 @@ async function check(win) {
   assert.equal(await run('editorCtrl.getActiveEditor().getValue()'), merged);
   await change('5000ms', '6000ms');
   await patch('5000ms', '7000ms');
-  await click('#source-dirty');
-  await wait('!document.getElementById("conflict-modal").hidden');
-  await capture('conflict');
-  await click('#conflict-cancel');
-  await wait('!editorCtrl.isSaving()');
-  assert.equal(await run('editorCtrl.isDirty()'), true);
-  assert.match(fs.readFileSync(file, 'utf8'), /7000ms/);
+  for (const action of ['button', 'escape', 'backdrop-escape']) {
+    await click('#source-dirty');
+    await wait('!document.getElementById("conflict-modal").hidden');
+    assert.equal(await run('document.activeElement.id'), 'conflict-cancel');
+    if (action === 'button') {
+      await capture('conflict');
+      await click('#conflict-cancel');
+    } else {
+      if (action === 'backdrop-escape') {
+        // 用真实鼠标事件让焦点离开弹窗，element.click() 不会触发失焦。
+        const point = { x: 12, y: 100, button: 'left', clickCount: 1 };
+        win.webContents.sendInputEvent({ type: 'mouseDown', ...point });
+        win.webContents.sendInputEvent({ type: 'mouseUp', ...point });
+        await wait('document.activeElement === document.body');
+      }
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    }
+    await wait('document.getElementById("conflict-modal").hidden && !editorCtrl.isSaving()');
+    assert.equal(await run('editorCtrl.isDirty()'), true);
+    assert.match(await run('editorCtrl.getLiveSource()'), /6000ms/);
+    assert.match(fs.readFileSync(file, 'utf8'), /7000ms/);
+  }
   await click('#source-dirty');
   await wait('!document.getElementById("conflict-modal").hidden');
   await patch('7000ms', '8000ms');
   await click('#conflict-local');
   await wait('document.getElementById("conflict-diff").innerText.includes("8000ms")');
+  // 直接触发文件刷新，不依赖 fs.watch 的防抖时间。
+  await run('refreshAfterFilesystemChange()');
+  assert.equal(await run('SunsetDialogs.top()?.id'), 'conflict-modal');
+  assert.match(await run('editorCtrl.getLiveSource()'), /6000ms/);
   await click('#conflict-disk');
   await wait('!editorCtrl.isSaving() && !editorCtrl.isDirty()');
   assert.match(await run('currentSource'), /8000ms/);
@@ -131,8 +151,12 @@ async function check(win) {
   win.setContentSize(1200, 800);
   await wait('innerWidth === 1200');
   await click('#status-next');
+  // 确认期间收到同一文件的刷新，仍应完成基线切换。
+  await run('refreshAfterFilesystemChange()');
   await click('#confirm-ok');
-  await wait('currentDocStatus === "baseline" && !changingStatus');
+  await wait('!changingStatus');
+  assert.equal(await run('currentDocStatus'), 'baseline');
+  assert.equal(await run('window.sunset.getDocumentState(rootDirectory, selectedFolder.path).then(s => s.status)'), 'baseline');
   await click('#source-toggle');
   await wait('markdownEl.classList.contains("is-source-view")');
   assert.equal(await run('editorCtrl.isEditing() || !statusNextEl.hidden'), false);

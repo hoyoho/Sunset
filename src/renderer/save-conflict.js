@@ -2,7 +2,7 @@ window.SunsetSaveConflict = (() => {
   const modal = document.getElementById('conflict-modal');
   const detail = document.getElementById('conflict-detail');
   const diff = document.getElementById('conflict-diff');
-  const cancel = document.getElementById('conflict-cancel');
+  const cancelButton = document.getElementById('conflict-cancel');
   const copy = document.getElementById('conflict-copy');
   let pending = null;
 
@@ -28,26 +28,26 @@ window.SunsetSaveConflict = (() => {
     copy.textContent = '复制草稿';
     window.SunsetDialogs.open(modal);
     diff.scrollTop = 0;
-    cancel.focus();
+    cancelButton.focus();
     return new Promise((resolve) => { pending = { resolve, draft }; });
   }
 
+  function cancel() {
+    finish('cancel');
+  }
+
   copy.addEventListener('click', async () => {
+    const current = pending;
+    if (!current) return;
     try {
-      await window.sunset.copyText(pending.draft);
-      copy.textContent = '已复制';
+      await window.sunset.copyText(current.draft);
+      if (pending === current) copy.textContent = '已复制';
     } catch {
-      copy.textContent = '复制失败，请重试';
+      if (pending === current) copy.textContent = '复制失败，请重试';
     }
   });
   document.getElementById('conflict-disk').addEventListener('click', () => finish('disk'));
   document.getElementById('conflict-local').addEventListener('click', () => finish('local'));
-  cancel.addEventListener('click', () => finish('cancel'));
-  modal.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      finish('cancel');
-    }
-  });
-  return { choose };
+  cancelButton.addEventListener('click', cancel);
+  return { choose, getElement: () => modal, cancel };
 })();

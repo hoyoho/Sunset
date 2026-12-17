@@ -263,7 +263,8 @@ function mergeMarkdown(base, local, disk) {
     previous = edit;
   }
   for (; cursor < original.length; cursor++) merged.push(original[cursor]);
-  return merged.join(disk.includes('\r\n') ? '\r\n' : '\n');
+  const newlineSource = disk.includes('\n') ? disk : base;
+  return merged.join(newlineSource.includes('\r\n') ? '\r\n' : '\n');
 }
 
 module.exports = { diffLines, mergeMarkdown };
