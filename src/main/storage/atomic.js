@@ -2,9 +2,10 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
 
-async function renameWithRetry(temp, target) {
+async function renameWithRetry(temp, target, beforeReplace) {
   const maxAttempts = 5;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (beforeReplace) await beforeReplace();
     try {
       await fs.rename(temp, target);
       return;
@@ -22,7 +23,7 @@ async function renameWithRetry(temp, target) {
   }
 }
 
-async function writeFileAtomic(target, content) {
+async function writeFileAtomic(target, content, beforeReplace) {
   const isBuffer = Buffer.isBuffer(content);
   if (typeof target !== 'string' || (!isBuffer && typeof content !== 'string')) {
     throw new Error('参数无效');
@@ -55,7 +56,7 @@ async function writeFileAtomic(target, content) {
     if (existingMode !== null) {
       await fs.chmod(temp, existingMode).catch(() => {});
     }
-    await renameWithRetry(temp, target);
+    await renameWithRetry(temp, target, beforeReplace);
   } catch (error) {
     if (handle) {
       try {

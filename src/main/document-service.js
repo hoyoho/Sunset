@@ -170,14 +170,17 @@ function createDocumentService(getRootDir, options = {}) {
       return files.saveComments(root, filePath, comments);
     },
 
-    writeMarkdown: async (rootDir, filePath, content) => {
+    writeMarkdown: async (rootDir, filePath, content, baseContent, requireExactBase = false) => {
       const root = rootOf(rootDir);
       const folder = folderOfFile(root, filePath);
       // GUI 源码模式（人用）；MCP 的 write_source 仍只认 writeSource。
       const caps = requireCapability(root, folder, 'guiSourceEdit');
-      // 源码保存跳过状态校验；MCP 写入仍按状态限制。
+      if (baseContent !== undefined && typeof baseContent !== 'string') {
+        throw new Error('缺少编辑前的文档内容，请重新打开文档');
+      }
       return files.writeMarkdownContent(root, filePath, content, {
-        ignoreStatus: true,
+        baseContent,
+        requireExactBase,
         requireNoComments: caps.editMode === 'structured',
       });
     },
@@ -290,8 +293,14 @@ function createDocumentService(getRootDir, options = {}) {
     getDocumentState: (rootDir, folderPath) =>
       files.getDocumentState(rootOf(rootDir), folderPath),
 
-    setDocumentState: async (rootDir, folderPath, status) => {
+    setDocumentState: async (rootDir, folderPath, status, expectedFile) => {
       const root = rootOf(rootDir);
+      if (expectedFile) {
+        const { versions } = await files.scanFolder(root, folderPath);
+        if (!versions[0] || !samePath(versions[0].filePath, expectedFile)) {
+          throw new Error('已有更新版本，请切换到最新快照后再操作');
+        }
+      }
       const currentStatus = await getFolderStatus(root, folderPath);
       const caps = getCapabilities(root, folderPath, currentStatus);
       if (!caps.state || caps.state.canSetStatus !== true) {
@@ -302,7 +311,7 @@ function createDocumentService(getRootDir, options = {}) {
         throw new Error('当前目录不支持该状态');
       }
       if (!canTransitionStatus(currentStatus, status)) {
-        throw new Error('状态只能向更高优先级切换，如需编辑请先迭代');
+        throw new Error('请按编辑、评审、基线的顺序切换状态，如需修改请迭代新版本');
       }
       return files.setDocumentState(root, folderPath, status);
     },

@@ -5,6 +5,7 @@ const { resolveMarkdownPath, assertRealPathWithinRoot } = require('./paths');
 const { writeFileAtomic } = require('./atomic');
 const { scanFolder, documentFolderOfFile } = require('./versions');
 const { getTypeForFolderPath } = require('../document-types');
+const { diffLines, mergeMarkdown } = require('../diff');
 
 async function assertWritableLatest(rootDir, target, options = {}) {
   const raw = (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
@@ -36,12 +37,11 @@ async function assertWritableLatest(rootDir, target, options = {}) {
     });
   }
 
-  // GUI 源码模式允许在任意状态下保存；MCP 写入不传 ignoreStatus，仍受状态约束。
-  if (type.versioned !== false && options.ignoreStatus !== true) {
+  if (type.versioned !== false) {
     const stored = await database.getDocumentStatus(rootDir, folder);
     const status = stored || type.statuses?.initial || 'baseline';
     if (status !== 'editable') {
-      throw Object.assign(new Error('当前状态不可编辑'), {
+      throw Object.assign(new Error('当前状态不可编辑，请迭代新版本后修改'), {
         code: 'DOCUMENT_READ_ONLY', recovery: { tool: 'get_info', status },
       });
     }
@@ -55,10 +55,28 @@ async function writeMarkdownContent(rootDir, filePath, content, options = {}) {
 
   const target = resolveMarkdownPath(rootDir, filePath);
   await assertRealPathWithinRoot(rootDir, target);
-  await assertWritableLatest(rootDir, target, options);
+  const { raw } = await assertWritableLatest(rootDir, target, options);
+  const fileName = path.basename(target);
+  const { baseContent } = options;
+  let next = content;
+  if (baseContent !== undefined && baseContent !== raw && content !== raw) {
+    next = options.requireExactBase ? null : mergeMarkdown(baseContent, content, raw);
+    if (next === null) {
+      return {
+        fileName, conflict: true, diskContent: raw,
+        diff: diffLines(raw, content, { context: 2 }).unified,
+      };
+    }
+  }
 
-  await writeFileAtomic(target, content);
-  return { fileName: path.basename(target) };
+  if (next !== raw) {
+    await writeFileAtomic(target, next, async () => {
+      // 写队列串行化了 GUI 与 MCP，另在原子替换前检查外部编辑器的写入。
+      const latest = (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
+      if (latest !== raw) throw new Error('磁盘内容再次变化，草稿已保留，请重新保存');
+    });
+  }
+  return next === content ? { fileName } : { fileName, merged: true, content: next };
 }
 
 async function readMarkdownText(rootDir, filePath) {

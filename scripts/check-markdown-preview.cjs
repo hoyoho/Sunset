@@ -31,8 +31,9 @@ function inspectPreview() {
   };
 }
 
+// Windows 下隐藏窗口可能暂停合成帧，后续读取布局本身也会触发重排。
 const waitFrames = () =>
-  'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))';
+  'new Promise(resolve => { setTimeout(resolve, 150); requestAnimationFrame(() => requestAnimationFrame(resolve)); })';
 
 function inspectPanelWidthPreset(expectedMaxWidth) {
   const root = document.querySelector('#markdown');
@@ -98,9 +99,20 @@ function inspectNestedSubmenu() {
 }
 
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 1440, height: 900 });
+  const win = new BrowserWindow({
+    show: false, width: 1440, height: 900,
+    webPreferences: { offscreen: true, backgroundThrottling: false },
+  });
   await win.loadFile(path.join(__dirname, '../src/renderer/index.html'));
   const run = (script) => win.webContents.executeJavaScript(script);
+  async function resize(width) {
+    win.setContentSize(width, 900);
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await run(waitFrames());
+      if (await run('innerWidth') === width) return;
+    }
+    assert.equal(await run('innerWidth'), width, '渲染器视口未完成缩放');
+  }
 
   // 1. Markdown 预览响应式表格 / Mermaid / KaTeX 验证（1440 / 1024 / 800）
   await run(
@@ -110,8 +122,7 @@ app.whenReady().then(async () => {
   );
   const results = [];
   for (const width of [1440, 1024, 800]) {
-    win.setContentSize(width, 900);
-    await run(waitFrames());
+    await resize(width);
     results.push(await run('(' + inspectPreview.toString() + ')()'));
   }
   console.table(results);
@@ -128,7 +139,7 @@ app.whenReady().then(async () => {
   }
 
   // 2. 1800px 宽窗口验证：隐藏评论栏并收窄侧栏后，面板宽度 4 档在 Markdown 预览下真实递进
-  win.setContentSize(1800, 900);
+  await resize(1800);
   await run(`
     document.documentElement.style.setProperty('--sidebar-width', '200px');
     document.body.classList.add('no-comments');
@@ -222,5 +233,6 @@ app.whenReady().then(async () => {
   assert.equal(menuInfo.optionCount, 4);
   assert.equal(menuInfo.shortcutCount, 0);
 
+  console.log('Markdown、只读日志和菜单布局验证通过');
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

@@ -25,6 +25,14 @@
   let savingSource = false;
   let outlineRefreshTimer = null;
   let unsavedResolver = null;
+  const notice = document.getElementById('edit-notice');
+  const noticeText = document.getElementById('edit-notice-text');
+
+  function warnExternalChange(message = '磁盘内容已更新。保存时会合并不同位置的修改，冲突时请核对差异。') {
+    if (!isDirty()) return;
+    noticeText.textContent = message;
+    notice.hidden = false;
+  }
 
   function isStructuredFieldDoc() {
     return deps.getCurrentCapabilities()?.editMode === 'structured';
@@ -121,6 +129,7 @@
   function updateSourceDirty() {
     if (!deps?.sourceDirtyEl) return;
     const dirty = isDirty();
+    if (!dirty) notice.hidden = true;
     deps.sourceDirtyEl.hidden = !dirty;
     deps.sourceDirtyEl.title = dirty ? '点击保存修改 (Ctrl+S)' : '';
   }
@@ -153,33 +162,54 @@
 
   async function save() {
     const snapshot = deps.getCurrentSnapshot();
-    if (!isEditing() || !snapshot) return true;
+    if (!isDirty() || !snapshot) return true;
     if (savingSource) return false;
 
     const editor = activeEditor;
     const root = deps.getRootDirectory();
-    const content = editorDirty ? editor.getValue() : deps.getCurrentSource();
+    const content = editor.getValue();
+    const stillCurrent = () =>
+      deps.getCurrentSnapshot() === snapshot && deps.getRootDirectory() === root &&
+      activeEditor === editor;
 
     savingSource = true;
     try {
-      await window.sunset.writeMarkdown(root, snapshot.filePath, content);
-      // 不重建编辑器：保持光标、滚动位置和撤销历史
-      if (deps.getCurrentSnapshot() === snapshot && deps.getRootDirectory() === root) {
-        deps.setCurrentSource(content);
-        const latestEditorValue =
-          activeEditor === editor ? editor.getValue() : null;
-        if (latestEditorValue === null || latestEditorValue === content) {
-          draftSource = content;
-          editorDirty = false;
-          if (activeEditor === editor) editor?.markClean?.();
-        } else {
-          draftSource = latestEditorValue;
-          editorDirty = latestEditorValue !== deps.getCurrentSource();
+      const write = (base, exact = false) =>
+        window.sunset.writeMarkdown(root, snapshot.filePath, content, base, exact);
+      let result = await write(deps.getCurrentSource());
+      while (result.conflict) {
+        if (!stillCurrent() || editor.getValue() !== content) return false;
+        warnExternalChange('有重叠修改，草稿尚未写入。再次保存可查看两份内容的差异。');
+        const choice = await window.SunsetSaveConflict.choose(result, content);
+        if (choice === 'cancel' || !stillCurrent() || editor.getValue() !== content) return false;
+        if (choice === 'disk') {
+          const latest = await window.sunset.readMarkdown(root, snapshot.filePath);
+          if (!stillCurrent() || editor.getValue() !== content) return false;
+          result = { reloaded: true, content: latest.content };
+          break;
         }
-        updateSourceDirty();
-        deps.renderOutline();
+        // 只允许覆盖用户刚才看到的磁盘版本。再次变化时需重新核对。
+        result = await write(result.diskContent, true);
       }
-      deps.showToast('已保存');
+      if (!stillCurrent()) return false;
+      const saved = result.content ?? content;
+      if (editor.getValue() !== content) {
+        // 保存期间继续输入时保留新草稿，不能把未显示的合并结果当作草稿基准。
+        if (saved === content) deps.setCurrentSource(saved);
+        editorDirty = true;
+        updateSourceDirty();
+        deps.showToast('已保存上一次修改，当前仍有未保存内容');
+        return false;
+      }
+      if (saved !== content) editor.setValue(saved);
+      deps.setCurrentSource(saved);
+      draftSource = saved;
+      editorDirty = false;
+      editor.markClean?.();
+      updateSourceDirty();
+      deps.renderOutline();
+      window.SunsetSearchPanel?.refreshIfOpen();
+      deps.showToast(result.reloaded ? '已载入磁盘版本' : result.merged ? '已合并外部修改并保存' : '已保存');
       return true;
     } catch (error) {
       deps.showToast(`保存失败：${deps.errorText(error)}`);
@@ -279,7 +309,7 @@
     if (!desiredKind && activeEditor) {
       if (isDirty()) {
         updateEditControls();
-        deps.showToast('文档状态或权限已变更，当前存在未保存修改，请先保存或放弃后刷新');
+        warnExternalChange('文档已转为只读。请先复制草稿，再切换文档或迭代新版本。');
         return;
       }
       leave();
@@ -321,6 +351,7 @@
 
   // 切换文档 / 快照 / 目录 / 关窗前的守门：返回 false 表示用户取消了这次动作。
   async function confirmLeaveEditing(options) {
+    if (savingSource) return false;
     if (!isEditing()) return true;
 
     if (!isDirty()) {
@@ -383,6 +414,15 @@
 
   function init(options) {
     deps = options;
+    document.getElementById('draft-copy').addEventListener('click', async () => {
+      if (!isDirty()) return;
+      try {
+        await window.sunset.copyText(activeEditor.getValue());
+        deps.showToast('已复制草稿');
+      } catch (error) {
+        deps.showToast('复制失败：' + deps.errorText(error));
+      }
+    });
     deps.sourceDirtyEl?.addEventListener('click', () => {
       if (isDirty()) save();
     });
@@ -401,6 +441,8 @@
     getLiveSource: () => (isDirty() ? activeEditor.getValue() : deps.getCurrentSource()),
     isEditing,
     isDirty,
+    isSaving: () => savingSource,
+    warnExternalChange,
     canReplaceSource,
     mount,
     destroy,

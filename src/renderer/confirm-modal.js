@@ -18,6 +18,8 @@
     activeItem = item;
     if (titleEl) titleEl.textContent = item.title || DEFAULT_TITLE;
     if (okEl) okEl.textContent = item.okLabel || DEFAULT_OK_LABEL;
+    okEl.classList.toggle('primary', Boolean(item.primary));
+    okEl.classList.toggle('danger', !item.primary);
     if (messageEl) messageEl.textContent = item.message || '';
     if (detailEl) detailEl.textContent = item.detail || '';
 
@@ -84,6 +86,7 @@
     return new Promise((resolve) => {
       enqueue({
         kind: 'promise',
+        primary: options.primary === true,
         title: options.title || DEFAULT_TITLE,
         okLabel: options.okLabel || DEFAULT_OK_LABEL,
         message: options.message || '',

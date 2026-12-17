@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="vendor/katex/katex.min.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
+  <body class="no-comments">
     <div class="shell">
       <nav class="menubar" id="menubar">
         <div class="menu">
@@ -48,6 +48,20 @@
             <button class="menu-item" type="button" data-action="replace">
               <span>替换</span>
               <span class="menu-shortcut">Ctrl+H</span>
+            </button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-trigger" type="button">视图</button>
+          <div class="menu-dropdown">
+            <button class="menu-item" type="button" data-action="toggle-sidebar">
+              <span>切换侧栏</span><span class="menu-shortcut">Ctrl+Shift+B</span>
+            </button>
+            <button class="menu-item" type="button" data-action="toggle-comments">
+              <span>切换评论栏</span><span class="menu-shortcut">Ctrl+Shift+Y</span>
+            </button>
+            <button class="menu-item" type="button" data-action="toggle-focus">
+              <span>专注模式</span><span class="menu-shortcut">F8</span>
             </button>
           </div>
         </div>
@@ -245,12 +259,14 @@
 
       <main class="preview" id="preview">
         <section class="doc-pane">
-          <header class="doc-toolbar">
+          <header class="doc-toolbar" hidden>
+            <button class="toolbar-toggle" id="show-sidebar" type="button" title="显示侧栏 (Ctrl+Shift+B)">侧栏</button>
             <label class="toolbar-label" id="snapshot-label" for="snapshot-select">快照</label>
             <select class="snapshot-select" id="snapshot-select"></select>
             <button class="source-dirty" id="source-dirty" type="button" hidden>未保存</button>
+            <span class="status-label" id="doc-status" hidden></span>
             <div class="toolbar-actions">
-              <select class="status-select" id="doc-status" hidden></select>
+              <button class="toolbar-toggle status-next" id="status-next" type="button" hidden></button>
               <button
                 class="toolbar-toggle disabled"
                 id="iterate-button"
@@ -259,12 +275,17 @@
                 disabled
                 hidden
               >
-                迭代
+                迭代新版本
               </button>
               <button class="toolbar-toggle" id="diff-toggle" type="button" hidden>对比</button>
               <button class="toolbar-toggle" id="source-toggle" type="button">源码</button>
+              <button class="toolbar-toggle" type="button" id="comment-toggle" aria-controls="comment-pane" aria-expanded="false" hidden>评论</button>
             </div>
           </header>
+          <div class="edit-notice" id="edit-notice" role="status" hidden>
+            <span id="edit-notice-text"></span>
+            <button class="toolbar-toggle" type="button" id="draft-copy">复制草稿</button>
+          </div>
           <div class="wysiwyg-toolbar" id="wysiwyg-toolbar" hidden>
             <div class="wysiwyg-toolbar-group">
               <button class="wysiwyg-btn" type="button" data-cmd="h1" title="一级标题">H1</button>
@@ -404,7 +425,7 @@
           aria-orientation="vertical"
         ></div>
 
-        <aside class="comment-pane">
+        <aside class="comment-pane" id="comment-pane">
           <header class="comment-header">
             <span>评论</span>
             <span class="comment-count" id="comment-count">0</span>
@@ -413,6 +434,21 @@
           </aside>
         </main>
       </div>
+    </div>
+
+    <div class="modal-backdrop" id="conflict-modal" hidden>
+      <section class="modal conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title" aria-describedby="conflict-detail">
+        <h2 class="modal-title" id="conflict-title">修改有冲突，尚未保存</h2>
+        <p class="modal-hint" id="conflict-detail"></p>
+        <div class="conflict-legend"><span>− 磁盘版本</span><span>+ 我的草稿</span></div>
+        <pre id="conflict-diff" tabindex="0" aria-label="磁盘与草稿的差异"></pre>
+        <div class="modal-actions">
+          <button class="btn" id="conflict-copy" type="button">复制草稿</button>
+          <button class="btn" id="conflict-disk" type="button">放弃草稿，载入磁盘版本</button>
+          <button class="btn danger" id="conflict-local" type="button">用草稿覆盖全文</button>
+          <button class="btn primary" id="conflict-cancel" type="button">继续编辑</button>
+        </div>
+      </section>
     </div>
 
     <div class="modal-backdrop" id="new-file-modal" hidden>
@@ -658,6 +694,7 @@
     <script src="dialogs.js"></script>
     <script src="confirm-modal.js"></script>
     <script src="tree-view.js"></script>
+    <script src="save-conflict.js"></script>
     <script src="editor-controller.js"></script>
     <script src="records.js"></script>
     <script src="search.js"></script>
@@ -671,6 +708,7 @@
     <script src="memory-panel.js"></script>
     <script src="media-viewer.js"></script>
     <script src="request-guard.js"></script>
+    <script src="workspace-home.js"></script>
     <script src="shell-chrome.js"></script>
     <script src="file-dialogs.js"></script>
     <script src="doc-interactions.js"></script>

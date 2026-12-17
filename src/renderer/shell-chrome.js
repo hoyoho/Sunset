@@ -47,17 +47,23 @@
     let dragging = false;
     const root = document.documentElement;
     const defaultWidth = parseFloat(getComputedStyle(root).getPropertyValue(property));
-    function setWidth(requested) {
+    const key = 'sunset' + property;
+    function setWidth(requested, persist = true) {
       const width = Math.min(Math.max(requested, SIDE_PANE_MIN_WIDTH), SIDE_PANE_MAX_WIDTH);
       root.style.setProperty(property, `${width}px`);
       splitter.setAttribute('aria-valuenow', String(width));
+      if (persist) {
+        try { localStorage.setItem(key, String(width)); } catch { /* 仅在当前窗口生效 */ }
+      }
     }
     splitter.tabIndex = 0;
     splitter.title = `${label}：拖动或按左右键调整，双击恢复默认宽度`;
     splitter.setAttribute('aria-label', label);
     splitter.setAttribute('aria-valuemin', SIDE_PANE_MIN_WIDTH);
     splitter.setAttribute('aria-valuemax', SIDE_PANE_MAX_WIDTH);
-    setWidth(defaultWidth);
+    let savedWidth;
+    try { savedWidth = Number(localStorage.getItem(key)); } catch { /* 使用默认宽度 */ }
+    setWidth(Number.isFinite(savedWidth) && savedWidth > 0 ? savedWidth : defaultWidth, false);
     splitter.addEventListener('dblclick', () => setWidth(defaultWidth));
     splitter.addEventListener('keydown', (event) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(event.key)) return;
@@ -75,16 +81,36 @@
 
     splitter.addEventListener('pointermove', (event) => {
       if (!dragging) return;
-      setWidth(fromRight ? window.innerWidth - event.clientX : event.clientX);
+      setWidth(fromRight ? window.innerWidth - event.clientX : event.clientX, false);
     });
 
     const stopDragging = () => {
+      if (dragging) setWidth(Number(splitter.getAttribute('aria-valuenow')));
       dragging = false;
       splitter.classList.remove('dragging');
     };
 
     splitter.addEventListener('pointerup', stopDragging);
     splitter.addEventListener('pointercancel', stopDragging);
+  }
+
+  function toggleView(action) {
+    if (action === 'toggle-focus') {
+      if (!deps.getCurrentSnapshot()) return;
+      const focused = document.body.classList.toggle('focus-mode');
+      if (focused) showToast('已进入专注模式，按 F8 退出');
+    } else {
+      document.body.classList.remove('focus-mode');
+      if (action === 'toggle-sidebar') {
+        if (window.matchMedia('(max-width: 960px)').matches && !document.body.classList.contains('no-comments')) {
+          deps.onToggleComments();
+          document.body.classList.remove('sidebar-closed');
+        } else {
+          document.body.classList.toggle('sidebar-closed');
+        }
+      }
+      if (action === 'toggle-comments') deps.onToggleComments();
+    }
   }
 
   function hideAboutModal() {
@@ -137,6 +163,7 @@
 
     enableSplitterDrag(splitterEl, '--sidebar-width', false, '文件侧栏宽度');
     enableSplitterDrag(commentSplitterEl, '--comment-width', true, '评论栏宽度');
+    document.getElementById('show-sidebar').addEventListener('click', () => toggleView('toggle-sidebar'));
 
     if (menubarEl) {
       for (const trigger of menubarEl.querySelectorAll('.menu-trigger')) {
@@ -173,6 +200,8 @@
           window.SunsetMarkdownView?.toggleRenderSetting(item.dataset.render);
         } else if (item.dataset.width) {
           window.SunsetMarkdownView?.setContentWidth(item.dataset.width);
+        } else if (item.dataset.action?.startsWith('toggle-')) {
+          toggleView(item.dataset.action);
         } else if (item.dataset.action === 'open-directory') {
           deps?.onOpenDirectory?.();
         } else if (item.dataset.action === 'init-directory') {
@@ -249,6 +278,16 @@
 
       const withModifier = event.ctrlKey || event.metaKey;
       const editorCtrl = deps?.getEditorCtrl?.();
+      if (event.key === 'F8' && !withModifier && !event.altKey) {
+        event.preventDefault();
+        toggleView('toggle-focus');
+        return;
+      }
+      if (withModifier && event.shiftKey && !event.altKey && ['b', 'y'].includes(event.key.toLowerCase())) {
+        event.preventDefault();
+        toggleView(event.key.toLowerCase() === 'b' ? 'toggle-sidebar' : 'toggle-comments');
+        return;
+      }
 
       if (withModifier && !event.altKey && event.key.toLowerCase() === 's') {
         if (editorCtrl?.isEditing()) {

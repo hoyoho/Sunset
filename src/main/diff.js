@@ -227,4 +227,43 @@ function diffLines(oldText, newText, options = {}) {
   };
 }
 
-module.exports = { diffLines };
+// 用共同的原文行号定位两个版本的改动。插入只占一个间隙，不移动后续改动的坐标。
+function lineEdits(base, text) {
+  return diffLines(base, text, { context: 0 }).hunks.map((hunk) => {
+    const start = hunk.oldLines ? hunk.oldStart - 1 : hunk.oldStart;
+    return {
+      start,
+      end: start + hunk.oldLines,
+      lines: hunk.lines.filter((line) => line.type === 'add').map((line) => line.text),
+    };
+  });
+}
+
+// 相同修改只采纳一次。遇到重叠的替换、删除或同一点的不同插入时交给用户决定。
+function mergeMarkdown(base, local, disk) {
+  if (base === disk || local === disk) return local;
+  if (base === local) return disk;
+
+  const edits = [...lineEdits(base, local), ...lineEdits(base, disk)]
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const original = normalizeLines(base);
+  const merged = [];
+  let cursor = 0;
+  let previous = null;
+  for (const edit of edits) {
+    if (previous && edit.start === previous.start && edit.end === previous.end) {
+      if (edit.lines.length === previous.lines.length &&
+          edit.lines.every((line, i) => line === previous.lines[i])) continue;
+      return null;
+    }
+    if (edit.start < cursor) return null;
+    for (; cursor < edit.start; cursor++) merged.push(original[cursor]);
+    for (const line of edit.lines) merged.push(line);
+    cursor = edit.end;
+    previous = edit;
+  }
+  for (; cursor < original.length; cursor++) merged.push(original[cursor]);
+  return merged.join(disk.includes('\r\n') ? '\r\n' : '\n');
+}
+
+module.exports = { diffLines, mergeMarkdown };

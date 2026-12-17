@@ -6,6 +6,11 @@ const sidebarTabEls = document.querySelectorAll('.sidebar-tab');
 const snapshotSelect = document.getElementById('snapshot-select');
 const snapshotLabelEl = document.getElementById('snapshot-label');
 const docStatusEl = document.getElementById('doc-status');
+const statusNextEl = document.getElementById('status-next');
+const commentToggleEl = document.getElementById('comment-toggle');
+const docToolbar = document.querySelector('.doc-toolbar');
+let changingStatus = false;
+let commentOverride = null;
 const iterateButtonEl = document.getElementById('iterate-button');
 const sourceToggleEl = document.getElementById('source-toggle');
 const sourceDirtyEl = document.getElementById('source-dirty');
@@ -261,6 +266,11 @@ function renderMarkdown() {
     ? (canEditSourceNow() ? 'source' : null)
     : (canEditWysiwygNow() ? 'wysiwyg' : null);
 
+  if (!desiredEditorKind && editorCtrl.isDirty()) {
+    editorCtrl.warnExternalChange('文档已转为只读。请先复制草稿，再切换文档或迭代新版本。');
+    return;
+  }
+
   if (desiredEditorKind) {
     const active = editorCtrl.getActiveEditor();
     if (active && active.kind === desiredEditorKind) {
@@ -423,12 +433,6 @@ const STATUS_LABELS = {
   stale: '已陈旧',
 };
 
-const STATUS_RANK = {
-  editable: 1,
-  review: 2,
-  baseline: 3,
-};
-
 function statusLabel(status) {
   return STATUS_LABELS[status] || status;
 }
@@ -453,12 +457,28 @@ function canModifyCommentNow() {
   );
 }
 
+function updateCommentPane() {
+  const supported = Boolean(currentSnapshot && currentCapabilities?.capabilities?.comment);
+  const count = window.SunsetCommentsPanel?.getComments().length || 0;
+  const open = supported && (commentOverride ?? (currentDocStatus === 'review' || count > 0));
+  document.body.classList.toggle('no-comments', !open);
+  commentToggleEl.hidden = !supported;
+  commentToggleEl.textContent = count ? '评论 ' + count : '评论';
+  commentToggleEl.title = (open ? '收起' : '展开') + '评论栏 (Ctrl+Shift+Y)';
+  commentToggleEl.setAttribute('aria-expanded', String(open));
+}
+
+function toggleComments() {
+  if (commentToggleEl.hidden) return;
+  commentOverride = document.body.classList.contains('no-comments');
+  updateCommentPane();
+}
+
+commentToggleEl.addEventListener('click', toggleComments);
+
 function applyCapabilitiesUi({ syncEditor = true } = {}) {
   renderStatusOptions(currentDocStatus);
-
-  const noComments = currentCapabilities?.capabilities?.comment === false;
-  document.body.classList.toggle('no-comments', noComments);
-
+  updateCommentPane();
   const versioned = currentCapabilities
     ? currentCapabilities.versioned !== false
     : true;
@@ -522,71 +542,39 @@ function updateWriteAvailability() {
   const isNonVersioned = currentCapabilities?.versioned === false;
   const iterateButtons = document.querySelectorAll('[data-action="iterate"]');
   for (const iterate of iterateButtons) {
-    iterate.hidden = isNonVersioned;
+    iterate.hidden = isNonVersioned || (iterate === iterateButtonEl && !canIterate);
     iterate.disabled = !canIterate;
     iterate.classList.toggle('disabled', !canIterate);
   }
 }
 
 function renderStatusOptions(status) {
-  if (!status) {
-    docStatusEl.hidden = true;
-    docStatusEl.replaceChildren();
-    return;
-  }
-
-  if (status === 'stale') {
-    docStatusEl.hidden = false;
-    docStatusEl.replaceChildren(new Option('已陈旧', 'stale'));
-    docStatusEl.disabled = true;
-    return;
-  }
-
-  const allowed = currentCapabilities?.statuses?.allowed;
-  if (Array.isArray(allowed) && allowed.length === 0) {
-    docStatusEl.hidden = true;
-    docStatusEl.replaceChildren();
-    return;
-  }
-
-  const rank = STATUS_RANK[status] || 0;
-  const list = (
-    Array.isArray(allowed) && allowed.length > 0
-      ? allowed
-      : ['editable', 'review', 'baseline']
-  )
-    .filter((value) => (STATUS_RANK[value] || 0) >= rank)
-    .sort((a, b) => (STATUS_RANK[a] || 0) - (STATUS_RANK[b] || 0));
-
-  docStatusEl.hidden = false;
-  docStatusEl.replaceChildren();
-  for (const value of list) {
-    docStatusEl.append(new Option(statusLabel(value), value));
-  }
-  docStatusEl.disabled = list.length <= 1;
-  docStatusEl.value = status;
+  docToolbar.hidden = !currentSnapshot;
+  const visible = Boolean(currentSnapshot && status && currentCapabilities?.versioned);
+  docStatusEl.hidden = !visible;
+  const suffix = status === 'review' ? ' · 正文只读' : status !== 'editable' ? ' · 只读' : '';
+  docStatusEl.textContent = visible ? statusLabel(status) + suffix : '';
+  const state = currentCapabilities?.state;
+  const next = state?.status === status ? state.nextStatus : null;
+  statusNextEl.hidden = !visible || !next;
+  statusNextEl.disabled = changingStatus;
+  statusNextEl.textContent = next === 'review' ? '提交评审' : '确认基线';
+  statusNextEl.title = next === 'review'
+    ? '提交后正文锁定，可添加行级评论'
+    : '确认后锁定正文和评论，需迭代新版本才能修改';
 }
 
 function updateStatusSelect(status) {
+  if (status !== currentDocStatus) {
+    commentOverride = null;
+    if (status === 'review') document.body.classList.remove('focus-mode');
+  }
   currentDocStatus = status || null;
   renderStatusOptions(currentDocStatus);
-
-  if (status !== 'review') {
-    window.SunsetCommentsPanel?.hidePopover();
-  }
-
-  // 只有切到旧快照（stale）时强制退出编辑，因为写入只允许最大版本。
-  if (status === 'stale' && editorCtrl.isEditing()) {
-    if (editorCtrl.isDirty()) {
-      showToast('已切换到旧版本，未保存的修改已丢弃');
-    }
-    editorCtrl.leave();
-    renderMarkdown();
-  }
-
+  if (status !== 'review') window.SunsetCommentsPanel?.hidePopover();
   updateWriteAvailability();
   editorCtrl.updateEditControls();
-  refreshCapabilities();
+  return refreshCapabilities();
 }
 
 async function refreshVersionStatus() {
@@ -615,49 +603,50 @@ async function refreshVersionStatus() {
     }
   }
 
-  if (snapshot === currentSnapshot) updateStatusSelect(status);
+  if (snapshot === currentSnapshot) await updateStatusSelect(status);
 }
 
-docStatusEl.addEventListener('change', async () => {
-  if (!rootDirectory || !selectedFolder) return;
-
+statusNextEl.addEventListener('click', async () => {
+  const status = currentCapabilities?.state?.nextStatus;
+  if (!status || changingStatus || !currentSnapshot || !selectedFolder || !rootDirectory) return;
   const targetRoot = rootDirectory;
-  const targetFolder = selectedFolder;
-  const status = docStatusEl.value;
-  if (!['editable', 'baseline', 'review'].includes(status)) return;
-
-  // 若正在编辑且有未保存修改时切换为非编辑态，先确认保存或放弃
-  if (editorCtrl.isDirty() && status !== 'editable') {
-    const ok = await editorCtrl.confirmLeaveEditing({
+  const targetFolder = selectedFolder.path;
+  const snapshot = currentSnapshot;
+  const isCurrent = () => rootDirectory === targetRoot &&
+    selectedFolder?.path === targetFolder && currentSnapshot === snapshot;
+  changingStatus = true;
+  statusNextEl.disabled = true;
+  try {
+    const review = status === 'review';
+    if (!(await confirmModal.confirm({
+      title: review ? '提交评审' : '确认基线',
+      primary: true,
+      message: '「' + snapshot.fileName + '」将进入' + statusLabel(status) + '状态。',
+      detail: review
+        ? '正文将锁定，可在原文上右键添加评论。再次编辑需迭代新版本。'
+        : '正文和评论将锁定。后续修改需迭代新版本。',
+      okLabel: review ? '提交评审' : '确认基线',
+    })) || !isCurrent()) return;
+    if (editorCtrl.isDirty() && !(await editorCtrl.confirmLeaveEditing({
       detail: '切换状态前需要保存或放弃当前修改。',
       saveLabel: '保存并切换',
-    });
-    if (!ok) {
-      docStatusEl.value = currentDocStatus || 'editable';
-      return;
+    }))) return;
+    if (!isCurrent()) return;
+    const result = await window.sunset.setDocumentState(targetRoot, targetFolder, status, snapshot.filePath);
+    if (!isCurrent()) return;
+    await updateStatusSelect(result.status);
+    if (isCurrent()) {
+      renderMarkdown();
+      showToast('已切换为' + statusLabel(result.status) + '状态');
     }
-  }
-  if (rootDirectory !== targetRoot || selectedFolder?.path !== targetFolder.path) {
-    return;
-  }
-
-  try {
-    const result = await window.sunset.setDocumentState(
-      targetRoot,
-      targetFolder.path,
-      status
-    );
-    if (rootDirectory !== targetRoot || selectedFolder?.path !== targetFolder.path) {
-      return;
-    }
-    updateStatusSelect(result.status);
-    showToast(`已切换为${statusLabel(result.status)}状态`);
   } catch (error) {
-    if (rootDirectory !== targetRoot || selectedFolder?.path !== targetFolder.path) {
-      return;
-    }
-    showToast(`切换状态失败：${errorText(error)}`);
+    if (!isCurrent()) return;
+    showToast('切换状态失败：' + errorText(error));
     await refreshVersionStatus();
+    if (isCurrent() && !editorCtrl.isDirty()) renderMarkdown();
+  } finally {
+    changingStatus = false;
+    statusNextEl.disabled = false;
   }
 });
 
@@ -670,6 +659,7 @@ function isRawLogDocument() {
 // 基础编辑能力判断（与源码/预览无关）：类型允许 + 最新版本 + 无评论锁。
 function hasBaseEditPermission() {
   if (!currentSnapshot || isRawLogDocument()) return false;
+  if (currentDocStatus !== 'editable') return false;
 
   const caps = currentCapabilities?.capabilities || {};
   // guiSourceEdit 由主进程按文档类型算好：自由文本看 writeSource，
@@ -690,20 +680,15 @@ function hasBaseEditPermission() {
   );
 }
 
-// 源码模式允许编辑（保留原逻辑：不受编辑/评审/基线状态限制，仅受版本与评论锁限制）
+// 源码和所见即所得共用编辑状态、最新版本与评论锁校验。
 function canEditSourceNow() {
   return hasBaseEditPermission();
 }
 
-// 预览态自动进入 WYSIWYG：所有允许 GUI 编辑且处于 editable 状态的文档（含自由文本与非版本化结构化文档如项目记忆/代码提交/问题跟踪）均自动开启。
-// review / baseline / stale 或存在评论锁、或版本化结构化文档自动保持只读带行号视图。
 function canEditWysiwygNow() {
-  if (!hasBaseEditPermission()) return false;
-  return currentDocStatus === 'editable';
+  return hasBaseEditPermission();
 }
 
-// 关闭窗口的唯一入口：标题栏 ✕、菜单「退出」、Alt+F4 / 任务栏关闭都走这里。
-// 渲染进程是唯一知道未保存状态的地方，主进程只负责拦住 OS 发起的关闭。
 async function requestAppClose() {
   const canClose = await editorCtrl.confirmLeaveEditing({
     detail: '保存后关闭窗口，或放弃本次修改。',
@@ -873,6 +858,9 @@ async function loadSnapshot(snapshot) {
     ]);
     if (!isCurrent()) return;
 
+    if (currentSnapshot?.filePath !== snapshot.filePath || currentDocStatus !== meta.status) {
+      commentOverride = null;
+    }
     currentSnapshot = snapshot;
     currentSource =
       typeof result?.content === 'string' ? result.content : '';
@@ -943,15 +931,11 @@ async function loadFolder(node) {
     renderSnapshotOptions(versions);
 
     if (versions.length === 0) {
-      updateStatusSelect(null);
-      editorCtrl.updateEditControls();
-      const hasChildren = node.children && node.children.length > 0;
-      showDocMessage(
-        hasChildren ? '请选择子文件夹' : '未找到可预览的文件'
-      );
+      await updateStatusSelect(null);
+      if (!isCurrent()) return;
+      showFolderPrompt(node);
       return;
     }
-
     await loadSnapshot(versions[0]);
   } catch (error) {
     if (!isCurrent()) return;
@@ -975,7 +959,13 @@ function onFolderClick(node) {
   selectFolderNode(node, { toggle: true });
 }
 
-function resetPreview(title, hint) {
+function showFolderPrompt(node) {
+  showDocMessage('');
+  window.SunsetWorkspaceHome.folder(markdownEl, node, currentCapabilities, showNewFileDialog);
+}
+
+function resetPreview() {
+  document.body.classList.remove('focus-mode', 'sidebar-closed');
   folderLoadGuard.invalidate();
   snapshotLoadGuard.invalidate();
   window.SunsetDiffView?.setActive(false);
@@ -984,7 +974,11 @@ function resetPreview(title, hint) {
   documentVersions = [];
   updateStatusSelect(null);
   renderSnapshotOptions([]);
-  showDocMessage(title, hint);
+  showDocMessage('');
+  window.SunsetWorkspaceHome.render(markdownEl, rootDirectory, treeView.getNodes(), {
+    open: openDirectory, init: initDirectory, create: showNewFileDialog,
+    memory: () => setSidebarView('memory'),
+  });
   window.SunsetCommentsPanel?.renderComments();
   renderOutline();
 }
@@ -993,6 +987,16 @@ async function refreshAfterFilesystemChange() {
   if (!rootDirectory || !selectedFolder) return;
   if (editorCtrl.isDirty()) {
     refreshRenderedAssets();
+    const snapshot = currentSnapshot;
+    if (!snapshot || editorCtrl.isSaving()) return;
+    try {
+      const disk = await window.sunset.readMarkdown(rootDirectory, snapshot.filePath);
+      if (snapshot === currentSnapshot && disk.content !== currentSource && hasBaseEditPermission()) {
+        editorCtrl.warnExternalChange();
+      }
+    } catch {
+      if (snapshot === currentSnapshot) editorCtrl.warnExternalChange('暂时无法读取文件，请先复制草稿。');
+    }
     return;
   }
 
@@ -1003,7 +1007,7 @@ async function refreshAfterFilesystemChange() {
   const node = treeView.findNodeByPath(targetFolderPath);
   if (!node) {
     selectedFolder = null;
-    resetPreview('请选择左侧文件夹');
+    resetPreview();
     reportViewContext();
     return;
   }
@@ -1033,14 +1037,10 @@ async function refreshAfterFilesystemChange() {
     currentSnapshot = null;
     currentSource = '';
     window.SunsetCommentsPanel?.hidePopover();
-    updateStatusSelect(null);
-    editorCtrl.updateEditControls();
-    window.SunsetCommentsPanel?.renderComments();
+    await updateStatusSelect(null);
+    if (!isCurrent() || selectedFolder?.path !== targetFolderPath) return;
     renderOutline();
-    const hasChildren = node.children && node.children.length > 0;
-    showDocMessage(
-      hasChildren ? '请选择子文件夹' : '未找到可预览的文件'
-    );
+    showFolderPrompt(node);
     return;
   }
 
@@ -1107,8 +1107,12 @@ async function handleWorkspaceChanged(payload) {
       selectedFolder &&
       !treeView.findNodeByPath(selectedFolder.path)
     ) {
+      if (editorCtrl.isDirty()) {
+        editorCtrl.warnExternalChange('文档已被移除。请先复制草稿，再切换文档。');
+        return;
+      }
       selectedFolder = null;
-      resetPreview('请选择左侧文件夹');
+      resetPreview();
       reportViewContext();
     }
     return;
@@ -1125,6 +1129,18 @@ async function handleWorkspaceChanged(payload) {
 
   if (payload.category !== category) return;
   if (payload.document && payload.document !== document) return;
+
+  if (payload.kind === 'iterate') {
+    const snapshot = currentSnapshot;
+    const scan = await window.sunset.scanFolder(rootDirectory, selectedFolder.path);
+    if (snapshot && currentSnapshot === snapshot && scan.versions?.length) {
+      documentVersions = scan.versions;
+      renderSnapshotOptions(documentVersions);
+      snapshotSelect.value = snapshot.version;
+      await refreshVersionStatus();
+    }
+    return;
+  }
 
   if (payload.kind === 'asset') {
     if (
@@ -1167,7 +1183,7 @@ async function handleWorkspaceChanged(payload) {
           }
           showToast('收到外部新评论，当前文档存在未保存修改');
         } else {
-          showToast('外部已更新当前文档，请先保存或放弃本地修改后刷新');
+          editorCtrl.warnExternalChange();
         }
         return;
       }
@@ -1185,45 +1201,15 @@ iterateButtonEl.addEventListener('click', () => {
   iterateDocument();
 });
 
-sourceToggleEl.addEventListener('click', async () => {
-  if (isRawLogDocument()) return;
-  window.SunsetDiffView?.setActive(false);
-
-  if (showSource) {
-    // 源码 → 预览：如果预览态也支持 WYSIWYG，直接同步草稿无缝互切；
-    // 否则（如基线/评审/结构化文档的只读预览）先保存源码再退出编辑。
-    if (editorCtrl.getActiveEditor()?.kind === 'source') {
-      if (canEditWysiwygNow()) {
-        editorCtrl.captureDraftForToggle();
-        showSource = false;
-      } else {
-        if (editorCtrl.isDirty()) {
-          const ok = await editorCtrl.confirmLeaveEditing({
-            detail: '当前文档为只读预览态，切回预览前请选择保存或放弃本次源码修改。',
-            saveLabel: '保存并切回',
-          });
-          if (!ok) {
-            editorCtrl.updateEditControls();
-            return;
-          }
-        } else {
-          editorCtrl.leave();
-        }
-        showSource = false;
-      }
-    } else {
-      showSource = false;
-    }
-  } else {
-    // 预览/WYSIWYG → 源码：若当前在 WYSIWYG 编辑中，同步草稿到 CodeMirror 6
-    if (editorCtrl.getActiveEditor()?.kind === 'wysiwyg' && canEditSourceNow()) {
-      editorCtrl.captureDraftForToggle();
-      showSource = true;
-    } else {
-      showSource = true;
-    }
+sourceToggleEl.addEventListener('click', () => {
+  if (!currentSnapshot || isRawLogDocument() || editorCtrl.isSaving()) return;
+  if (editorCtrl.isDirty() && !hasBaseEditPermission()) {
+    editorCtrl.warnExternalChange('文档已转为只读。请先复制草稿，再切换文档或迭代新版本。');
+    return;
   }
-
+  window.SunsetDiffView?.setActive(false);
+  if (editorCtrl.isEditing()) editorCtrl.captureDraftForToggle();
+  showSource = !showSource;
   window.SunsetCommentsPanel?.hidePopover();
   renderMarkdown();
   editorCtrl.updateEditControls();
@@ -1266,19 +1252,20 @@ snapshotSelect.addEventListener('change', () => {
     });
 });
 
-async function openDirectory() {
+async function openDirectory(recentDir) {
   if (!window.sunset) return;
-  const dirPath = await window.sunset.openDirectory();
+  const dirPath = recentDir ? await window.sunset.openRecent(recentDir) : await window.sunset.openDirectory();
   if (!dirPath) return;
   if (!(await editorCtrl.confirmLeaveEditing())) return;
 
   rootDirectory = dirPath;
+  setSidebarView('files');
   selectedFolder = null;
   treeView.resetExpanded();
   window.SunsetCommentsPanel?.clearComments();
   await treeView.refresh();
   window.SunsetMemoryPanel?.refreshIfVisible();
-  resetPreview('请选择左侧文件夹');
+  resetPreview();
   updateDirectoryStatus();
   reportViewContext();
 }
@@ -1296,7 +1283,7 @@ async function closeDirectory() {
   window.SunsetCommentsPanel?.clearComments();
   window.SunsetCommentsPanel?.hidePopover();
 
-  resetPreview('未打开目录', '请通过「文件 → 打开目录」选择根目录');
+  resetPreview();
   editorCtrl.updateEditControls();
   await treeView.refresh();
   window.SunsetMemoryPanel?.refreshIfVisible();
@@ -1325,7 +1312,7 @@ function updateDirectoryStatus() {
   }
 }
 
-async function initDirectory() {
+async function initDirectory(sample = false) {
   if (!window.sunset) return;
   if (!(await editorCtrl.confirmLeaveEditing())) return;
 
@@ -1345,30 +1332,36 @@ async function initDirectory() {
       };
     }
   } else {
-    result = await window.sunset.initDirectory(initialFolders);
+    result = await window.sunset.initDirectory(initialFolders, sample);
   }
 
   if (!result) return;
+  if (result.error) {
+    showToast('初始化失败：' + result.error);
+    if (currentSnapshot) renderMarkdown();
+    return;
+  }
 
   rootDirectory = result.dir;
+  setSidebarView('files');
   selectedFolder = null;
   treeView.resetExpanded();
   editorCtrl.leave();
   window.SunsetCommentsPanel?.clearComments();
   window.SunsetCommentsPanel?.hidePopover();
 
-  if (result.error) {
-    showToast(`初始化失败：${result.error}`);
-  } else {
-    showToast(
-      `已初始化目录：新建 ${result.created.length} 个文件夹，已存在 ${result.existed.length} 个`
-    );
-  }
-
   await treeView.refresh();
-  resetPreview('请选择左侧文件夹');
+  resetPreview();
   updateDirectoryStatus();
   reportViewContext();
+  const example = result.examplePath && treeView.findNodeByPath(result.examplePath);
+  if (example) {
+    treeView.expandPathTo(example.path);
+    await selectFolderNode(example);
+    showToast('已创建独立的示例工程');
+  } else {
+    showToast('初始化完成，新增 ' + result.created.length + ' 个分类，保留 ' + result.existed.length + ' 个已有分类');
+  }
 }
 
 async function iterateDocument() {
@@ -1443,7 +1436,7 @@ async function restoreViewContext(context) {
   treeView.resetExpanded();
 
   await treeView.refresh();
-  resetPreview('请选择左侧文件夹');
+  resetPreview();
 
   if (!context.folderPath) {
     reportViewContext();
@@ -1504,7 +1497,7 @@ async function bootstrap() {
         if (launchDirectory) {
           rootDirectory = launchDirectory;
           await treeView.refresh();
-          resetPreview('请选择左侧文件夹');
+          resetPreview();
           reportViewContext();
           restored = true;
         }
@@ -1516,7 +1509,7 @@ async function bootstrap() {
 
   if (!restored) {
     treeView.render();
-    resetPreview('尚未打开目录');
+    resetPreview();
   }
 
   updateDirectoryStatus();
@@ -1659,7 +1652,10 @@ if (window.SunsetCommentsPanel) {
     canAddCommentNow,
     canModifyCommentNow,
     commentBlockedMessage,
-    updateEditControls: () => editorCtrl.updateEditControls(),
+    updateEditControls: () => {
+      updateCommentPane();
+      editorCtrl.updateEditControls();
+    },
     showToast,
     errorText,
   });
@@ -1714,6 +1710,7 @@ if (window.SunsetMemoryPanel && memoryPanelEl) {
 
 shellChrome.init({
   onOpenDirectory: openDirectory,
+  onToggleComments: toggleComments,
   onInitDirectory: initDirectory,
   onCloseDirectory: closeDirectory,
   onNewFile: () => showNewFileDialog(),

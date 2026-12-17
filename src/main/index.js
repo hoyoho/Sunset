@@ -36,6 +36,7 @@ const { createWorkspaceCleanup } = require('./workspace-cleanup');
 const logger = require('./logger');
 
 let viewContext = null;
+let recentRoots = [];
 let viewContextPath = null;
 let viewContextWrite = Promise.resolve();
 let workspaceWatcher = null;
@@ -189,7 +190,13 @@ function normalizeViewContext(data) {
 async function loadViewContext(filePath) {
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    return normalizeViewContext(JSON.parse(raw));
+    const saved = JSON.parse(raw);
+    const recent = Array.isArray(saved?.recentRoots) ? saved.recentRoots : [];
+    recentRoots = [...new Set([saved?.rootDir, ...recent])]
+      .filter((dir) => typeof dir === 'string' && path.isAbsolute(dir)).slice(0, 5);
+    const context = normalizeViewContext(saved);
+    if (!context || !(await fs.stat(context.rootDir).catch(() => null))?.isDirectory()) return null;
+    return context;
   } catch {
     return null;
   }
@@ -386,6 +393,14 @@ if (!gotSingleInstanceLock) {
   });
 
   ipcMain.handle('app:last-view-context', () => viewContext);
+  ipcMain.handle('app:recent-directories', () => recentRoots);
+  ipcMain.handle('app:open-recent', async (_event, dir) => {
+    if (!recentRoots.includes(dir)) throw new Error('请通过「打开工程」重新选择目录');
+    const stat = await fs.stat(dir).catch(() => null);
+    if (!stat?.isDirectory()) throw new Error('工程目录不可用，请检查路径或重新选择');
+    trustRoot(dir);
+    return dir;
+  });
 
   ipcMain.on('app:update-view-context', (_event, context) => {
     const prevRoot = viewContext?.rootDir;
@@ -424,7 +439,10 @@ if (!gotSingleInstanceLock) {
 
     startWorkspaceWatcher(nextRoot);
     workspaceCleanup.schedule(nextRoot);
-    const data = JSON.stringify(viewContext, null, 2);
+    if (nextRoot && recentRoots[0] !== nextRoot) {
+      recentRoots = [nextRoot, ...recentRoots.filter((dir) => rootKey(dir) !== rootKey(nextRoot))].slice(0, 5);
+    }
+    const data = JSON.stringify({ ...viewContext, recentRoots }, null, 2);
     viewContextWrite = viewContextWrite
       .catch(() => {})
       .then(() => writeFileAtomic(viewContextPath, data))
@@ -524,23 +542,33 @@ if (!gotSingleInstanceLock) {
     return result.filePaths[0];
   });
 
-  ipcMain.handle('dialog:init-directory', async (event, folderNames) => {
+  ipcMain.handle('dialog:init-directory', async (event, folderNames, sample) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const result = await dialog.showOpenDialog(win, {
-      title: '初始化目录',
+      title: sample ? '选择示例工程的存放位置（将在此创建新目录）' : '选择要初始化的工程目录',
       properties: ['openDirectory', 'createDirectory'],
     });
     if (result.canceled || result.filePaths.length === 0) return null;
 
-    trustRoot(result.filePaths[0]);
+    let dir = result.filePaths[0];
     try {
-      return await documents.initializeFolders(
-        result.filePaths[0],
-        folderNames
-      );
+      if (sample) dir = await fs.mkdtemp(path.join(dir, 'Sunset-示例-'));
+      trustRoot(dir);
+      const initialized = await documents.initializeFolders(dir, sample ? documents.getInitialFolders() : folderNames);
+      if (!sample) return initialized;
+      const example = await documents.createMarkdown(dir, path.join(dir, '04_架构设计'), '支付网关设计');
+      await documents.writeMarkdown(dir, example.filePath, [
+        '# 支付网关设计', '', '## 接口约束', '',
+        '请求超时为 3000ms。失败时记录请求编号，便于追踪问题。', '',
+        '## 体验一次评审', '',
+        '1. 修改上方的超时值，按 Ctrl+S 保存。',
+        '2. 点击「提交评审」，在正文上右键添加评论。',
+        '3. 点击「迭代新版本」，修改正文并保存，再点「对比」查看差异。', '',
+      ].join('\n'), '');
+      return { ...initialized, examplePath: example.folderPath };
     } catch (error) {
       return {
-        dir: result.filePaths[0],
+        dir,
         created: [],
         existed: [],
         error: error.message,
@@ -606,9 +634,10 @@ if (!gotSingleInstanceLock) {
     documents.saveComments(assertTrustedRoot(rootDir), filePath, comments)
   );
 
-  ipcMain.handle('fs:write-markdown', (_event, rootDir, filePath, content) =>
-    documents.writeMarkdown(assertTrustedRoot(rootDir), filePath, content)
-  );
+  ipcMain.handle('fs:write-markdown', (_event, rootDir, filePath, content, baseContent, exact) => {
+    if (typeof baseContent !== 'string') throw new Error('缺少编辑前的文档内容，请重新打开文档');
+    return documents.writeMarkdown(assertTrustedRoot(rootDir), filePath, content, baseContent, exact === true);
+  });
 
   ipcMain.handle('fs:save-asset', (_event, rootDir, filePath, args) =>
     documents.saveAssetByFile(assertTrustedRoot(rootDir), filePath, args)
@@ -622,8 +651,8 @@ if (!gotSingleInstanceLock) {
     documents.getDocumentState(assertTrustedRoot(rootDir), folderPath)
   );
 
-  ipcMain.handle('fs:set-document-state', (_event, rootDir, folderPath, status) =>
-    documents.setDocumentState(assertTrustedRoot(rootDir), folderPath, status)
+  ipcMain.handle('fs:set-document-state', (_event, rootDir, folderPath, status, expectedFile) =>
+    documents.setDocumentState(assertTrustedRoot(rootDir), folderPath, status, expectedFile)
   );
 
   ipcMain.handle('memory:list', (_event, rootDir, filePath) =>

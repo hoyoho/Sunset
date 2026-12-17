@@ -35,6 +35,9 @@ function getStateCapabilities(type, status) {
 
   return {
     status: current,
+    nextStatus: includesStatus(rules.statusFrom, current)
+      ? STATUS_TRANSITIONS[current]?.find((next) => type.statuses.allowed.includes(next)) ?? null
+      : null,
     canCreateDocument: type.capabilities.edit && type.capabilities.createFile !== false && includesStatus(rules.createDocument, current),
     canIterate:
       Boolean(type.versioned) && includesStatus(rules.iterate, current),

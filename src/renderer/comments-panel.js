@@ -258,7 +258,7 @@
     if (comments.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'comment-empty';
-      empty.textContent = '暂无评论';
+      empty.textContent = deps?.canAddCommentNow() ? '右键点击正文即可添加评论' : '暂无评论';
       commentListEl.append(empty);
       deps?.updateEditControls();
       return;

@@ -2,8 +2,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('sunset', {
   openDirectory: () => ipcRenderer.invoke('dialog:open-directory'),
-  initDirectory: (folderNames) =>
-    ipcRenderer.invoke('dialog:init-directory', folderNames),
+  initDirectory: (folderNames, sample = false) =>
+    ipcRenderer.invoke('dialog:init-directory', folderNames, sample),
+  recentDirectories: () => ipcRenderer.invoke('app:recent-directories'),
+  openRecent: (dir) => ipcRenderer.invoke('app:open-recent', dir),
   initializeFolders: (rootDir, folders) =>
     ipcRenderer.invoke('fs:initialize-folders', rootDir, folders),
   listFolders: (rootDir) => ipcRenderer.invoke('fs:list-folders', rootDir),
@@ -21,8 +23,8 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('fs:iterate-folder', rootDir, folderPath),
   saveComments: (rootDir, filePath, comments) =>
     ipcRenderer.invoke('fs:save-comments', rootDir, filePath, comments),
-  writeMarkdown: (rootDir, filePath, content) =>
-    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content),
+  writeMarkdown: (rootDir, filePath, content, baseContent, exact = false) =>
+    ipcRenderer.invoke('fs:write-markdown', rootDir, filePath, content, baseContent, exact),
   saveAssetByFile: (rootDir, filePath, args) =>
     ipcRenderer.invoke('fs:save-asset', rootDir, filePath, args),
   deleteDirectory: (rootDir, folderPath) =>
@@ -31,8 +33,8 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('shell:open-path', rootDir, target),
   getDocumentState: (rootDir, folderPath) =>
     ipcRenderer.invoke('fs:get-document-state', rootDir, folderPath),
-  setDocumentState: (rootDir, folderPath, status) =>
-    ipcRenderer.invoke('fs:set-document-state', rootDir, folderPath, status),
+  setDocumentState: (rootDir, folderPath, status, expectedFile) =>
+    ipcRenderer.invoke('fs:set-document-state', rootDir, folderPath, status, expectedFile),
   getMcpSettings: () => ipcRenderer.invoke('mcp:get-settings'),
   saveMcpSettings: (ip, port, enabled, options) =>
     ipcRenderer.invoke('mcp:save-settings', ip, port, enabled, options),

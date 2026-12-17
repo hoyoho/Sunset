@@ -202,9 +202,11 @@ test('GUI 源码保存与 MCP 写入遵守状态、评论与最大版本约束',
       workspace.writeSource(category, document, '# MCP 评审写入\n', '0.1'),
       /状态|编辑/
     );
-    // GUI 源码模式允许在评审状态保存（无评论时）。
-    await service.writeMarkdown(ctx.root, created.filePath, '# GUI 评审保存\n');
-    assert.equal(fs.readFileSync(created.filePath, 'utf8'), '# GUI 评审保存\n');
+    await assert.rejects(
+      service.writeMarkdown(ctx.root, created.filePath, '# GUI 评审保存\n'),
+      { code: 'DOCUMENT_READ_ONLY' }
+    );
+    assert.equal(fs.readFileSync(created.filePath, 'utf8'), '# GUI 修改\n');
 
     await workspace.addComment(category, document, { line: 1, text: '评审评论' });
     await assert.rejects(
@@ -218,6 +220,69 @@ test('GUI 源码保存与 MCP 写入遵守状态、评论与最大版本约束',
       workspace.writeSource(category, document, '# 旧版本写入\n', '0.1'),
       /最大版本|评论/
     );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('桌面端和 MCP 并发编辑保留双方独立改动，冲突时不覆盖未确认的版本', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+    const name = '支付网关';
+    const { filePath } = await service.createMarkdown(ctx.root, path.join(ctx.root, category), name);
+    const base = '# 设计\n超时 3000ms\n\n记录失败日志\n';
+    await workspace.writeSource(category, name, base);
+    await workspace.patchSource(category, name, { oldString: '3000ms', newString: '5000ms' });
+    const draft = base.replace('日志', '日志和请求编号');
+    const merged = await service.writeMarkdown(ctx.root, filePath, draft, base);
+    assert.equal(merged.merged, true);
+    assert.equal(merged.content, draft.replace('3000ms', '5000ms'));
+    assert.equal(fs.readFileSync(filePath, 'utf8'), merged.content);
+
+    const local = base.replace('3000ms', '7000ms');
+    const conflict = await service.writeMarkdown(ctx.root, filePath, local, base);
+    assert.equal(conflict.conflict, true);
+    assert.equal(conflict.diskContent, merged.content);
+    assert.match(conflict.diff, /-超时 5000ms/);
+    assert.match(conflict.diff, /\+超时 7000ms/);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), merged.content);
+
+    const newer = merged.content + '调用审计\n';
+    await workspace.writeSource(category, name, newer);
+    const retry = await service.writeMarkdown(ctx.root, filePath, local, conflict.diskContent, true);
+    assert.equal(retry.conflict, true);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), newer);
+    await service.writeMarkdown(ctx.root, filePath, local, retry.diskContent, true);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), local);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('桌面状态操作仅显示下一步，基线不可写且旧快照不能推进新版本状态', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+    const category = '04_架构设计';
+    const name = '基线保护';
+    const { filePath, folderPath } = await service.createMarkdown(ctx.root, path.join(ctx.root, category), name);
+    const next = (status) => service.getCapabilities(ctx.root, folderPath, status).state.nextStatus;
+    assert.equal(next('editable'), 'review');
+    assert.equal(next('review'), 'baseline');
+    assert.equal(next('baseline'), null);
+    assert.equal(next('stale'), null);
+    await assert.rejects(service.setDocumentState(ctx.root, folderPath, 'baseline'), /评审/);
+    await service.setDocumentState(ctx.root, folderPath, 'review', filePath);
+    await service.setDocumentState(ctx.root, folderPath, 'baseline', filePath);
+    const base = fs.readFileSync(filePath, 'utf8');
+    await assert.rejects(service.writeMarkdown(ctx.root, filePath, '修改', base, true), { code: 'DOCUMENT_READ_ONLY' });
+    await assert.rejects(workspace.writeSource(category, name, '修改'), { code: 'DOCUMENT_READ_ONLY' });
+    assert.equal(fs.readFileSync(filePath, 'utf8'), base);
+    await workspace.iterateDocument(category, name);
+    await assert.rejects(service.setDocumentState(ctx.root, folderPath, 'review', filePath), /最新快照/);
+    assert.equal((await workspace.getStatus(category, name)).status, 'editable');
   } finally {
     ctx.cleanup();
   }

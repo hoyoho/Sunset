@@ -28,7 +28,7 @@
         },
       ];
       const block = mermaidSvg.closest('.md-block');
-      if (block && !editorCtrl?.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
+      if (block && !editorCtrl?.isEditing() && currentCapabilities?.state?.canAddComment) {
         actions.push({
           label: '添加评论',
           onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
@@ -73,7 +73,7 @@
         }
       }
       const block = imgEl.closest('.md-block');
-      if (block && !editorCtrl?.isEditing() && currentCapabilities?.typeId !== 'project-memory') {
+      if (block && !editorCtrl?.isEditing() && currentCapabilities?.state?.canAddComment) {
         actions.push({
           label: '添加评论',
           onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),

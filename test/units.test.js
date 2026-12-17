@@ -444,6 +444,19 @@ test('回归校验：原型属性防护、章节分页连续性、结构化条�
   assert.match(commitUpdated.content, /\| 标题 \| 新提交标题 \|/);
 });
 
+test('Markdown 三方合并覆盖增删、相邻行、空文件、重复修改与换行符', () => {
+  const { mergeMarkdown } = require('../src/main/diff');
+  const base = 'a\nb\nc\n';
+  assert.equal(mergeMarkdown(base, 'a\nc\n', 'a\nb\nC\n'), 'a\nC\n');
+  assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'a\nB\nc\n'), 'A\nB\nc\n');
+  assert.equal(mergeMarkdown(base, 'x\n' + base, base + 'y\n'), 'x\n' + base + 'y\n');
+  assert.equal(mergeMarkdown(base, 'a\nc\n', 'a\nB\nc\n'), null);
+  assert.equal(mergeMarkdown(base, 'a\nx\nb\nc\n', 'a\ny\nb\nc\n'), null);
+  assert.equal(mergeMarkdown('', '本地', '磁盘'), null);
+  assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'A\nb\nC\n'), 'A\nb\nC\n');
+  assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'a\r\nb\r\nC\r\n'), 'A\r\nb\r\nC\r\n');
+});
+
 test('text-similarity 标题归一化与相似度计算', () => {
   assert.equal(textSimilarity.normalizeComparableTitle(' Auth-Flow: v2! '), 'authflowv2');
   assert.equal(textSimilarity.titleSimilarity('Auth Flow!', 'auth-flow'), 1);
