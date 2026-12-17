@@ -206,7 +206,9 @@
     render,
     refresh,
     getNodes: () => folderNodes,
-    resetExpanded: () => {
+    reset: () => {
+      treeRefreshToken++;
+      folderNodes = [];
       expandedPaths = new Set();
     },
     expandPath: (dirPath) => {

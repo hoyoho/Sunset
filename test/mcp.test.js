@@ -492,6 +492,26 @@ test('MCP 非本机监听要求 Bearer Token 鉴权并支持重置', async (t) =
   assert.equal(freshAuth.status, 200);
 });
 
+test('MCP 自动分配端口跳过其他窗口、外部占用和受限端口，只在候选耗尽后使用系统端口', async () => {
+  const service = createMcpService({ isSiblingPort: port => port === 3928 });
+  const attempts = [];
+  let available = 3931;
+  service._start = async (ip, port) => {
+    assert.equal(ip, '127.0.0.1');
+    attempts.push(port);
+    if (port !== available) {
+      throw Object.assign(new Error('占用或受限'), { code: port === 3930 ? 'EACCES' : 'EADDRINUSE' });
+    }
+  };
+  await service._startOnAvailablePort();
+  assert.deepEqual(attempts, [3929, 3930, 3931]);
+
+  available = 0;
+  attempts.length = 0;
+  await service._startOnAvailablePort();
+  assert.deepEqual(attempts, [...Array.from({ length: 49 }, (_, i) => 3929 + i), 0]);
+});
+
 test('旧版 mcp_settings 表自动迁移 auth_token', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-migrate-'));
   const metaDir = path.join(root, '.sunset');

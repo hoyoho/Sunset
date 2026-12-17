@@ -42,6 +42,15 @@
     }
   }
 
+  async function newWindow() {
+    closeMenus();
+    try {
+      await window.sunset.windowControls.newWindow();
+    } catch (error) {
+      showToast('新建窗口失败：' + error.message);
+    }
+  }
+
   function enableSplitterDrag(splitter, property, fromRight, label) {
     if (!splitter) return;
     let dragging = false;
@@ -202,6 +211,8 @@
           window.SunsetMarkdownView?.setContentWidth(item.dataset.width);
         } else if (item.dataset.action?.startsWith('toggle-')) {
           toggleView(item.dataset.action);
+        } else if (item.dataset.action === 'new-window') {
+          newWindow();
         } else if (item.dataset.action === 'open-directory') {
           deps?.onOpenDirectory?.();
         } else if (item.dataset.action === 'init-directory') {
@@ -280,6 +291,11 @@
 
       const withModifier = event.ctrlKey || event.metaKey;
       const editorCtrl = deps?.getEditorCtrl?.();
+      if (withModifier && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'n') {
+        event.preventDefault();
+        if (!event.repeat) newWindow();
+        return;
+      }
       if (event.key === 'F8' && !withModifier && !event.altKey) {
         event.preventDefault();
         toggleView('toggle-focus');

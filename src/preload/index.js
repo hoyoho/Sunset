@@ -79,6 +79,7 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.send('app:confirm-delete-response', { id, confirmed });
   },
   windowControls: {
+    newWindow: () => ipcRenderer.invoke('window:new'),
     minimize: () => ipcRenderer.send('window:minimize'),
     toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
     // 调用方必须先确认未保存的改动，主进程收到就直接关

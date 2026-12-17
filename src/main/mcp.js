@@ -6,10 +6,12 @@ const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
 const database = require('./database');
 const { enqueueWrite } = require('./storage/write-queue');
+const { samePath } = require('./storage/paths');
 const { createToolDefinitions } = require('./mcp-tools');
 const logger = require('./logger');
 
 const DEFAULT_PORT = 3927;
+const LAST_PREFERRED_PORT = 3977;
 const SUPPORTED_PROTOCOL_VERSIONS = [
   '2024-11-05',
   '2025-03-26',
@@ -204,6 +206,8 @@ function rpcError(id, code, message) {
 class McpService {
   constructor(options = {}) {
     this.rootDir = options.rootDir ? path.resolve(options.rootDir) : null;
+    this.isSiblingPort = options.isSiblingPort;
+    this.isWorkspaceActive = options.isWorkspaceActive;
     this.settings = null;
     this.server = null;
     this.ip = null;
@@ -235,14 +239,18 @@ class McpService {
     return run;
   }
 
-  switchWorkspace(rootDir) {
-    return this.enqueue(() => this.applyWorkspace(rootDir));
+  switchWorkspace(rootDir, previousRelease) {
+    // 在服务队列里等待，避免快速切换时旧的启动请求越过后续停服请求。
+    return this.enqueue(async () => {
+      if (previousRelease) await previousRelease;
+      return this.applyWorkspace(rootDir);
+    });
   }
 
   async applyWorkspace(rootDir) {
     const next = rootDir ? path.resolve(rootDir) : null;
 
-    if (this.rootDir === next) {
+    if (this.rootDir === next || (this.rootDir && next && samePath(this.rootDir, next))) {
       // 同一工程重新打开时，若之前因目录不存在/启动失败而停止，
       // 允许在目录恢复后重试一次启动。
       if (!next) return this.getStatus();
@@ -258,12 +266,13 @@ class McpService {
       }
     }
 
+    // 先关闭旧工程的入口，再读取新工程配置。
+    await this._stop();
     this.rootDir = next;
 
     if (!next) {
       this.settings = null;
       this.error = '未打开工程目录';
-      await this._stop();
       return this.getStatus();
     }
 
@@ -295,7 +304,7 @@ class McpService {
 
       const stored = await database.getMcpSettings(this.rootDir);
       if (!stored || !stored.ip) {
-        return { ip: defaultIp(), port: DEFAULT_PORT, enabled: true, authToken: '' };
+        return { ip: defaultIp(), port: DEFAULT_PORT, enabled: true, authToken: '', autoPort: true };
       }
 
       const ip = stored.ip;
@@ -354,11 +363,34 @@ class McpService {
 
     try {
       await this._start(this.settings.ip, this.settings.port);
-    } catch {
-      // 自动启动失败（例如端口已被占用、IP 已失效）时保持关闭，
-      // 但保留用户的启用意图，失败原因由 getStatus().error 呈现。
+    } catch (error) {
+      // 只为尚未配置过端口的工程避让其他窗口。用户指定的端口冲突仍交由用户处理。
+      if (error.code === 'EADDRINUSE' && this.settings.autoPort && this.isSiblingPort?.(DEFAULT_PORT)) {
+        await this._startOnAvailablePort();
+        try {
+          const status = await this._updateSettings(defaultIp(), this.port, true);
+          return { ...status, portAssigned: true };
+        } catch (saveError) {
+          await this._stop();
+          throw saveError;
+        }
+      }
     }
     return this.getStatus();
+  }
+
+  async _startOnAvailablePort() {
+    // 直接绑定，避免检测通过后端口又被其他进程占用。
+    for (let port = DEFAULT_PORT + 1; port <= LAST_PREFERRED_PORT; port++) {
+      if (this.isSiblingPort?.(port)) continue;
+      try {
+        await this._start(defaultIp(), port);
+        return;
+      } catch (error) {
+        if (error.code !== 'EADDRINUSE' && error.code !== 'EACCES') throw error;
+      }
+    }
+    await this._start(defaultIp(), 0);
   }
 
   start(ip, port) {
@@ -375,7 +407,7 @@ class McpService {
 
     await new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
-        this.handle(req, res).catch((error) => {
+        this.handle(req, res, server).catch((error) => {
           logger.error('mcp', 'HTTP 请求处理未捕获异常', { error });
           try {
             res.writeHead(500);
@@ -554,7 +586,7 @@ class McpService {
     };
   }
 
-  async handle(req, res) {
+  async handle(req, res, server = this.server) {
     const origin = req.headers.origin;
     const localIps = detectIps().filter((ip) => ip !== '0.0.0.0');
 
@@ -657,6 +689,12 @@ class McpService {
       return;
     }
 
+    // 旧端口可能还在等待队列停服，不能让旧工程的请求落到新工程。
+    if (server !== this.server || (this.isWorkspaceActive && !this.isWorkspaceActive(this.rootDir))) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rpcError(message.id, -32000, '工程已关闭或切换，请重新连接')));
+      return;
+    }
     const response = await this.dispatch(message);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(response));

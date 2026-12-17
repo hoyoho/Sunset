@@ -970,7 +970,7 @@ function showFolderPrompt(node) {
   window.SunsetWorkspaceHome.folder(markdownEl, node, currentCapabilities, showNewFileDialog);
 }
 
-function resetPreview() {
+function resetPreview(loading = false) {
   document.body.classList.remove('focus-mode', 'sidebar-closed');
   folderLoadGuard.invalidate();
   snapshotLoadGuard.invalidate();
@@ -980,13 +980,18 @@ function resetPreview() {
   documentVersions = [];
   updateStatusSelect(null);
   renderSnapshotOptions([]);
+  if (loading) showDocMessage('正在读取工程目录…');
+  else renderWorkspaceHome();
+  window.SunsetCommentsPanel?.renderComments();
+  renderOutline();
+}
+
+function renderWorkspaceHome() {
   showDocMessage('');
   window.SunsetWorkspaceHome.render(markdownEl, rootDirectory, treeView.getNodes(), {
     open: openDirectory, init: initDirectory, create: showNewFileDialog,
     memory: () => setSidebarView('memory'),
   });
-  window.SunsetCommentsPanel?.renderComments();
-  renderOutline();
 }
 
 async function refreshAfterFilesystemChange() {
@@ -1092,6 +1097,15 @@ async function refreshAfterFilesystemChange() {
 
 async function handleWorkspaceChanged(payload) {
   if (!payload) return;
+
+  if (payload.kind === 'mcp') {
+    if (payload.rootDir === rootDirectory) {
+      showToast(payload.error
+        ? 'MCP 未启动，请在「设置 → MCP 服务」中检查：' + payload.error
+        : '已为此工程分配 ' + payload.endpoint + '，请同步更新 AI 客户端配置');
+    }
+    return;
+  }
 
   if (payload.kind === 'checkpoint') {
     window.SunsetMemoryPanel?.refreshIfVisible();
@@ -1261,18 +1275,30 @@ async function openDirectory(recentDir) {
   if (!window.sunset) return;
   const dirPath = recentDir ? await window.sunset.openRecent(recentDir) : await window.sunset.openDirectory();
   if (!dirPath) return;
-  if (!(await editorCtrl.confirmLeaveEditing())) return;
+  if (!(await editorCtrl.confirmLeaveEditing())) {
+    // 取消切换时释放刚选中的目录，其他窗口仍可打开它。
+    reportViewContext();
+    return;
+  }
 
-  rootDirectory = dirPath;
-  setSidebarView('files');
+  await showDirectory(dirPath);
+}
+
+async function showDirectory(dir) {
+  rootDirectory = dir;
   selectedFolder = null;
-  treeView.resetExpanded();
+  treeView.reset();
+  setSidebarView('files');
+  editorCtrl.leave();
   window.SunsetCommentsPanel?.clearComments();
-  await treeView.refresh();
-  window.SunsetMemoryPanel?.refreshIfVisible();
-  resetPreview();
+  window.SunsetCommentsPanel?.hidePopover();
+  resetPreview(true);
   updateDirectoryStatus();
+  // 目录扫描可能很慢，先让主进程切换 MCP、记忆和文件监听的目标。
   reportViewContext();
+  await treeView.refresh();
+  if (rootDirectory !== dir || selectedFolder) return;
+  renderWorkspaceHome();
 }
 
 async function closeDirectory() {
@@ -1281,7 +1307,7 @@ async function closeDirectory() {
 
   rootDirectory = null;
   selectedFolder = null;
-  treeView.resetExpanded();
+  treeView.reset();
   showSource = false;
   editorCtrl.leave();
   window.SunsetDiffView?.setActive(false);
@@ -1290,14 +1316,16 @@ async function closeDirectory() {
 
   resetPreview();
   editorCtrl.updateEditControls();
-  await treeView.refresh();
-  window.SunsetMemoryPanel?.refreshIfVisible();
   updateDirectoryStatus();
   reportViewContext();
+  await treeView.refresh();
+  window.SunsetMemoryPanel?.refreshIfVisible();
   showToast('已关闭目录');
 }
 
 function updateDirectoryStatus() {
+  const project = rootDirectory?.split(/[\\/]/).filter(Boolean).at(-1);
+  document.title = project ? project + ' · Sunset' : 'Sunset';
   if (rootDirectory) {
     directoryStatusEl.textContent = rootDirectory;
     directoryStatusEl.title = rootDirectory;
@@ -1347,18 +1375,8 @@ async function initDirectory(sample = false) {
     return;
   }
 
-  rootDirectory = result.dir;
-  setSidebarView('files');
-  selectedFolder = null;
-  treeView.resetExpanded();
-  editorCtrl.leave();
-  window.SunsetCommentsPanel?.clearComments();
-  window.SunsetCommentsPanel?.hidePopover();
-
-  await treeView.refresh();
-  resetPreview();
-  updateDirectoryStatus();
-  reportViewContext();
+  await showDirectory(result.dir);
+  if (rootDirectory !== result.dir || selectedFolder) return;
   const example = result.examplePath && treeView.findNodeByPath(result.examplePath);
   if (example) {
     treeView.expandPathTo(example.path);
@@ -1438,9 +1456,10 @@ async function restoreViewContext(context) {
   selectedFolder = null;
   currentSnapshot = null;
   currentSource = '';
-  treeView.resetExpanded();
+  treeView.reset();
 
   await treeView.refresh();
+  if (rootDirectory !== context.rootDir) return true;
   resetPreview();
 
   if (!context.folderPath) {
@@ -1500,10 +1519,7 @@ async function bootstrap() {
       try {
         const launchDirectory = await window.sunset.getLaunchDirectory();
         if (launchDirectory) {
-          rootDirectory = launchDirectory;
-          await treeView.refresh();
-          resetPreview();
-          reportViewContext();
+          await showDirectory(launchDirectory);
           restored = true;
         }
       } catch {
