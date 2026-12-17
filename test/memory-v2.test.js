@@ -342,6 +342,53 @@ test('audit_memory 确定性记忆体检：重复、陈旧与缺元数据检测'
 });
 
 
+test('save_memory 自动路由和文档内查重对纠错标题、相似正文判定一致', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  const route = { role: 'DEV', type: 'constraint' };
+  const original = { title: '支付网关超时阈值', content: '支付网关调用超时不得超过三秒。' };
+  const { data: first } = await ctx.call('save_memory', { ...route, ...original });
+  const target = { category: first.category, document: first.document };
+  const correction = {
+    title: '更正：支付网关超时阈值（实际 5000ms）',
+    content: '根据新约定将超时值修改为五秒。',
+  };
+
+  for (const draft of [correction, { title: '网关超时配置', content: original.content }]) {
+    const { data: global } = await ctx.call('save_memory', { ...route, ...draft });
+    assert.equal(global.status, 'similar_entries');
+    assert.equal(global.similar[0].id, first.entry.id);
+    // 显式指定目标和省略目标（仅有一篇记忆文档）均走文档内查重。
+    for (const destination of [target, {}]) {
+      const { data: local } = await ctx.call('save_memory', { ...destination, ...draft });
+      assert.equal(local.status, 'similar_entries', draft.title);
+      assert.equal(local.saved, false);
+      assert.deepEqual(local.similar, global.similar);
+    }
+  }
+  const entries = await ctx.workspace.getEntries(target.category, target.document);
+  assert.equal(entries.total, 1);
+  assert.equal(entries.entries[0].hash, first.entry.hash);
+
+  const { data: replacement } = await ctx.call('save_memory', {
+    ...target,
+    ...correction,
+    supersedes: first.entry.id,
+  });
+  assert.equal(replacement.status, 'inserted');
+  assert.equal(replacement.superseded[0].status, 'superseded');
+
+  // 强制写入仍应提示相似项，已被取代的原条目不再参与匹配。
+  const { data: forced } = await ctx.call('save_memory', {
+    ...target,
+    ...correction,
+    allowSimilar: true,
+  });
+  assert.equal(forced.saved, true);
+  assert.deepEqual(forced.similar.map((item) => item.id), [replacement.entry.id]);
+});
+
 test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
   const ctx = await createContext();
   t.after(() => ctx.cleanup());
@@ -374,6 +421,20 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
   assert.equal(dupAttempt.similar[0].id, shared.entry.id);
   assert.equal(dupAttempt.similar[0].role, 'shared');
 
+  // 验证带“更正：”前缀的纠错尝试也能命中全局查重并返回 similar 数组
+  const { data: prefixedDup } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'constraint',
+    scope: 'payment/gateway',
+    title: '更正：支付网关超时阈值（实际 5000ms）',
+    content: '更正旧结论，网关超时应放宽至 5000ms。',
+    tags: '支付,超时',
+  });
+  assert.equal(prefixedDup.status, 'similar_entries');
+  assert.equal(prefixedDup.saved, false);
+  assert.equal(prefixedDup.similar[0].id, shared.entry.id);
+  assert.match(prefixedDup.hint, /similar 字段/);
+
   // 写入带日期/进度标题且缺 tags -> 仍写入但返回质量护栏 warnings
   const { data: noisy } = await ctx.call('save_memory', {
     role: 'DEV',
@@ -385,20 +446,17 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
   assert.equal(noisy.saved, true);
   assert.ok(Array.isArray(noisy.warnings) && noisy.warnings.length >= 2);
 
-  // 验证单独作废错误记忆：无需重填 title/content，传 entryId + status="archived" 即原地作废并从默认检索排除
+  // 验证单独作废错误记忆：即使原样回传 type，changed 只包含实际变化的字段（不包含未变的 type）
   const { data: voided } = await ctx.call('save_memory', {
     entryId: noisy.entry.id,
+    type: 'workflow',
     status: 'archived',
   });
   assert.equal(voided.saved, true);
   assert.equal(voided.status, 'updated');
   assert.equal(voided.entry.title, '2026-12-13 今日进度记录');
   assert.ok(voided.changed.includes('status'));
-  const archivedSearch = await ctx.workspace.searchMemory({
-    query: '调试了接口',
-    status: 'archived',
-    recordHits: false,
-  });
+  assert.equal(voided.changed.includes('type'), false);
   const archivedDetail = await ctx.workspace.getEntries(
     voided.category,
     voided.document,
@@ -412,6 +470,48 @@ test('跨角色全局查重与写入质量护栏（warnings）', async (t) => {
   });
   assert.equal(
     afterVoidSearch.entries.some((item) => item.id === noisy.entry.id),
+    false
+  );
+
+  // 写入同 scope + 重叠 tags 但不同标题的新结论 -> 成功写入并自动提示 possibleSupersedes；随后可通过 entryId + supersedes 补标淘汰旧条目
+  const { data: relatedNew } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'payment/gateway',
+    title: '调整默认超时退避重试策略为指数退避',
+    content: '为避免支付渠道瞬时抖动导致误判失败，默认采用指数退避策略。',
+    tags: '支付,超时',
+  });
+  assert.equal(relatedNew.saved, true);
+  assert.equal(relatedNew.status, 'inserted');
+  assert.ok(Array.isArray(relatedNew.possibleSupersedes));
+  assert.ok(relatedNew.possibleSupersedes.some((item) => item.id === shared.entry.id));
+  assert.match(relatedNew.hint, /possibleSupersedes/);
+
+  const { data: retroSupersede } = await ctx.call('save_memory', {
+    entryId: relatedNew.entry.id,
+    supersedes: [shared.entry.id],
+  });
+  assert.equal(retroSupersede.saved, true);
+  assert.equal(retroSupersede.status, 'updated');
+  assert.equal(retroSupersede.superseded.length, 1);
+  assert.equal(retroSupersede.superseded[0].entryId, shared.entry.id);
+  assert.equal(retroSupersede.superseded[0].status, 'superseded');
+
+  const oldDetail = await ctx.workspace.getEntries(
+    shared.category,
+    shared.document,
+    { entryId: shared.entry.id }
+  );
+  assert.equal(oldDetail.entry.fields.status, 'superseded');
+  assert.equal(oldDetail.entry.fields.supersededBy, relatedNew.entry.id);
+
+  const afterSupersedeSearch = await ctx.workspace.searchMemory({
+    query: '支付网关超时阈值',
+    recordHits: false,
+  });
+  assert.equal(
+    afterSupersedeSearch.entries.some((item) => item.id === shared.entry.id),
     false
   );
 });

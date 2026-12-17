@@ -103,6 +103,10 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
       'workflow',
     ]);
   }
+  const saveMemoryTool = list.json.result.tools.find((tool) => tool.name === 'save_memory');
+  assert.match(saveMemoryTool.description, /similar 字段/);
+  assert.match(saveMemoryTool.description, /patch_entry/);
+  assert.match(saveMemoryTool.inputSchema.properties.allowSimilar.description, /similar 列表/);
   for (const hidden of [
     'archive_session',
     'get_status',

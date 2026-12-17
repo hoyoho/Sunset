@@ -27,6 +27,7 @@ const {
   similarEntries,
 } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
+const { enrichMemoryEntry, findSimilarMemories } = require('./memory-engine');
 const {
   enqueueWrite,
   pauseWriteTimeout,
@@ -789,25 +790,31 @@ function createWorkspaceService(getRootDir, options = {}) {
         if (Object.keys(fields).length === 0) {
           throw new Error('缺少 fields');
         }
-        similar = similarEntries(data.raw, fields.title, config, 3, {
-          excludeIds: options.excludeIds,
-          skipInactive: caps.typeId === 'project-memory',
-        });
         result = insertEntry(data.raw, fields, config);
-        if (options.checkSimilar && similar.length > 0) {
-          return {
-            saved: false,
-            status: 'similar_entries',
-            similar: similar.map((match) => {
-              const entry = findEntryView(data.raw, match.id, config);
-              return {
-                ...match,
-                hash: entry.hash,
-                preview: String(entry.fields.content ?? '').slice(0, 200),
-              };
-            }),
-            hint: '当前文档已存在相似生效记忆，尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true 强制写入。',
+        if (caps.typeId === 'project-memory') {
+          const memoryTarget = {
+            category: categoryKey(category),
+            document: safeName(document, '文档'),
           };
+          const entries = entriesView(data.raw, config).map((entry) =>
+            enrichMemoryEntry(entry, memoryTarget)
+          );
+          const matches = findSimilarMemories(entries, fields, {
+            excludeIds: options.excludeIds,
+          });
+          if (options.checkSimilar && matches.length > 0) {
+            return {
+              saved: false,
+              status: 'similar_entries',
+              similar: matches,
+              hint: '当前文档已存在相似生效记忆（见 similar 字段），尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true 强制写入。',
+            };
+          }
+          similar = matches.map(({ id, title, score }) => ({ id, title, score }));
+        } else {
+          similar = similarEntries(data.raw, fields.title, config, 3, {
+            excludeIds: options.excludeIds,
+          });
         }
       } else if (operation === 'delete') {
         if (!args.entryId) throw new Error('缺少 entryId');
@@ -872,7 +879,9 @@ function createWorkspaceService(getRootDir, options = {}) {
           ? []
           : operation === 'append'
             ? ['content']
-            : Object.keys(fields);
+            : operation === 'update'
+              ? result.changed
+              : Object.keys(fields);
 
       return {
         category: categoryKey(category),

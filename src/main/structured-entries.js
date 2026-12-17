@@ -405,15 +405,29 @@ function updateEntry(content, entryId, patch, config) {
   const { lines, entries } = parseDocument(content);
   const entry = findRawEntry(entries, entryId, config);
 
+  const beforeValues = valuesOf(entry, config);
+  const beforeTitle = sanitizeHeadingTitle(entry.title);
+
   const values = mergeValues(entry, patch, config);
   const title =
     patch && typeof patch.title === 'string' && patch.title.trim()
       ? sanitizeHeadingTitle(patch.title)
-      : sanitizeHeadingTitle(entry.title);
+      : beforeTitle;
   if (config.fields.some((field) => field.key === 'title')) {
     values.title = title;
   }
   validateFields(values, config, 'update');
+
+  const changed = [];
+  if (title !== beforeTitle) {
+    changed.push('title');
+  }
+  for (const key of Object.keys(patch || {})) {
+    if (key === 'title') continue;
+    if (markdownCell(beforeValues[key]) !== markdownCell(values[key])) {
+      changed.push(key);
+    }
+  }
 
   const block = renderEntry(
     {
@@ -439,6 +453,7 @@ function updateEntry(content, entryId, patch, config) {
       title,
       values,
     },
+    changed,
     oldRange: { startLine: entry.line, endLine: entry.endIndex },
     newRange: updated
       ? { startLine: updated.line, endLine: updated.endIndex }
@@ -508,7 +523,7 @@ function appendEntry(content, entryId, text, config, fieldKey = 'content') {
   return updateEntry(content, entryId, { [fieldKey]: next }, config);
 }
 
-// 插入前的查重安全网：标题相似度够高才返回，避免模型重复写同一条记忆。
+// 普通结构化条目只比较标题，项目记忆的标题和正文由 memory-engine 统一匹配。
 function similarEntries(content, title, config, limit = 3, options = {}) {
   const target = normalizeComparableTitle(title);
   if (!target) return [];

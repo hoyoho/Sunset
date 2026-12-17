@@ -20,7 +20,8 @@ const {
   enrichMemoryEntry,
   searchMemoryEntries,
   buildContextBrief,
-  findGlobalSimilarMemories,
+  findSimilarMemories,
+  findSupersedeCandidates,
   evaluateWriteWarnings,
   auditMemoryEntries,
 } = require('./memory-engine');
@@ -322,6 +323,8 @@ function createWorkspaceMemoryOps(ctx) {
         .map((id) => String(id ?? '').trim())
         .filter(Boolean);
 
+      let cachedEntries = null;
+
       // 全局跨角色/跨文档查重（新建条目且未传 allowSimilar 时拦截，避免多角色重复写入）
       if (
         !entryId &&
@@ -332,20 +335,16 @@ function createWorkspaceMemoryOps(ctx) {
         (hasRoleArg || hasTypeArg || autoCreate === true || checkGlobalSimilar === true)
       ) {
         const { entries: existingEntries } = await loadAllMemoryEntries();
-        const globalSimilar = findGlobalSimilarMemories(
-          existingEntries,
-          {
-            title: args.title,
-            content: args.content,
-          },
-          { excludeIds: supersedeList }
-        );
+        cachedEntries = existingEntries;
+        const globalSimilar = findSimilarMemories(existingEntries, fields, {
+          excludeIds: supersedeList,
+        });
         if (globalSimilar.length > 0) {
           return {
             saved: false,
             status: 'similar_entries',
             similar: globalSimilar,
-            hint: '全库（跨角色/跨文档）已存在相似生效记忆，尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
+            hint: '全库（跨角色/跨文档）已存在相似生效记忆（见 similar 字段），尚未写入。如为同一主题请传 entryId 原地更新或传 supersedes 取代；确认独立主题再传 allowSimilar=true。',
           };
         }
       }
@@ -459,6 +458,27 @@ function createWorkspaceMemoryOps(ctx) {
         }
       }
 
+      let possibleSupersedes = [];
+      if (
+        finalStatus === 'inserted' &&
+        (fields.status || 'active') === 'active'
+      ) {
+        const existingEntries = cachedEntries || (await loadAllMemoryEntries()).entries;
+        possibleSupersedes = findSupersedeCandidates(
+          existingEntries,
+          {
+            title: fields.title,
+            content: fields.content,
+            scope: fields.scope,
+            tags: fields.tags,
+          },
+          {
+            excludeIds: [result.entry?.id, ...supersedeList],
+            limit: 3,
+          }
+        );
+      }
+
       const warnings =
         finalStatus === 'inserted'
           ? evaluateWriteWarnings({
@@ -475,6 +495,12 @@ function createWorkspaceMemoryOps(ctx) {
         role: extractRoleFromCategory(target.category),
         ...result,
         ...(supersededResults ? { superseded: supersededResults } : {}),
+        ...(possibleSupersedes.length > 0
+          ? {
+              possibleSupersedes,
+              hint: `检测到可能相关的旧生效记忆（见 possibleSupersedes）；若本条用于更正或替代旧条目，可用 save_memory 传 entryId="${result.entry.id}" + supersedes=[旧ID] 批量标为 superseded，或传 entryId=旧ID + status="archived" 单独归档。`,
+            }
+          : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
         saved,
         status: finalStatus,

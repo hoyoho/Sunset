@@ -294,7 +294,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_memory',
       description:
-        '保存、更正或作废长期项目记忆（5 大类 enum：constraint 红线约束 / pitfall 踩坑避雷 / decision 关键决策 / fact 环境事实 / workflow 流程经验；传 role+type 自动路由或建档，省略 role 或传 shared 写共享目录；短期现场改用 save_checkpoint）。① 原地更正错误记忆：传 entryId + 新 title/content（推荐带 expectHash）；② 单独作废/撤回错误记忆：传 entryId + status="archived"（无需重填 title/content，默认检索会自动过滤）；③ 写入新结论并作废旧结论：传 supersedes 自动标旧条目为 superseded。若返回 saved=false（如 status="similar_entries"）表示尚未入库，按 hint 决定改用 entryId、supersedes 或传 allowSimilar=true 强制写入。',
+        '保存、更正或作废长期项目记忆（5 大类 enum：constraint 红线约束 / pitfall 踩坑避雷 / decision 关键决策 / fact 环境事实 / workflow 流程经验；传 role+type 自动路由或建档，省略 role 或传 shared 写共享目录；短期现场改用 save_checkpoint）。① 原地更正错误记忆：传 entryId + 新 title/content（推荐带 expectHash）；② 单独作废/撤回错误记忆：传 entryId + status="archived"（保留原文供追溯且自动从默认检索排除；物理删除需改用 patch_entry(operation="delete")，会触发人工确认）；③ 写入新结论并作废旧结论：传 supersedes（支持新建时传入，或对已有条目传 entryId + supersedes 补标）。若返回 saved=false（如 status="similar_entries"，候选列表在 similar 字段）表示尚未入库，按 hint 改用 entryId、supersedes 或传 allowSimilar=true；若写入成功但返回 possibleSupersedes，可按 hint 一键补标 supersedes。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -337,12 +337,12 @@ function createToolDefinitions(workspace) {
               { type: 'string' },
               { type: 'array', items: { type: 'string' } },
             ],
-            description: '可选，本次新结论取代的旧条目 ID（单个或数组），写入成功后自动将旧条目标为 superseded',
+            description: '可选，本次结论取代的旧条目 ID（单个或数组；新建写入或传 entryId 原地更新时均可传入），成功后自动将旧条目标为 superseded',
           },
           allowSimilar: {
             type: 'boolean',
             default: false,
-            description: '确认与 similar_entries 返回的已有条目并非重复后，置为 true 强制写入，默认 false',
+            description: '确认与 status="similar_entries" 返回的 similar 列表中的已有条目并非重复后，置为 true 强制写入，默认 false',
           },
         },
       },

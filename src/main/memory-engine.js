@@ -785,7 +785,52 @@ function extractSourceFilePaths(sourceText) {
   return paths;
 }
 
-function findGlobalSimilarMemories(entries, draft = {}, options = {}) {
+const CORRECTION_TITLE_PREFIX_PATTERN =
+  /^(?:[【\[]\s*(?:更正|修正|纠正|勘误|修订|更新|纠错|correction|corrected|fix|fixed|update|updated)\s*[】\]]\s*|(?:更正|修正|纠正|勘误|修订|更新|纠错|correction|corrected|fix|fixed|update|updated)\s*[:：\-—]+\s*|(?:更正|修正|纠正|勘误|修订|纠错)\s+)+/i;
+
+function stripCorrectionPrefix(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return '';
+  const stripped = raw.replace(CORRECTION_TITLE_PREFIX_PATTERN, '').trim();
+  return stripped || raw;
+}
+
+function isCorrectionTitle(text) {
+  return CORRECTION_TITLE_PREFIX_PATTERN.test(String(text ?? '').trim());
+}
+
+function computeMemoryTitleScore(draftTitle, entryTitle) {
+  let score = Math.max(
+    titleSimilarity(draftTitle, entryTitle),
+    titleSimilarity(stripCorrectionPrefix(draftTitle), stripCorrectionPrefix(entryTitle))
+  );
+  if (score < 0.65 && isCorrectionTitle(draftTitle)) {
+    const a = normalizeComparableTitle(stripCorrectionPrefix(draftTitle));
+    const b = normalizeComparableTitle(stripCorrectionPrefix(entryTitle));
+    if (a && b) {
+      const shorter = a.length <= b.length ? a : b;
+      const longer = a.length <= b.length ? b : a;
+      if (
+        shorter.length >= 4 &&
+        longer.includes(shorter) &&
+        shorter.length / longer.length >= 0.35
+      ) {
+        score = Math.max(score, 0.65);
+      }
+    }
+  }
+  return score;
+}
+
+function parseDraftTags(rawTags) {
+  const list = Array.isArray(rawTags)
+    ? rawTags
+    : String(rawTags ?? '').split(/[,，]/);
+  return list.map((tag) => String(tag ?? '').trim().toLowerCase()).filter(Boolean);
+}
+
+// 调用方决定候选范围（全库或当前文档），两种范围共用相同的筛选与打分规则。
+function findSimilarMemories(entries, draft = {}, options = {}) {
   const {
     excludeId = '',
     excludeIds = [],
@@ -805,18 +850,22 @@ function findGlobalSimilarMemories(entries, draft = {}, options = {}) {
   const draftContent = String(draft.content ?? '').trim();
   if (!draftTitle) return [];
 
-  const draftTokens = new Set(tokenizeQuery(`${draftTitle} ${draftContent}`));
+  const draftTokens = new Set(
+    tokenizeQuery(`${stripCorrectionPrefix(draftTitle)} ${draftContent}`)
+  );
   const matches = [];
 
   for (const entry of entries) {
     if (entry.status !== 'active') continue;
     if (excludeSet.has(entry.id)) continue;
 
-    const tScore = titleSimilarity(draftTitle, entry.title);
+    const tScore = computeMemoryTitleScore(draftTitle, entry.title);
     let score = tScore;
 
     if (score < titleThreshold && draftTokens.size >= 3) {
-      const entryTokens = new Set(tokenizeQuery(`${entry.title} ${entry.content}`));
+      const entryTokens = new Set(
+        tokenizeQuery(`${stripCorrectionPrefix(entry.title)} ${entry.content}`)
+      );
       if (entryTokens.size >= 3) {
         let overlap = 0;
         for (const tok of draftTokens) {
@@ -841,6 +890,99 @@ function findGlobalSimilarMemories(entries, draft = {}, options = {}) {
         preview: entry.preview,
       });
     }
+  }
+
+  return matches
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
+function findSupersedeCandidates(entries, draft = {}, options = {}) {
+  const { excludeIds = [], limit = 3 } = options;
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean)
+  );
+
+  const draftTitle = String(draft.title ?? '').trim();
+  const draftContent = String(draft.content ?? '').trim();
+  if (!draftTitle && !draftContent) return [];
+
+  const draftScope = normalizeScope(draft.scope);
+  const draftTags = new Set(parseDraftTags(draft.tags));
+  const draftTokens = new Set(
+    tokenizeQuery(`${stripCorrectionPrefix(draftTitle)} ${draftContent}`)
+  );
+  const correctionDraft = isCorrectionTitle(draftTitle);
+  const matches = [];
+
+  for (const entry of entries) {
+    if (entry.status !== 'active') continue;
+    if (excludeSet.has(entry.id)) continue;
+
+    const tScore = draftTitle ? computeMemoryTitleScore(draftTitle, entry.title) : 0;
+
+    let sharedTokens = 0;
+    let tokenDice = 0;
+    if (draftTokens.size >= 2) {
+      const entryTokens = new Set(
+        tokenizeQuery(`${stripCorrectionPrefix(entry.title)} ${entry.content}`)
+      );
+      if (entryTokens.size >= 2) {
+        for (const tok of draftTokens) {
+          if (entryTokens.has(tok)) sharedTokens += 1;
+        }
+        tokenDice = (2 * sharedTokens) / (draftTokens.size + entryTokens.size);
+      }
+    }
+
+    let sharedTags = 0;
+    if (draftTags.size > 0 && Array.isArray(entry.tags)) {
+      for (const tag of entry.tags) {
+        if (draftTags.has(String(tag).trim().toLowerCase())) sharedTags += 1;
+      }
+    }
+
+    const scopeMatched = draftScope
+      ? scopeMatches(entry.scope, draftScope).matched === true
+      : false;
+
+    let reason = '';
+    if (tScore >= 0.38) {
+      reason = 'similar_title';
+    } else if (correctionDraft && tScore >= 0.25 && sharedTokens >= 2) {
+      reason = 'correction_match';
+    } else if (
+      scopeMatched &&
+      (sharedTags >= 1 || (tokenDice >= 0.28 && sharedTokens >= 2))
+    ) {
+      reason = 'same_scope_and_topic';
+    } else if (tokenDice >= 0.4 && sharedTokens >= 3) {
+      reason = 'similar_content';
+    }
+
+    if (!reason) continue;
+
+    const score = Math.min(
+      1,
+      Math.max(
+        tScore,
+        tokenDice,
+        scopeMatched ? 0.35 + sharedTags * 0.12 + tokenDice * 0.5 : 0
+      )
+    );
+    matches.push({
+      id: entry.id,
+      role: entry.role,
+      category: entry.category,
+      document: entry.document,
+      title: entry.title,
+      score: Number(score.toFixed(2)),
+      reason,
+      hash: entry.hash,
+      preview: entry.preview,
+    });
   }
 
   return matches
@@ -1103,7 +1245,9 @@ module.exports = {
   enrichMemoryEntry,
   searchMemoryEntries,
   buildContextBrief,
-  findGlobalSimilarMemories,
+  stripCorrectionPrefix,
+  findSimilarMemories,
+  findSupersedeCandidates,
   evaluateWriteWarnings,
   extractSourceFilePaths,
   auditMemoryEntries,
