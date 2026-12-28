@@ -65,6 +65,8 @@ contextBridge.exposeInMainWorld('sunset', {
   getLastViewContext: () => ipcRenderer.invoke('app:last-view-context'),
   reportViewContext: (context) =>
     ipcRenderer.send('app:update-view-context', context),
+  cancelOpenDirectory: () =>
+    ipcRenderer.send('app:cancel-open-directory'),
   onWorkspaceChanged: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('app:workspace-changed', handler);

@@ -48,9 +48,19 @@ function listIpEntries() {
   return entries.sort((a, b) => a.virtual - b.virtual);
 }
 
+const DETECT_IPS_TTL_MS = 5000;
+let cachedDetectIps = null;
+let cachedDetectIpsAt = 0;
+
 function detectIps() {
+  const now = Date.now();
+  if (cachedDetectIps && now - cachedDetectIpsAt < DETECT_IPS_TTL_MS) {
+    return [...cachedDetectIps];
+  }
   const addresses = listIpEntries().map((entry) => entry.address);
-  return [...new Set(['127.0.0.1', '0.0.0.0', ...addresses])];
+  cachedDetectIps = [...new Set(['127.0.0.1', '0.0.0.0', ...addresses])];
+  cachedDetectIpsAt = now;
+  return [...cachedDetectIps];
 }
 
 function defaultIp() {
@@ -58,12 +68,21 @@ function defaultIp() {
 }
 
 function isLoopbackHost(host) {
-  const value = String(host ?? '').trim().toLowerCase();
-  if (!value) return false;
-  if (value === 'localhost' || value === '::1' || value === '[::1]') {
+  const raw = String(host ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const value = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (value === 'localhost' || value === '::1') {
     return true;
   }
-  return /^(::ffff:)?127(\.\d{1,3}){3}$/.test(value);
+  if (net.isIPv4(value) && value.startsWith('127.')) {
+    return true;
+  }
+  if (value.startsWith('::ffff:')) {
+    const rest = value.slice(7);
+    if (net.isIPv4(rest) && rest.startsWith('127.')) return true;
+    if (/^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/i.test(rest)) return true;
+  }
+  return false;
 }
 
 function isLoopbackIp(ip) {
@@ -85,9 +104,8 @@ function verifyBearerToken(authHeader, expectedToken) {
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   if (!match) return false;
 
-  const actual = Buffer.from(match[1].trim(), 'utf8');
-  const expected = Buffer.from(expectedToken, 'utf8');
-  if (actual.length !== expected.length) return false;
+  const actual = crypto.createHash('sha256').update(match[1].trim(), 'utf8').digest();
+  const expected = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
   return crypto.timingSafeEqual(actual, expected);
 }
 
@@ -98,7 +116,7 @@ function displayHostFor(ip) {
   return ip;
 }
 
-function isLocalOrigin(origin, localIps = []) {
+function isLocalOrigin(origin, localIps = [], allowedPort = null, activeIp = null) {
   if (origin === undefined || origin === null || origin === '') return true;
   if (typeof origin !== 'string') return false;
 
@@ -113,7 +131,24 @@ function isLocalOrigin(origin, localIps = []) {
     return false;
   }
 
-  const host = url.hostname.toLowerCase();
+  if (allowedPort !== null && allowedPort !== undefined) {
+    const originPort = Number(
+      url.port || (url.protocol === 'https:' ? 443 : 80)
+    );
+    if (originPort !== Number(allowedPort)) {
+      return false;
+    }
+  }
+
+  const rawHost = url.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (activeIp && activeIp !== '0.0.0.0') {
+    const bound = activeIp.toLowerCase();
+    if (isLoopbackHost(activeIp)) {
+      return host === bound || host === 'localhost';
+    }
+    return host === bound;
+  }
   if (isLoopbackHost(host)) {
     return true;
   }
@@ -121,15 +156,34 @@ function isLocalOrigin(origin, localIps = []) {
   return localIps.some((ip) => String(ip).toLowerCase() === host);
 }
 
-function isAllowedHostHeader(hostHeader, localIps = []) {
+function isAllowedHostHeader(hostHeader, localIps = [], expectedPort = null, activeIp = null) {
   if (!hostHeader || typeof hostHeader !== 'string') return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/@?#\\]/.test(trimmed)) return false;
   let parsed;
   try {
-    parsed = new URL(`http://${hostHeader.trim()}`);
+    parsed = new URL(`http://${trimmed}`);
   } catch {
     return false;
   }
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    return false;
+  }
+  if (expectedPort !== null && expectedPort !== undefined) {
+    const hostPort = Number(parsed.port || 80);
+    if (hostPort !== Number(expectedPort)) {
+      return false;
+    }
+  }
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (activeIp && activeIp !== '0.0.0.0') {
+    const bound = activeIp.toLowerCase();
+    if (isLoopbackHost(activeIp)) {
+      return host === bound || host === 'localhost';
+    }
+    return host === bound;
+  }
   if (isLoopbackHost(host)) {
     return true;
   }
@@ -150,26 +204,47 @@ function describeListenError(error, ip, port) {
   return (error && error.message) || '启动 MCP 服务失败';
 }
 
-function readBody(req) {
+const MAX_INFLIGHT_BODIES = 16;
+const BODY_READ_TIMEOUT_MS = 30_000;
+
+function readBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     let settled = false;
     let oversized = false;
+    let timer = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
 
     const finishReject = (error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(error);
     };
 
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        req.pause();
+        finishReject(
+          Object.assign(new Error('读取请求体超时'), { code: 'REQUEST_TIMEOUT' })
+        );
+      }, timeoutMs);
+    }
+
     req.on('data', (chunk) => {
-      if (oversized) return;
+      if (oversized || settled) return;
       size += chunk.length;
       if (size > 16 * 1024 * 1024) {
         oversized = true;
         chunks.length = 0;
-        req.resume();
+        req.pause();
         finishReject(
           Object.assign(new Error('请求体过大'), { code: 'PAYLOAD_TOO_LARGE' })
         );
@@ -181,6 +256,7 @@ function readBody(req) {
     req.on('end', () => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('aborted', () => {
@@ -193,6 +269,113 @@ function readBody(req) {
     });
     req.on('error', finishReject);
   });
+}
+
+function checkSchemaType(val, expectedType) {
+  const types = Array.isArray(expectedType) ? expectedType : [expectedType];
+  return types.some((t) => {
+    if (t === 'string') return typeof val === 'string';
+    if (t === 'boolean') return typeof val === 'boolean';
+    if (t === 'number') return typeof val === 'number' && Number.isFinite(val);
+    if (t === 'integer') return typeof val === 'number' && Number.isInteger(val);
+    if (t === 'array') return Array.isArray(val);
+    if (t === 'object') return val !== null && typeof val === 'object' && !Array.isArray(val);
+    return true;
+  });
+}
+
+const ALIAS_ENUM_FIELDS = new Set([
+  'save_memory:type',
+  'save_memory:status',
+  'search_memory:type',
+  'search_memory:status',
+]);
+
+function validateToolArguments(toolName, schema, args) {
+  const properties = schema?.properties;
+  if (!properties || typeof properties !== 'object') return;
+  for (const [key, propSchema] of Object.entries(properties)) {
+    if (!Object.hasOwn(args, key)) continue;
+    const val = args[key];
+    if (val === undefined) continue;
+    if (val === null) {
+      throw Object.assign(
+        new Error(`参数 ${key} 不能为 null`),
+        { code: 'INVALID_ARGUMENT' }
+      );
+    }
+    const expectedType = propSchema?.type;
+    if (expectedType && !checkSchemaType(val, expectedType)) {
+      const types = Array.isArray(expectedType) ? expectedType : [expectedType];
+      throw Object.assign(
+        new Error(`参数 ${key} 类型无效，期望 ${types.join(' 或 ')}`),
+        { code: 'INVALID_ARGUMENT' }
+      );
+    }
+    if (Array.isArray(propSchema?.oneOf)) {
+      const matchesOneOf = propSchema.oneOf.some((branch) => {
+        if (branch.type && !checkSchemaType(val, branch.type)) return false;
+        if (Array.isArray(val) && branch.items?.type) {
+          return val.every((item) => checkSchemaType(item, branch.items.type));
+        }
+        return true;
+      });
+      if (!matchesOneOf) {
+        throw Object.assign(
+          new Error(`参数 ${key} 类型无效`),
+          { code: 'INVALID_ARGUMENT' }
+        );
+      }
+    }
+    if (typeof val === 'string' && Number.isInteger(propSchema?.minLength) && val.length < propSchema.minLength) {
+      throw Object.assign(
+        new Error(`参数 ${key} 长度不能小于 ${propSchema.minLength}`),
+        { code: 'INVALID_ARGUMENT' }
+      );
+    }
+    if (typeof val === 'number') {
+      if (typeof propSchema?.minimum === 'number' && val < propSchema.minimum) {
+        throw Object.assign(
+          new Error(`参数 ${key} 不能小于 ${propSchema.minimum}`),
+          { code: 'INVALID_ARGUMENT' }
+        );
+      }
+      if (typeof propSchema?.maximum === 'number' && val > propSchema.maximum) {
+        throw Object.assign(
+          new Error(`参数 ${key} 不能大于 ${propSchema.maximum}`),
+          { code: 'INVALID_ARGUMENT' }
+        );
+      }
+    }
+    if (Array.isArray(val)) {
+      if (Number.isInteger(propSchema?.minItems) && val.length < propSchema.minItems) {
+        throw Object.assign(
+          new Error(`参数 ${key} 至少需要 ${propSchema.minItems} 项`),
+          { code: 'INVALID_ARGUMENT' }
+        );
+      }
+      if (propSchema?.items?.type) {
+        for (const item of val) {
+          if (!checkSchemaType(item, propSchema.items.type)) {
+            throw Object.assign(
+              new Error(`参数 ${key} 数组元素类型无效，期望 ${propSchema.items.type}`),
+              { code: 'INVALID_ARGUMENT' }
+            );
+          }
+        }
+      }
+    }
+    if (
+      Array.isArray(propSchema?.enum) &&
+      !ALIAS_ENUM_FIELDS.has(`${toolName}:${key}`) &&
+      !propSchema.enum.includes(val)
+    ) {
+      throw Object.assign(
+        new Error(`参数 ${key} 取值无效，允许：${propSchema.enum.join(', ')}`),
+        { code: 'INVALID_ARGUMENT' }
+      );
+    }
+  }
 }
 
 function rpcResult(id, result) {
@@ -213,6 +396,8 @@ class McpService {
     this.ip = null;
     this.port = null;
     this.error = null;
+    this.inflightBodies = 0;
+    this.inflightDispatches = 0;
     this.queue = Promise.resolve();
     this.workspace = options.workspace || null;
     const workspaceProxy = new Proxy(
@@ -307,7 +492,9 @@ class McpService {
         return { ip: defaultIp(), port: DEFAULT_PORT, enabled: true, authToken: '', autoPort: true };
       }
 
-      const ip = stored.ip;
+      const ip = net.isIPv4(String(stored.ip).trim())
+        ? String(stored.ip).trim()
+        : defaultIp();
       const port =
         Number.isInteger(stored.port) &&
         stored.port > 0 &&
@@ -317,7 +504,7 @@ class McpService {
       const enabled = stored.enabled !== false;
       let authToken = String(stored.authToken || '');
 
-      if (!isLoopbackIp(ip) && !authToken) {
+      if (!isLoopbackIp(ip) && (!authToken || !/^[0-9a-f]{32,128}$/i.test(authToken))) {
         authToken = generateAuthToken();
         await enqueueWrite(this.rootDir, () =>
           database.setMcpSettings(this.rootDir, {
@@ -359,6 +546,17 @@ class McpService {
     if (this.settings.enabled === false || this.settings.error) {
       await this._stop();
       return this.getStatus();
+    }
+
+    if (this.settings.autoPort && this.isSiblingPort?.(this.settings.port)) {
+      await this._startOnAvailablePort();
+      try {
+        const status = await this._updateSettings(defaultIp(), this.port, true);
+        return { ...status, portAssigned: true };
+      } catch (saveError) {
+        await this._stop();
+        throw saveError;
+      }
     }
 
     try {
@@ -410,13 +608,19 @@ class McpService {
         this.handle(req, res, server).catch((error) => {
           logger.error('mcp', 'HTTP 请求处理未捕获异常', { error });
           try {
-            res.writeHead(500);
-            res.end();
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(500);
+              res.end();
+            }
           } catch {
             // ignore
           }
         });
       });
+      server.headersTimeout = 15_000;
+      server.requestTimeout = 90_000;
+      server.keepAliveTimeout = 10_000;
+      server.maxConnections = 64;
 
       let listening = false;
       server.on('error', (error) => {
@@ -437,7 +641,7 @@ class McpService {
         this.error = describeListenError(error, ip, port);
       });
 
-      server.listen(port, ip, () => {
+      server.listen({ host: ip, port, exclusive: true }, () => {
         listening = true;
         const address = server.address();
         this.server = server;
@@ -523,7 +727,7 @@ class McpService {
       '';
     if (options?.regenerateToken === true) {
       authToken = generateAuthToken();
-    } else if (!isLoopbackIp(trimmedIp) && !authToken) {
+    } else if (!isLoopbackIp(trimmedIp) && !/^[0-9a-f]{32,128}$/i.test(authToken)) {
       const candidate =
         typeof options?.authToken === 'string' ? options.authToken.trim() : '';
       authToken = /^[0-9a-f]{32,128}$/i.test(candidate)
@@ -537,11 +741,11 @@ class McpService {
       enabled: enabledValue,
       authToken,
     };
-    this.settings = settings;
 
     await enqueueWrite(this.rootDir, () =>
       database.setMcpSettings(this.rootDir, settings)
     );
+    this.settings = settings;
 
     if (settings.enabled) {
       if (this.server && this.ip === settings.ip && this.port === settings.port) {
@@ -587,12 +791,31 @@ class McpService {
   }
 
   async handle(req, res, server = this.server) {
+    if (server !== this.server || (this.isWorkspaceActive && !this.isWorkspaceActive(this.rootDir))) {
+      res.writeHead(503, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify(rpcError(null, -32000, '工程已关闭或切换，请重新连接')));
+      return;
+    }
+
+    const activeIp = this.ip;
+    const activePort = this.port;
+    const activeToken = this.settings?.authToken;
     const origin = req.headers.origin;
-    const localIps = detectIps().filter((ip) => ip !== '0.0.0.0');
+    const hostOkLoopback =
+      req.headers.host && isAllowedHostHeader(req.headers.host, [], activePort, activeIp);
+    const originOkLoopback = isLocalOrigin(origin, [], activePort, activeIp);
+    const needLocalIps = !hostOkLoopback || !originOkLoopback;
+    const isNonLoopbackServer = Boolean(activeIp && !isLoopbackIp(activeIp));
+    const localIps =
+      needLocalIps && isNonLoopbackServer
+        ? detectIps().filter((ip) => ip !== '0.0.0.0')
+        : [];
+    const allowedOriginIps = isNonLoopbackServer ? localIps : [];
 
     if (
-      (req.headers.host && !isAllowedHostHeader(req.headers.host, localIps)) ||
-      !isLocalOrigin(origin, localIps)
+      !req.headers.host ||
+      (!hostOkLoopback && !isAllowedHostHeader(req.headers.host, localIps, activePort, activeIp)) ||
+      (!originOkLoopback && !isLocalOrigin(origin, allowedOriginIps, activePort, activeIp))
     ) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(
@@ -607,7 +830,7 @@ class McpService {
     }
     res.setHeader(
       'Access-Control-Allow-Methods',
-      'POST, GET, DELETE, OPTIONS'
+      'POST, OPTIONS'
     );
     res.setHeader(
       'Access-Control-Allow-Headers',
@@ -620,7 +843,14 @@ class McpService {
       return;
     }
 
-    const url = new URL(req.url, 'http://localhost');
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rpcError(null, -32600, '无效的请求路径')));
+      return;
+    }
     if (url.pathname !== '/mcp') {
       res.writeHead(404);
       res.end();
@@ -633,8 +863,18 @@ class McpService {
       return;
     }
 
-    if (this.ip && !isLoopbackIp(this.ip)) {
-      if (!verifyBearerToken(req.headers.authorization, this.settings?.authToken)) {
+    const rawContentType = String(req.headers['content-type'] || '');
+    const primaryMime = rawContentType.split(';')[0].trim().toLowerCase();
+    if (primaryMime !== 'application/json') {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify(rpcError(null, -32600, 'Content-Type 必须为 application/json'))
+      );
+      return;
+    }
+
+    if (activeIp && !isLoopbackIp(activeIp)) {
+      if (!verifyBearerToken(req.headers.authorization, activeToken)) {
         res.writeHead(401, {
           'Content-Type': 'application/json',
           'WWW-Authenticate': 'Bearer',
@@ -648,14 +888,50 @@ class McpService {
       }
     }
 
+    const declaredLength = Number(req.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > 16 * 1024 * 1024) {
+      res.writeHead(413, {
+        'Content-Type': 'application/json',
+        Connection: 'close',
+      });
+      res.end(JSON.stringify(rpcError(null, -32600, '请求体过大')));
+      res.once('finish', () => req.destroy());
+      return;
+    }
+
+    if (this.inflightBodies >= MAX_INFLIGHT_BODIES) {
+      res.writeHead(503, {
+        'Content-Type': 'application/json',
+        Connection: 'close',
+      });
+      res.end(JSON.stringify(rpcError(null, -32000, '并发请求过多，请稍后重试')));
+      return;
+    }
+
     let body;
+    this.inflightBodies += 1;
     try {
       body = await readBody(req);
     } catch (error) {
-      const status = error?.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+      if (res.writableEnded || res.destroyed) return;
+      const status =
+        error?.code === 'PAYLOAD_TOO_LARGE'
+          ? 413
+          : error?.code === 'REQUEST_TIMEOUT'
+            ? 408
+            : 400;
+      const closeHeaders =
+        status === 413 || status === 408
+          ? { 'Content-Type': 'application/json', Connection: 'close' }
+          : { 'Content-Type': 'application/json' };
+      res.writeHead(status, closeHeaders);
       res.end(JSON.stringify(rpcError(null, -32600, error.message)));
+      if (status === 413 || status === 408) {
+        res.once('finish', () => req.destroy());
+      }
       return;
+    } finally {
+      this.inflightBodies = Math.max(0, this.inflightBodies - 1);
     }
 
     let message;
@@ -689,13 +965,41 @@ class McpService {
       return;
     }
 
+    if (typeof message.id !== 'string' && typeof message.id !== 'number') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rpcError(null, -32600, '无效的 JSON-RPC id')));
+      return;
+    }
+
     // 旧端口可能还在等待队列停服，不能让旧工程的请求落到新工程。
     if (server !== this.server || (this.isWorkspaceActive && !this.isWorkspaceActive(this.rootDir))) {
       res.writeHead(503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(rpcError(message.id, -32000, '工程已关闭或切换，请重新连接')));
       return;
     }
-    const response = await this.dispatch(message);
+    if (this.inflightDispatches >= MAX_INFLIGHT_BODIES) {
+      res.writeHead(503, {
+        'Content-Type': 'application/json',
+        Connection: 'close',
+      });
+      res.end(JSON.stringify(rpcError(message.id, -32000, '并发请求过多，请稍后重试')));
+      return;
+    }
+
+    const abortController = new AbortController();
+    const onResClose = () => {
+      if (!res.writableFinished) abortController.abort();
+    };
+    res.once('close', onResClose);
+    this.inflightDispatches += 1;
+    let response;
+    try {
+      response = await this.dispatch(message, { activeIp, signal: abortController.signal });
+    } finally {
+      this.inflightDispatches = Math.max(0, this.inflightDispatches - 1);
+      res.removeListener('close', onResClose);
+    }
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(response));
   }
@@ -705,7 +1009,7 @@ class McpService {
     return {
       protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested
-        : '2025-03-26',
+        : SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.length - 1],
       capabilities: { tools: {} },
       serverInfo: { name: 'sunset-mcp', version: '1.0.0' },
       instructions: 'Sunset是一套集多角色AI记忆管理、文档管理、代码配置管理于一体的工具包。新会话冷启动或收到上下文压缩恢复提示（如 [SUNSET_MEMORY_RECOVERY]）时，先以当前角色调用 get_context_brief 恢复红线约束、踩坑记录与工作现场 checkpoint；阶段里程碑或阻塞时用 save_checkpoint 更新进度；跨任务可复用的约束/踩坑/决策/事实/流程用 save_memory（传 role 与 type 自动分目录建档）。定位未知文档用 search_project，浏览目录用 get_file_view，版本差异核对用 diff_versions，追溯覆盖与影响面分析用 check_traceability。get_info(category, document?) 可查看指定目录或最新文档的字段和 suggestedTools。写入超时先读取目标确认结果。',
@@ -726,7 +1030,7 @@ class McpService {
     return info.mcpTools.includes(name);
   }
 
-  async dispatch(message) {
+  async dispatch(message, requestContext = {}) {
     const { id, method, params } = message;
 
     try {
@@ -780,7 +1084,14 @@ class McpService {
         ) {
           throw new RpcError(-32602, 'tools/call arguments 必须是对象');
         }
-        const args = rawArgs ?? {};
+        const requiredSet = new Set(tool.inputSchema.required || []);
+        const args = {};
+        if (rawArgs) {
+          for (const [key, val] of Object.entries(rawArgs)) {
+            if (val === null && !requiredSet.has(key)) continue;
+            args[key] = val;
+          }
+        }
         try {
           const missing = (tool.inputSchema.required || []).filter((key) =>
             args[key] === undefined || args[key] === null
@@ -788,6 +1099,7 @@ class McpService {
           if (missing.length) throw Object.assign(new Error(`缺少必填参数：${missing.join('、')}`), {
             code: 'MISSING_ARGUMENT', recovery: { required: missing },
           });
+          validateToolArguments(name, tool.inputSchema, args);
           if (!this.isToolAllowed(name, args)) {
             const info = this.workspace?.getTypeInfo?.(args.category, args.document);
             let hint = '';
@@ -804,17 +1116,18 @@ class McpService {
               code: 'TOOL_NOT_ALLOWED', recovery: { tool: 'get_info', category: args.category, document: args.document },
             });
           }
+          const effectiveIp = requestContext.activeIp ?? this.ip;
           if (
             name === 'save_asset' &&
             args.sourcePath !== undefined &&
             args.sourcePath !== null &&
             String(args.sourcePath).trim() !== '' &&
-            this.ip &&
-            !isLoopbackIp(this.ip)
+            effectiveIp &&
+            !isLoopbackIp(effectiveIp)
           ) {
             throw new Error('非本机监听模式禁止使用 sourcePath，请改用 dataBase64 或 textContent');
           }
-          const result = await tool.handler(args);
+          const result = await tool.handler(args, { signal: requestContext.signal });
           if (result && Array.isArray(result.__mcpContent)) {
             return rpcResult(id, { content: result.__mcpContent });
           }
@@ -844,7 +1157,8 @@ class McpService {
 
       throw new RpcError(-32601, `未实现的方法：${method}`);
     } catch (error) {
-      return rpcError(id, error.code ?? -32603, error.message ?? '内部错误');
+      const code = Number.isInteger(error?.code) ? error.code : -32603;
+      return rpcError(id, code, error?.message ?? '内部错误');
     }
   }
 }

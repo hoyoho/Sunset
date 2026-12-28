@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const { DatabaseSync } = require('node:sqlite');
 
 const files = require('../src/main/files');
@@ -13,12 +14,24 @@ const { closeAllDatabases } = require('../src/main/database');
 const { createWorkspaceService } = require('../src/main/workspace');
 const { createMcpService } = require('../src/main/mcp');
 
-async function createContext(offset) {
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function createContext() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-mcp-'));
   await files.initializeFolders(root);
   const workspace = createWorkspaceService(() => root);
   const service = createMcpService({ rootDir: root, workspace });
-  const port = 42000 + (offset || 0) * 1000 + (process.pid % 1000);
+  const port = await getFreePort();
   return {
     root,
     workspace,
@@ -376,9 +389,15 @@ test('MCP HTTP 错误语义', async (t) => {
   });
   assert.equal(wrongMethod.status, 405);
 
+  const crossPortOrigin = await request(ctx.port, {
+    method: 'OPTIONS',
+    headers: { Origin: 'http://127.0.0.1:5173' }
+  });
+  assert.equal(crossPortOrigin.status, 403);
+
   const preflight = await request(ctx.port, {
     method: 'OPTIONS',
-    headers: { Origin: 'http://127.0.0.1' }
+    headers: { Origin: `http://127.0.0.1:${ctx.port}` }
   });
   assert.equal(preflight.status, 204);
 
@@ -436,7 +455,7 @@ test('MCP 非本机监听要求 Bearer Token 鉴权并支持重置', async (t) =
 
   const preflight = await request(ctx.port, {
     method: 'OPTIONS',
-    headers: { Origin: 'http://127.0.0.1' },
+    headers: { Origin: `http://127.0.0.1:${ctx.port}` },
   });
   assert.equal(preflight.status, 204);
   assert.match(preflight.headers['access-control-allow-headers'], /Authorization/i);
@@ -518,7 +537,7 @@ test('旧版 mcp_settings 表自动迁移 auth_token', async (t) => {
   fs.mkdirSync(metaDir, { recursive: true });
   const dbPath = path.join(metaDir, 'sunset.db');
   const legacyDb = new DatabaseSync(dbPath);
-  const port = 45000 + (process.pid % 1000);
+  const port = await getFreePort();
   legacyDb.exec(`
     CREATE TABLE mcp_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),

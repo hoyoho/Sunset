@@ -4,33 +4,39 @@ const {
   Menu,
   clipboard,
   dialog,
+  session,
   shell,
+  webContents,
 } = require('electron');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
 const { createMcpService } = require('./mcp');
 const { createDocumentService } = require('./document-service');
 const {
+  assertNotMetaPath,
   assertRealPathWithinRoot,
+  isMetaPath,
   isOutsideRoot,
   pathKey: rootKey,
+  samePath,
 } = require('./storage/paths');
+const database = require('./database');
 const {
   closeDatabase,
   closeAllDatabases,
   setEmbeddingSettings,
-} = require('./database');
+} = database;
 const {
   resolveEmbeddingConfig,
+  validateEmbeddingEndpoint,
   testEmbeddingConnection,
 } = require('./memory-semantic');
-const database = require('./database');
 const { DELETE_CONFIRM_TIMEOUT_MS } = require('./constants');
 const { cleanupTempFiles, writeFileAtomic } = require('./storage/atomic');
 const { cleanupTrash } = require('./storage/delete-protection');
-const { enqueueWrite } = require('./storage/write-queue');
+const { enqueueWrite, waitForInflightWrites } = require('./storage/write-queue');
 const { createWorkspaceCleanup } = require('./workspace-cleanup');
 const { createWorkspaceWatcher } = require('./workspace-watcher');
 const logger = require('./logger');
@@ -41,8 +47,10 @@ let viewContextWrite = Promise.resolve();
 let cleanupDone = false;
 let cleanupInProgress = false;
 
-const BLOCKED_OPEN_EXTENSIONS =
-  /\.(exe|bat|cmd|com|msi|msp|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|lnk|scr|pif|hta|reg|sh|bash|zsh|command|app|dll|cpl)$/i;
+const ALLOWED_OPEN_EXTENSIONS =
+  /\.(md|jsonl|txt|log|csv|tsv|json|yaml|yml|png|jpe?g|webp|gif|bmp|pdf|drawio|excalidraw|puml|plantuml)$/i;
+const BLOCKED_DIR_PATTERN =
+  /(?:\.(?:app|pkg|mpkg|workflow|action|scptd|bundle|framework|kext|prefpane|plugin|qlgenerator|saver|wdgt|xpc)|\.\{[0-9a-f-]{36}\})$/i;
 
 async function isDirectory(dir) {
   const stat = await fs.stat(dir).catch(() => null);
@@ -90,8 +98,81 @@ async function loadViewContext(filePath) {
 }
 
 const APP_ICON = path.join(__dirname, '..', '..', 'assets', 'app-icon.png');
-const RENDERER_INDEX_PATH = path.join(__dirname, '..', 'renderer', 'index.html');
+const RENDERER_DIR = path.resolve(__dirname, '..', 'renderer');
+const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
+const OUTLINE_SCRIPT_PATH = path.resolve(__dirname, 'outline.js');
+const RENDERER_INDEX_PATH = path.join(RENDERER_DIR, 'index.html');
 const RENDERER_INDEX_URL = pathToFileURL(RENDERER_INDEX_PATH).href;
+
+function isAllowedFileSubresource(filePath, allowedRoots) {
+  const resolved = path.resolve(filePath);
+  if (
+    samePath(resolved, OUTLINE_SCRIPT_PATH) ||
+    !isOutsideRoot(path.relative(RENDERER_DIR, resolved)) ||
+    !isOutsideRoot(path.relative(ASSETS_DIR, resolved))
+  ) {
+    return true;
+  }
+  for (const root of allowedRoots) {
+    if (!root) continue;
+    const resolvedRoot = path.resolve(root);
+    const rel = path.relative(resolvedRoot, resolved);
+    if (isOutsideRoot(rel)) continue;
+    if (isMetaPath(resolvedRoot, resolved)) continue;
+    try {
+      // 先逐段 lstat 检查，拒绝工作区内任何符号链接/联接，避免在 Windows 上经 realpathSync 触发对 UNC 目标的 SMB/NTLMv2 建连
+      const segments = rel.split(path.sep).filter(Boolean);
+      let cursor = resolvedRoot;
+      let hasSymlink = false;
+      for (const seg of segments) {
+        cursor = path.join(cursor, seg);
+        const stat = fsNative.lstatSync(cursor);
+        if (stat.isSymbolicLink()) {
+          hasSymlink = true;
+          break;
+        }
+      }
+      if (hasSymlink) continue;
+
+      const realRoot = fsNative.realpathSync(resolvedRoot);
+      const realTarget = fsNative.realpathSync(resolved);
+      if (isOutsideRoot(path.relative(realRoot, realTarget))) continue;
+      if (isMetaPath(realRoot, realTarget)) continue;
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+function installFileRequestGuard() {
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    if (!/^file:/i.test(String(details.url || ''))) {
+      callback({});
+      return;
+    }
+    try {
+      const parsed = new URL(details.url);
+      // 拦截所有带主机的 UNC/SMB file://host/... 请求（防止 Windows NTLMv2 哈希外泄）
+      if (parsed.hostname) {
+        callback({ cancel: true });
+        return;
+      }
+      const targetPath = fileURLToPath(parsed);
+      const wc =
+        typeof details.webContentsId === 'number' && details.webContentsId >= 0
+          ? webContents.fromId(details.webContentsId)
+          : null;
+      const win = wc ? BrowserWindow.fromWebContents(wc) : null;
+      const st = win ? workspaces.get(win) : null;
+      const allowedRoots = [st?.context?.rootDir, st?.openingRootDir].filter(Boolean);
+      callback({ cancel: !isAllowedFileSubresource(targetPath, allowedRoots) });
+    } catch {
+      callback({ cancel: true });
+    }
+  });
+}
 
 const confirmedCloses = new WeakSet();
 
@@ -140,12 +221,18 @@ async function stopService(service, root) {
 function releaseWorkspace(root, service) {
   const key = root ? rootKey(root) : service;
   const previous = closingWorkspaces.get(key);
-  const entry = { port: service.port ?? previous?.port };
+  const stopPromise = service ? stopService(service, root) : Promise.resolve();
+  const entry = { port: service ? (service.port ?? previous?.port) : null };
   // stop() 立即排入该窗口的服务队列。相同工程连续开关时，保留之前的释放依赖。
-  entry.done = Promise.all([previous?.done, stopService(service, root)])
-    .then(() => root && enqueueWrite(root, () => {
-      if (!ownerOf(root)) closeDatabase(root);
-    }))
+  entry.done = Promise.all([previous?.done, stopPromise])
+    .then(async () => {
+      entry.port = null;
+      if (!root) return;
+      await waitForInflightWrites(root);
+      return enqueueWrite(root, () => {
+        if (!ownerOf(root)) closeDatabase(root);
+      });
+    })
     .catch(error => logger.warn('workspace', '关闭工程数据库失败', { root, error }))
     .finally(() => {
       if (closingWorkspaces.get(key) === entry) closingWorkspaces.delete(key);
@@ -207,6 +294,8 @@ function createWindow(initialContext = null, launchDirectory = null) {
   // 渲染进程确认后会再发一次 window:close，此时该窗口已在 confirmedCloses 里。
   win.on('close', (event) => {
     if (confirmedCloses.has(win) || win.webContents.isDestroyed()) return;
+    const st = workspaces.get(win);
+    if (!st || !st.rendererReady) return;
     event.preventDefault();
     win.webContents.send('window:close-requested');
   });
@@ -222,6 +311,9 @@ function attachWorkspace(win, initialContext, launchDirectory) {
   const state = {
     context: initialContext,
     openingRoot: launchDirectory ? rootKey(launchDirectory) : null,
+    openingRootDir: launchDirectory ? path.resolve(launchDirectory) : null,
+    launchDirectoryConsumed: false,
+    rendererReady: false,
   };
   workspaces.set(win, state);
 
@@ -254,11 +346,28 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       }
     }
   }
+  state.cancelAllPendingDeleteConfirms = cancelAllPendingDeleteConfirms;
+
+  function releaseOpeningRoot() {
+    const prevDir = state.openingRootDir;
+    state.openingRoot = null;
+    state.openingRootDir = null;
+    if (prevDir && !ownerOf(prevDir)) {
+      enqueueWrite(prevDir, () => {
+        if (!ownerOf(prevDir)) closeDatabase(prevDir);
+      }).catch(() => {});
+    }
+  }
 
   const workspaceCleanup = createWorkspaceCleanup({
     cleanupTempFiles,
     cleanupTrash,
     enqueueWrite,
+    isActiveRoot: (dir) =>
+      Boolean(
+        state.context?.rootDir &&
+          rootKey(state.context.rootDir) === rootKey(dir)
+      ),
   });
 
   function prepareDirectory(dir) {
@@ -268,7 +377,12 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       focusWindow(owner);
       return null;
     }
-    state.openingRoot = rootKey(dir);
+    const nextKey = rootKey(dir);
+    if (state.openingRoot && state.openingRoot !== nextKey) {
+      releaseOpeningRoot();
+    }
+    state.openingRoot = nextKey;
+    state.openingRootDir = path.resolve(dir);
     return dir;
   }
 
@@ -280,19 +394,34 @@ function attachWorkspace(win, initialContext, launchDirectory) {
   workspaceCleanup.mark(initialContext?.rootDir);
   watcher.start(initialContext?.rootDir);
 
-  // 渲染进程崩了就别再等它确认，否则窗口永远关不掉
+  // 渲染进程崩了或加载失败就别再等它确认，否则窗口永远关不掉
   win.webContents.on('render-process-gone', () => {
     confirmedCloses.add(win);
     cancelAllPendingDeleteConfirms();
   });
 
+  win.webContents.on('did-fail-load', () => {
+    confirmedCloses.add(win);
+    cancelAllPendingDeleteConfirms();
+  });
+
   win.webContents.on('did-start-navigation', (_event, _url, isInPlace) => {
-    if (!isInPlace) cancelAllPendingDeleteConfirms();
+    if (!isInPlace) {
+      if (state.rendererReady) {
+        releaseOpeningRoot();
+      }
+      state.rendererReady = false;
+      cancelAllPendingDeleteConfirms();
+    }
   });
 
   function requestDeleteConfirmation(request = {}) {
     return new Promise((resolve) => {
-      if (win.isDestroyed()) {
+      if (
+        win.isDestroyed() ||
+        win.webContents.isDestroyed() ||
+        !state.rendererReady
+      ) {
         resolve(false);
         return;
       }
@@ -337,7 +466,6 @@ function attachWorkspace(win, initialContext, launchDirectory) {
   });
   state.mcpService = mcpService;
   let mcpReady = Promise.resolve();
-  let rendererReady = false;
   let pendingNotice = null;
 
   function switchService(root) {
@@ -360,7 +488,7 @@ function attachWorkspace(win, initialContext, launchDirectory) {
 
   function sendServiceNotice() {
     // 启动恢复时服务可能先于页面加载完成，等页面上报工程后再通知。
-    if (!rendererReady || !pendingNotice || !state.context) return;
+    if (!state.rendererReady || !pendingNotice || !state.context) return;
     onChange({ ...pendingNotice, rootDir: state.context.rootDir });
     pendingNotice = null;
   }
@@ -368,10 +496,16 @@ function attachWorkspace(win, initialContext, launchDirectory) {
   if (initialContext) switchService(initialContext.rootDir);
 
   win.on('closed', () => {
+    const danglingOpening = state.openingRootDir;
     workspaces.delete(win);
     watcher.stop();
     cancelAllPendingDeleteConfirms();
     releaseWorkspace(state.context?.rootDir, mcpService);
+    if (danglingOpening && !ownerOf(danglingOpening)) {
+      enqueueWrite(danglingOpening, () => {
+        if (!ownerOf(danglingOpening)) closeDatabase(danglingOpening);
+      }).catch(() => {});
+    }
     if (state.context && lastContext === state.context && [...workspaces.values()].some(item => item.context)) {
       saveViewContext(null);
     }
@@ -385,6 +519,10 @@ function attachWorkspace(win, initialContext, launchDirectory) {
     return prepareDirectory(dir);
   });
 
+  ipc.on('app:cancel-open-directory', () => {
+    releaseOpeningRoot();
+  });
+
   ipc.on('app:update-view-context', (_event, context) => {
     const prevRoot = state.context?.rootDir;
     const normalized = normalizeViewContext(context);
@@ -393,9 +531,14 @@ function attachWorkspace(win, initialContext, launchDirectory) {
 
     const changed = (prevRoot && rootKey(prevRoot)) !== (nextRoot && rootKey(nextRoot));
     const reopening = nextRoot && state.openingRoot === rootKey(nextRoot);
-    state.openingRoot = null;
+    if (!nextRoot) {
+      releaseOpeningRoot();
+    } else if (state.openingRoot && rootKey(nextRoot) === state.openingRoot) {
+      state.openingRoot = null;
+      state.openingRootDir = null;
+    }
     state.context = normalized;
-    rendererReady = true;
+    state.rendererReady = true;
     if (changed || reopening) {
       if (changed && prevRoot) {
         cancelAllPendingDeleteConfirms();
@@ -433,7 +576,8 @@ function attachWorkspace(win, initialContext, launchDirectory) {
     };
   });
 
-  ipc.handle('embedding:save-settings', async (_event, settings = {}) => {
+  ipc.handle('embedding:save-settings', async (_event, rawSettings) => {
+    const settings = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
     const rootDir = state.context?.rootDir;
     if (!rootDir) {
       throw new Error('请先打开工程目录，Embedding 设置会保存在当前工程的 .sunset/sunset.db 中');
@@ -444,9 +588,10 @@ function attachWorkspace(win, initialContext, launchDirectory) {
     const enabled = settings.enabled === true;
     const timeoutMs = Number(settings.timeoutMs ?? 4000);
     if (enabled) {
-      if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+      if (!endpoint) {
         throw new Error('接口地址需以 http:// 或 https:// 开头');
       }
+      validateEmbeddingEndpoint(endpoint);
       if (!model) {
         throw new Error('启用时模型名称不能为空');
       }
@@ -458,7 +603,9 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       let apiKey = String(settings.apiKey ?? '');
       if (!apiKey && !settings.clearApiKey) {
         const existing = await database.getEmbeddingSettings(rootDir);
-        if (existing?.apiKey) apiKey = existing.apiKey;
+        if (existing?.apiKey && existing.endpoint === endpoint) {
+          apiKey = existing.apiKey;
+        }
       }
       return setEmbeddingSettings(rootDir, {
         enabled,
@@ -526,6 +673,10 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       return { ...initialized, examplePath: example.folderPath };
     } catch (error) {
       state.openingRoot = null;
+      state.openingRootDir = null;
+      if (dir && !ownerOf(dir)) {
+        closeDatabase(dir);
+      }
       return {
         dir,
         created: [],
@@ -569,18 +720,27 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       throw new Error('路径无效');
     }
 
-    const resolved = path.resolve(target);
+    const resolved = path.isAbsolute(target)
+      ? path.resolve(target)
+      : path.resolve(root, target);
     if (isOutsideRoot(path.relative(root, resolved))) {
       throw new Error('只能打开工程目录内的路径');
     }
-    if (!fsNative.existsSync(resolved)) {
+    assertNotMetaPath(root, resolved);
+    try {
+      await fs.lstat(resolved);
+    } catch {
       throw new Error('路径不存在');
     }
 
-    const real = await assertRealPathWithinRoot(root, resolved);
-    const stat = fsNative.statSync(real);
-    if (stat.isFile() && BLOCKED_OPEN_EXTENSIONS.test(real)) {
-      throw new Error('安全策略禁止直接打开可执行文件或脚本');
+    const real = await fs.realpath(resolved);
+    await assertRealPathWithinRoot(root, real);
+    const stat = await fs.lstat(real);
+    const isSafeDir = stat.isDirectory() && !BLOCKED_DIR_PATTERN.test(real);
+    const isSafeFile = stat.isFile() && ALLOWED_OPEN_EXTENSIONS.test(real);
+    if (!isSafeDir && !isSafeFile) {
+      shell.showItemInFolder(real);
+      return '';
     }
     return shell.openPath(real);
   });
@@ -664,7 +824,11 @@ function attachWorkspace(win, initialContext, launchDirectory) {
       )
   );
 
-  ipc.handle('app:launch-directory', () => state.openingRoot ? launchDirectory : null);
+  ipc.handle('app:launch-directory', () => {
+    if (state.launchDirectoryConsumed || !launchDirectory) return null;
+    state.launchDirectoryConsumed = true;
+    return prepareDirectory(launchDirectory);
+  });
 
   ipc.handle('app:copy-text', async (_event, text) => {
     await clipboard.writeText(String(text ?? ''));
@@ -711,6 +875,7 @@ if (!gotSingleInstanceLock) {
 } else {
   const startup = app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
+    installFileRequestGuard();
 
     if (process.platform === 'darwin' && app.dock) {
       app.dock.setIcon(APP_ICON);
@@ -726,9 +891,13 @@ if (!gotSingleInstanceLock) {
     lastContext = launchDirectory ? null : saved;
     try {
       await cleanupTempFiles(lastContext?.rootDir);
+    } catch (error) {
+      logger.warn('startup', '启动清理临时文件失败', { error });
+    }
+    try {
       await cleanupTrash(lastContext?.rootDir);
     } catch (error) {
-      logger.warn('startup', '启动清理临时文件或回收站失败', { error });
+      logger.warn('startup', '启动清理回收站失败', { error });
     }
     createWindow(lastContext, launchDirectory);
 
@@ -752,12 +921,38 @@ app.on('will-quit', (event) => {
   if (cleanupInProgress) return;
   cleanupInProgress = true;
 
-  Promise.allSettled([
+  for (const state of workspaces.values()) {
+    state.cancelAllPendingDeleteConfirms?.();
+  }
+
+  const shutdown = Promise.allSettled([
     ...Array.from(closingWorkspaces.values(), entry => entry.done),
     ...Array.from(workspaces.values(), state => stopService(state.mcpService, state.context?.rootDir)),
-    viewContextWrite,
-    logger.flush(),
+  ])
+    .then(() => {
+      const rootsToDrain = new Set();
+      for (const state of workspaces.values()) {
+        if (state.context?.rootDir) rootsToDrain.add(state.context.rootDir);
+        if (state.openingRootDir) rootsToDrain.add(state.openingRootDir);
+      }
+      return Promise.allSettled([
+        ...Array.from(rootsToDrain, (dir) =>
+          waitForInflightWrites(dir, 3000).then(() => enqueueWrite(dir, () => {}))
+        ),
+        viewContextWrite,
+      ]);
+    })
+    .then(() => logger.flush());
+
+  let quitTimer = null;
+  Promise.race([
+    shutdown,
+    new Promise((resolve) => {
+      quitTimer = setTimeout(resolve, 5000);
+      quitTimer.unref?.();
+    }),
   ]).finally(() => {
+    if (quitTimer) clearTimeout(quitTimer);
     closeAllDatabases();
     cleanupDone = true;
     app.quit();

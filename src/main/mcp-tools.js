@@ -237,7 +237,7 @@ function createToolDefinitions(workspace) {
           },
         },
       },
-      handler: (args) => workspace.getContextBrief(args),
+      handler: (args, ctx) => workspace.getContextBrief(args, ctx),
     },
     {
       name: 'search_memory',
@@ -289,7 +289,7 @@ function createToolDefinitions(workspace) {
           },
         },
       },
-      handler: (args) => workspace.searchMemory(args),
+      handler: (args, ctx) => workspace.searchMemory(args, ctx),
     },
     {
       name: 'save_memory',
@@ -402,9 +402,9 @@ function createToolDefinitions(workspace) {
         type: 'object',
         properties: {
           role: { type: 'string', description: '可选，仅体检指定角色目录；省略体检全部角色' },
-          staleDays: { type: 'integer', minimum: 1, default: 30, description: '超过多少天未命中判定为 stale，默认 30' },
+          staleDays: { type: 'integer', minimum: 0, default: 30, description: '超过多少天未命中判定为 stale，默认 30' },
           duplicateThreshold: { type: 'number', minimum: 0.3, maximum: 1, default: 0.65, description: '疑似重复标题相似度阈值，默认 0.65' },
-          codeRoot: { type: 'string', description: '可选，代码仓库根目录；传入后用于校验相对路径 source 证据文件是否仍存在' },
+          codeRoot: { type: 'string', description: '可选，位于当前工程目录内的代码子目录；传入后用于校验相对路径 source 证据文件是否仍存在（出于安全边界限制，忽略工程目录外路径）' },
         },
       },
       handler: (args) => workspace.auditMemory(args),
@@ -933,7 +933,7 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_asset',
       description:
-        '向文档当前可编辑版本目录保存或覆盖附件（图片：.png/.jpg/.jpeg/.webp/.gif/.svg/.bmp；工程/图表：.pdf/.csv/.tsv/.json/.yaml/.yml/.xml/.txt/.log/.drawio/.excalidraw/.puml/.plantuml；单文件上限 10MB）。数据三选一：sourcePath（仅限本机 loopback 监听模式且源文件扩展名需与 name 一致）、dataBase64 或 textContent（仅文本/SVG）。版本化文档会自动存入 _vX.Y/ 并隔离历史版本，返回 encodedRelativePath 与可直接嵌入正文的 markdown 片段。',
+        '向文档当前可编辑版本目录保存或覆盖附件（图片：.png/.jpg/.jpeg/.webp/.gif/.svg/.bmp；工程/图表：.pdf/.csv/.tsv/.json/.yaml/.yml/.xml/.txt/.log/.drawio/.excalidraw/.puml/.plantuml；单文件上限 10MB）。数据三选一：sourcePath（仅限本机 loopback 监听模式且位于当前工程目录内的文件，扩展名需与 name 一致）、dataBase64 或 textContent（仅文本/SVG）。版本化文档会自动存入 _vX.Y/ 并隔离历史版本，返回 encodedRelativePath 与可直接嵌入正文的 markdown 片段。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -944,7 +944,7 @@ function createToolDefinitions(workspace) {
           },
           sourcePath: {
             type: 'string',
-            description: '可选，本机源文件路径（仅本机 loopback 模式可用，最省 token；扩展名须与 name 同类；与 dataBase64 / textContent 三选一）',
+            description: '可选，当前工程目录内的源文件路径（仅本机 loopback 模式可用，最省 token；不可越出工程目录或指向 .sunset；扩展名须与 name 同类；与 dataBase64 / textContent 三选一）',
           },
           dataBase64: {
             type: 'string',
