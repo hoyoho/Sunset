@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "build": "node ../../scripts/build-opencode-plugin.mjs",
+    "prepack": "node ../../scripts/build-opencode-plugin.mjs",
     "install:global": "node ./bin/install.mjs --global",
     "test": "node --test"
   },

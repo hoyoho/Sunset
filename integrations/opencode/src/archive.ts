@@ -3,7 +3,9 @@ import {
   COMPACT_THINKING_MAX_CHARS,
   FOLDED_TURN_MARKER,
   MAX_ARCHIVED_ASSET_BYTES,
+  MAX_ARCHIVE_BATCH_BYTES,
   MAX_RETAINED_REPLACE_BYTES,
+  MAX_SINGLE_FULL_LINE_BYTES,
   type ArchiveAttachmentMeta,
   type ArchiveCollectResult,
   type ArchiveState,
@@ -83,15 +85,53 @@ export function createArchiveState(): ArchiveState {
   };
 }
 
+export function extractRestoredTurnsFromFullLines(
+  lines: string[],
+  startLineNo: number
+): ArchivedTurnEntry[] {
+  const restored: ArchivedTurnEntry[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (!raw || !raw.trim()) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || typeof parsed.role !== "string") continue;
+      const { step_index: _s, role, created_at: _c, ...rest } = parsed;
+      const baseSig = `${role}:${fnv1aHex(JSON.stringify(rest))}`;
+      const lineNo = startLineNo + i;
+      if (parsed.type === "COMPACTION_SUMMARY") {
+        restored.length = 0;
+      }
+      restored.push({
+        role,
+        baseSig,
+        lineNo,
+        compactLine: "",
+        fullLine: "",
+      });
+    } catch {
+      // ignore malformed historical line
+    }
+  }
+  return restored;
+}
+
 export function hydrateArchiveBaseline(
   state: ArchiveState,
-  diskTotalLines: number
+  diskTotalLines: number,
+  restoredCurrentEpochTurns?: ArchivedTurnEntry[],
+  options?: { forceReset?: boolean }
 ): void {
   const lines = Number.isFinite(diskTotalLines)
     ? Math.max(0, Math.floor(diskTotalLines))
     : 0;
   state.diskBaselineSynced = true;
-  if (state.currentEpochTurns.length > 0 || state.committedEpochs.length > 0) {
+  const shouldReset =
+    options?.forceReset === true ||
+    lines < state.nextStepIndex ||
+    (state.currentEpochTurns.length === 0 && state.committedEpochs.length === 0);
+
+  if (!shouldReset) {
     if (lines > state.nextStepIndex) {
       state.nextStepIndex = lines;
       state.canReplace = false;
@@ -99,11 +139,104 @@ export function hydrateArchiveBaseline(
     }
     return;
   }
+
   state.committedCount = lines;
   state.nextStepIndex = lines;
-  if (lines > 0) {
-    state.canReplace = false;
-    state.committedEpochs = [];
+  state.committedEpochs = [];
+  state.retainedBytes = 0;
+  state.currentEpochTurns = Array.isArray(restoredCurrentEpochTurns)
+    ? restoredCurrentEpochTurns.map((t) => ({
+        role: t.role,
+        baseSig: t.baseSig,
+        lineNo: t.lineNo,
+        compactLine: "",
+        fullLine: "",
+      }))
+    : [];
+  state.canReplace = lines === 0;
+}
+
+export function deriveCompactLineFromFullLine(rawFullLine: string): string {
+  try {
+    const parsed = JSON.parse(rawFullLine) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") {
+      return escapeJsonlLine({
+        step_index: 0,
+        role: "unknown",
+        type: "BACKFILL",
+        content: compactFieldText(rawFullLine).value,
+      });
+    }
+    const compactObj: Record<string, unknown> = {
+      step_index: typeof parsed.step_index === "number" ? parsed.step_index : 0,
+      role: typeof parsed.role === "string" ? parsed.role : "unknown",
+      type: typeof parsed.type === "string" ? parsed.type : "MESSAGE",
+      created_at:
+        typeof parsed.created_at === "string"
+          ? parsed.created_at
+          : new Date().toISOString(),
+    };
+    if (typeof parsed.tool_call_id === "string" && parsed.tool_call_id) {
+      compactObj.tool_call_id = parsed.tool_call_id;
+    }
+    if (typeof parsed.name === "string" && parsed.name) {
+      compactObj.name = parsed.name;
+    }
+    if (Array.isArray(parsed.tools) && parsed.tools.length > 0) {
+      compactObj.tools = parsed.tools;
+    }
+    const truncatedFields: string[] = [];
+    if (typeof parsed.thinking === "string" && parsed.thinking) {
+      const c = compactFieldText(parsed.thinking, COMPACT_THINKING_MAX_CHARS, 400, 200);
+      compactObj.thinking = c.value;
+      if (c.truncated) truncatedFields.push("thinking");
+    }
+    if (typeof parsed.content === "string" && parsed.content) {
+      const c =
+        compactObj.type === "TOOL_RESULT"
+          ? compactToolOutputText(parsed.content)
+          : compactFieldText(parsed.content);
+      compactObj.content = c.value;
+      if (c.truncated) truncatedFields.push("content");
+    }
+    if (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0) {
+      let callsTruncated = false;
+      compactObj.tool_calls = parsed.tool_calls.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const tc = item as Record<string, unknown>;
+        if (tc.args === undefined) return tc;
+        const compacted = compactArgsValue(tc.args);
+        if (compacted.truncated) callsTruncated = true;
+        return { ...tc, args: compacted.value };
+      });
+      if (callsTruncated) truncatedFields.push("tool_calls");
+    }
+    if (Array.isArray(parsed.tool_results) && parsed.tool_results.length > 0) {
+      let resultsTruncated = false;
+      compactObj.tool_results = parsed.tool_results.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const tr = item as Record<string, unknown>;
+        if (typeof tr.content !== "string") return tr;
+        const compacted = compactToolOutputText(tr.content);
+        if (compacted.truncated) resultsTruncated = true;
+        return { ...tr, content: compacted.value };
+      });
+      if (resultsTruncated) truncatedFields.push("tool_results");
+    }
+    if (Array.isArray(parsed.attachments) && parsed.attachments.length > 0) {
+      compactObj.attachments = parsed.attachments;
+    }
+    if (truncatedFields.length > 0) {
+      compactObj.truncated_fields = truncatedFields;
+    }
+    return escapeJsonlLine(clampFullBodySize(compactObj));
+  } catch {
+    return escapeJsonlLine({
+      step_index: 0,
+      role: "unknown",
+      type: "BACKFILL",
+      content: compactFieldText(rawFullLine).value,
+    });
   }
 }
 
@@ -112,8 +245,16 @@ export function reconcileArchiveDiskLines(
   diskTotalLines: number
 ): void {
   if (!Number.isInteger(diskTotalLines) || diskTotalLines < 0) return;
+  if (diskTotalLines < state.nextStepIndex && state.currentEpochTurns.length > 0) {
+    state.diskBaselineSynced = false;
+    return;
+  }
   state.diskBaselineSynced = true;
   if (diskTotalLines > state.nextStepIndex) {
+    state.nextStepIndex = diskTotalLines;
+    state.canReplace = false;
+    state.committedEpochs = [];
+  } else if (diskTotalLines < state.nextStepIndex && state.currentEpochTurns.length === 0) {
     state.nextStepIndex = diskTotalLines;
     state.canReplace = false;
     state.committedEpochs = [];
@@ -130,6 +271,168 @@ interface BuiltMessageRecordPair {
     stepIndex: number,
     createdAt: string
   ) => { compactLine: string; fullLine: string };
+}
+
+const FOLDED_STUB_PATTERN =
+  /^\[SUNSET_FOLDED_TURN:\s+(?:line:\d+|#\d{3,})\s+\|\s+[^\r\n|]+\|\s+原\s+\d+\s+字符[^\r\n]*\]\s+完整记录位于 Sunset（(?:read_source\([^\r\n)]+\)|search_source \/ read_source（[^\r\n）]+）)），需要细节时请按需回读。$/;
+
+const ARCHIVED_STUB_PATTERN =
+  /(?:^\.\.\. \[SUNSET_ARCHIVED_OUTPUT:\s+[^\r\n|\]]+\s+\|\s+[^\r\n\]]+\]$|(?:^|\n)\.\.\. \[SUNSET_ARCHIVED_OUTPUT:\s+(?:line:\d+|hash:[0-9a-f]{8})\s+\|\s+原文共\s+\d+\s+字符\s+\/\s+\d+\s+行，已截断\s+\d+\s+字符\]\n\[Sunset 回读指引\] 完整原文位于 transcript_full)/;
+
+export function isPluginGeneratedStubText(text: string): boolean {
+  if (!text) return false;
+  if (
+    !text.includes(ARCHIVED_OUTPUT_MARKER) &&
+    !text.includes(FOLDED_TURN_MARKER)
+  ) {
+    return false;
+  }
+  return FOLDED_STUB_PATTERN.test(text) || ARCHIVED_STUB_PATTERN.test(text);
+}
+
+function capTextForFullLine(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 200) return text.slice(0, Math.max(0, maxChars));
+  const notice = `\n... [TRUNCATED_OVERSIZED_FULL_LINE: omitted ${text.length} chars] ...\n`;
+  const usable = Math.max(40, maxChars - notice.length);
+  const head = Math.floor(usable * 0.6);
+  const tail = usable - head;
+  const omitted = Math.max(0, text.length - head - tail);
+  return `${text.slice(0, head)}\n... [TRUNCATED_OVERSIZED_FULL_LINE: omitted ${omitted} chars] ...\n${tail > 0 ? text.slice(-tail) : ""}`;
+}
+
+function clampFullBodySize(body: Record<string, unknown>): Record<string, unknown> {
+  const rawJson = JSON.stringify(body);
+  if (utf8ByteLength(rawJson) <= MAX_SINGLE_FULL_LINE_BYTES) return body;
+  const copy: Record<string, unknown> = { ...body };
+  let charBudget = Math.floor(MAX_SINGLE_FULL_LINE_BYTES / 3);
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    if (typeof copy.content === "string" && copy.content.length > charBudget) {
+      copy.content = capTextForFullLine(copy.content, charBudget);
+      copy.full_line_truncated = true;
+    }
+    const thinkingBudget = Math.min(64000, Math.max(4000, Math.floor(charBudget / 4)));
+    if (typeof copy.thinking === "string" && copy.thinking.length > thinkingBudget) {
+      copy.thinking = capTextForFullLine(copy.thinking, thinkingBudget);
+      copy.full_line_truncated = true;
+    }
+    if (Array.isArray(copy.tool_results)) {
+      const perResultBudget = Math.max(
+        128,
+        Math.floor(charBudget / Math.max(1, copy.tool_results.length))
+      );
+      copy.tool_results = copy.tool_results.map((item) => {
+        if (item && typeof item === "object" && typeof (item as Record<string, unknown>).content === "string") {
+          const rec = item as Record<string, unknown>;
+          if ((rec.content as string).length > perResultBudget) {
+            copy.full_line_truncated = true;
+            return { ...rec, content: capTextForFullLine(rec.content as string, perResultBudget) };
+          }
+        }
+        return item;
+      });
+    }
+    if (Array.isArray(copy.tool_calls)) {
+      const perCallBudget = Math.max(
+        128,
+        Math.floor(charBudget / Math.max(1, copy.tool_calls.length))
+      );
+      copy.tool_calls = copy.tool_calls.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const rec = item as Record<string, unknown>;
+        if (rec.args === undefined) return item;
+        const serializedArgs =
+          typeof rec.args === "string" ? rec.args : JSON.stringify(rec.args);
+        if (serializedArgs && serializedArgs.length > perCallBudget) {
+          copy.full_line_truncated = true;
+          return { ...rec, args: capTextForFullLine(serializedArgs, perCallBudget) };
+        }
+        return item;
+      });
+    }
+    if (utf8ByteLength(JSON.stringify(copy)) <= MAX_SINGLE_FULL_LINE_BYTES) {
+      return copy;
+    }
+    charBudget = Math.max(2048, Math.floor(charBudget / 2));
+  }
+
+  // 最终硬上限兜底：应对海量 tool_results / tool_calls 条目导致仍超单行限制的极端场景
+  if (utf8ByteLength(JSON.stringify(copy)) > MAX_SINGLE_FULL_LINE_BYTES) {
+    for (const arrayKey of ["tool_results", "tool_calls"] as const) {
+      const arr = copy[arrayKey];
+      if (!Array.isArray(arr) || arr.length <= 1) continue;
+      let keep = arr.length;
+      while (keep > 1 && utf8ByteLength(JSON.stringify(copy)) > MAX_SINGLE_FULL_LINE_BYTES) {
+        keep = Math.max(1, Math.floor(keep / 2));
+        copy[arrayKey] = arr.slice(0, keep);
+        copy.full_line_truncated = true;
+        copy[`omitted_${arrayKey}`] = arr.length - keep;
+      }
+    }
+    if (utf8ByteLength(JSON.stringify(copy)) > MAX_SINGLE_FULL_LINE_BYTES) {
+      if (typeof copy.thinking === "string") {
+        copy.thinking = capTextForFullLine(copy.thinking, 1024);
+        copy.full_line_truncated = true;
+      }
+      if (typeof copy.content === "string") {
+        copy.content = capTextForFullLine(copy.content, 4096);
+        copy.full_line_truncated = true;
+      }
+    }
+  }
+
+  return copy;
+}
+
+export function splitDualJsonlBatches(
+  fullChunk: string,
+  compactChunk: string,
+  maxBytes = MAX_ARCHIVE_BATCH_BYTES
+): Array<{ fullChunk: string; compactChunk: string }> {
+  const fullLines = fullChunk ? fullChunk.split("\n") : [];
+  const compactLines = compactChunk ? compactChunk.split("\n") : [];
+  if (fullLines.length === 0) {
+    return [{ fullChunk: "", compactChunk: "" }];
+  }
+  if (utf8ByteLength(fullChunk) <= maxBytes && utf8ByteLength(compactChunk) <= maxBytes) {
+    return [{ fullChunk, compactChunk }];
+  }
+  const batches: Array<{ fullChunk: string; compactChunk: string }> = [];
+  let curFull: string[] = [];
+  let curCompact: string[] = [];
+  let curFullBytes = 0;
+  let curCompactBytes = 0;
+  for (let i = 0; i < fullLines.length; i += 1) {
+    const fl = fullLines[i] ?? "";
+    const cl = compactLines[i] ?? "";
+    const flBytes = utf8ByteLength(fl) + 1;
+    const clBytes = utf8ByteLength(cl) + 1;
+    if (
+      curFull.length > 0 &&
+      (curFullBytes + flBytes > maxBytes || curCompactBytes + clBytes > maxBytes)
+    ) {
+      batches.push({
+        fullChunk: curFull.join("\n"),
+        compactChunk: curCompact.join("\n"),
+      });
+      curFull = [];
+      curCompact = [];
+      curFullBytes = 0;
+      curCompactBytes = 0;
+    }
+    curFull.push(fl);
+    curCompact.push(cl);
+    curFullBytes += flBytes;
+    curCompactBytes += clBytes;
+  }
+  if (curFull.length > 0) {
+    batches.push({
+      fullChunk: curFull.join("\n"),
+      compactChunk: curCompact.join("\n"),
+    });
+  }
+  return batches;
 }
 
 function buildMessageRecordPair(
@@ -259,23 +562,21 @@ function buildMessageRecordPair(
     return null;
   }
 
-  const isStub = toolResults.some(
-    (r) =>
-      r.content.includes(ARCHIVED_OUTPUT_MARKER) ||
-      r.content.includes(FOLDED_TURN_MARKER)
-  );
+  const isStub =
+    toolResults.some((r) => isPluginGeneratedStubText(r.content)) ||
+    (role === "tool" && textChunks.some((t) => isPluginGeneratedStubText(t)));
 
   const isCompaction =
-    role === "user" &&
+    role !== "tool" &&
     (isCompactionSummary?.(msg) || looksLikeCompactionMessage(msg, contentText));
 
   const stepType =
     role === "tool" || (toolResults.length > 0 && !contentText && toolCalls.length === 0 && !thinkingText)
       ? "TOOL_RESULT"
-      : role === "assistant"
-        ? "ASSISTANT"
-        : isCompaction
-          ? "COMPACTION_SUMMARY"
+      : isCompaction
+        ? "COMPACTION_SUMMARY"
+        : role === "assistant"
+          ? "ASSISTANT"
           : role === "user"
             ? "USER_INPUT"
             : role.toUpperCase();
@@ -364,6 +665,8 @@ function buildMessageRecordPair(
     }
   }
 
+  fullBody = clampFullBodySize(fullBody);
+  compactBody = clampFullBodySize(compactBody);
   const baseSig = `${role}:${fnv1aHex(JSON.stringify({ type: stepType, ...fullBody }))}`;
 
   return {
@@ -403,6 +706,7 @@ export function collectUnarchivedTurns(
     isCompactionSummary?: (message: unknown) => boolean;
     nowIso?: string;
     allowEmptyRewind?: boolean;
+    allowRewind?: boolean;
     emitLineNumbers?: boolean;
   }
 ): ArchiveCollectResult {
@@ -411,6 +715,7 @@ export function collectUnarchivedTurns(
       Array.isArray(messages) &&
       messages.length === 0 &&
       options?.allowEmptyRewind &&
+      state.canReplace &&
       (state.currentEpochTurns.length > 0 || state.committedEpochs.length > 0)
     ) {
       const rewoundCompactions = state.committedEpochs.length;
@@ -495,7 +800,9 @@ export function collectUnarchivedTurns(
       state.currentEpochTurns.length
     );
     for (let j = 0; j < prefixCount; j += 1) {
-      map.set(incoming[j].msg, state.currentEpochTurns[j].lineNo);
+      if (state.currentEpochTurns[j].lineNo > 0) {
+        map.set(incoming[j].msg, state.currentEpochTurns[j].lineNo);
+      }
     }
     for (const [msg, lineNo] of appendedLines) {
       map.set(msg, lineNo);
@@ -541,7 +848,17 @@ export function collectUnarchivedTurns(
     const appendedLines = new Map<unknown, number>();
     const batchSeenAssets = new Set<string>();
     for (const item of items) {
-      if (item.pair.isStub) continue;
+      if (item.pair.isStub) {
+        // 保持 1:1 位置占位，避免跳行造成后续轮次 matchEpochPrefix 永久错位与伪 Rewind 循环
+        state.currentEpochTurns.push({
+          role: item.pair.role,
+          baseSig: item.pair.baseSig,
+          lineNo: 0,
+          compactLine: "",
+          fullLine: "",
+        });
+        continue;
+      }
       const stepIndex = state.nextStepIndex;
       const lineNo = stepIndex + 1;
       state.nextStepIndex += 1;
@@ -576,27 +893,28 @@ export function collectUnarchivedTurns(
     rewoundCompactions: number,
     matchedCount: number
   ): ArchiveCollectResult => {
-    if (state.canReplace) {
+    const shouldReplace = state.canReplace;
+    const baseCompact: string[] = [];
+    const baseFull: string[] = [];
+    if (shouldReplace) {
       state.retainedBytes = recalcRetainedBytes();
+      for (const ep of state.committedEpochs) {
+        for (const turn of ep) {
+          if (turn.compactLine) baseCompact.push(turn.compactLine);
+          if (turn.fullLine) baseFull.push(turn.fullLine);
+        }
+      }
+      for (const turn of state.currentEpochTurns) {
+        if (turn.compactLine) baseCompact.push(turn.compactLine);
+        if (turn.fullLine) baseFull.push(turn.fullLine);
+      }
     }
     const added = appendIncomingRange(tailItems);
     const messageLines = buildMessageLines(matchedCount, added.appendedLines);
 
-    if (state.canReplace) {
-      const allCompact: string[] = [];
-      const allFull: string[] = [];
-      for (const ep of state.committedEpochs) {
-        for (const turn of ep) {
-          allCompact.push(turn.compactLine);
-          allFull.push(turn.fullLine);
-        }
-      }
-      for (const turn of state.currentEpochTurns) {
-        allCompact.push(turn.compactLine);
-        allFull.push(turn.fullLine);
-      }
-      const compactChunk = allCompact.join("\n");
-      const fullChunk = allFull.join("\n");
+    if (shouldReplace) {
+      const compactChunk = [...baseCompact, ...added.compactLines].join("\n");
+      const fullChunk = [...baseFull, ...added.fullLines].join("\n");
       return {
         compactChunk,
         fullChunk,
@@ -656,6 +974,30 @@ export function collectUnarchivedTurns(
         options?.isCompactionSummary?.(item.msg)
     );
 
+  // 非 revert 背景事件拉取到滞后快照时禁止触发 Rewind，防止删掉刚归档的新轮次
+  if (options?.allowRewind === false && !isIncomingCompaction) {
+    return {
+      compactChunk: "",
+      fullChunk: "",
+      markdownChunk: "",
+      newTurns: 0,
+      mode: "append",
+      rewound: false,
+      rewoundCompactions: 0,
+      epoch: state.epoch,
+      messageLines: buildMessageLines(matchPrefix, new Map()),
+      assetsToSave: [],
+    };
+  }
+
+  const countPersistedTurns = (turns: ArchivedTurnEntry[]): number => {
+    let count = 0;
+    for (const turn of turns) {
+      if (turn.lineNo > 0) count += 1;
+    }
+    return count;
+  };
+
   // 2. 跨 Compaction 的 Rewind 检查：优先回查历史压缩周期，再判断是否回退到 Epoch 0 首轮
   if (matchPrefix === 0 && state.committedEpochs.length > 0) {
     for (let e = state.committedEpochs.length - 1; e >= 0; e -= 1) {
@@ -666,10 +1008,11 @@ export function collectUnarchivedTurns(
         state.committedEpochs = state.committedEpochs.slice(0, e);
         state.epoch = e;
         state.committedCount = state.committedEpochs.reduce(
-          (sum, ep) => sum + ep.length,
+          (sum, ep) => sum + countPersistedTurns(ep),
           0
         );
-        state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
+        state.nextStepIndex =
+          state.committedCount + countPersistedTurns(state.currentEpochTurns);
         return finalizeRewindResult(incoming.slice(k), rewoundCompactions, k);
       }
     }
@@ -714,7 +1057,8 @@ export function collectUnarchivedTurns(
   // 4. 同周期内 Rewind 同步裁剪（方案 B）；若已退化为仅追加模式则保持 nextStepIndex 单调递增
   state.currentEpochTurns = state.currentEpochTurns.slice(0, matchPrefix);
   if (state.canReplace) {
-    state.nextStepIndex = state.committedCount + state.currentEpochTurns.length;
+    state.nextStepIndex =
+      state.committedCount + countPersistedTurns(state.currentEpochTurns);
   }
   return finalizeRewindResult(incoming.slice(matchPrefix), 0, matchPrefix);
 }
@@ -832,11 +1176,7 @@ export function pruneOversizedToolOutputs(
     const lineNo = options.messageLines?.get(msg);
     for (const block of collectToolBlocksFromMessage(msg, options.toolCallLabels)) {
       const raw = block.getRaw();
-      if (
-        raw.length <= thresholdChars ||
-        raw.includes(ARCHIVED_OUTPUT_MARKER) ||
-        raw.includes(FOLDED_TURN_MARKER)
-      ) {
+      if (raw.length <= thresholdChars || isPluginGeneratedStubText(raw)) {
         continue;
       }
       if (isSunsetRecallToolOutput(block.label, raw) && raw.length <= protectedCap) {
@@ -906,11 +1246,7 @@ export function foldOldToolOutputs(
     const lineNo = options.messageLines?.get(msg);
     for (const block of collectToolBlocksFromMessage(msg, options.toolCallLabels)) {
       const raw = block.getRaw();
-      if (
-        raw.length < minFoldChars ||
-        raw.includes(ARCHIVED_OUTPUT_MARKER) ||
-        raw.includes(FOLDED_TURN_MARKER)
-      ) {
+      if (raw.length < minFoldChars || isPluginGeneratedStubText(raw)) {
         continue;
       }
 

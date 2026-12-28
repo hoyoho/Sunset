@@ -61,26 +61,44 @@ function sniffImageFormat(buf: Buffer): { ext: string; mime: string } | null {
 }
 
 function parseDataUrl(raw: string): { mime: string; base64: string } | null {
-  const b64Match = /^\s*data:\s*([^;,]+)(?:\s*;[^;,]*)*?\s*;\s*base64,([\s\S]+)$/i.exec(
-    raw
-  );
-  if (b64Match) {
-    return { mime: b64Match[1].trim().toLowerCase(), base64: b64Match[2] };
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trimStart();
+  if (!/^data:/i.test(trimmed)) return null;
+  const commaIdx = trimmed.indexOf(",");
+  if (commaIdx < 6) return null;
+  const meta = trimmed.slice(5, commaIdx);
+  const body = trimmed.slice(commaIdx + 1);
+  if (!body) return null;
+  const parts = meta.split(";").map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  const mime = parts[0].toLowerCase();
+  const isBase64 = parts.slice(1).some((p) => p.toLowerCase() === "base64");
+  if (isBase64) {
+    return { mime, base64: body };
   }
-  const plainMatch = /^\s*data:\s*([^;,]+)(?:\s*;([^,]*))?,([\s\S]+)$/i.exec(raw);
-  if (plainMatch) {
-    const mime = plainMatch[1].trim().toLowerCase();
-    let body = plainMatch[3];
-    if (mime.startsWith("image/")) {
-      try {
-        body = decodeURIComponent(body);
-      } catch {
-        // keep raw body
-      }
-      return { mime, base64: Buffer.from(body, "utf8").toString("base64") };
+  if (mime.startsWith("image/")) {
+    let decoded = body;
+    try {
+      decoded = decodeURIComponent(body);
+    } catch {
+      // keep raw body
     }
+    return { mime, base64: Buffer.from(decoded, "utf8").toString("base64") };
   }
   return null;
+}
+
+function isBinaryLike(val: unknown): boolean {
+  if (!val || typeof val !== "object") return false;
+  if (Buffer.isBuffer(val) || ArrayBuffer.isView(val)) return true;
+  if (
+    val instanceof ArrayBuffer ||
+    Object.prototype.toString.call(val) === "[object ArrayBuffer]"
+  ) {
+    return true;
+  }
+  const rec = val as Record<string, unknown>;
+  return rec.type === "Buffer" && Array.isArray(rec.data);
 }
 
 function binaryLikeToBase64(val: unknown): string {
@@ -182,7 +200,7 @@ export function extractSingleImageAttachment(
     typeof part.media === "object" &&
     !Array.isArray(part.media) &&
     !isUrlLike(part.media) &&
-    !binaryLikeToBase64(part.media)
+    !isBinaryLike(part.media)
       ? (part.media as Record<string, unknown>)
       : null;
   const inlineDataObj =
@@ -470,7 +488,17 @@ export function extractSingleImageAttachment(
   if (base64Data) {
     const cleanB64 = normalizeBase64String(base64Data);
     const normalizedMime = (mime || "image/png").split(";")[0].trim().toLowerCase();
-    if (cleanB64) {
+    const maxEncodedLen = Math.ceil((MAX_ARCHIVED_ASSET_BYTES * 4) / 3) + 4;
+    if (cleanB64 && cleanB64.length > maxEncodedLen) {
+      out = {
+        meta: {
+          type: "image",
+          mime: normalizedMime,
+          bytes: Math.floor((cleanB64.length * 3) / 4),
+          skipped: "oversized",
+        },
+      };
+    } else if (cleanB64) {
       const buf = Buffer.from(cleanB64, "base64");
       if (buf.length > 0) {
         if (buf.length > MAX_ARCHIVED_ASSET_BYTES) {

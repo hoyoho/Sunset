@@ -94,7 +94,7 @@ export function replaceTextPartsPreservingMedia(
 }
 
 export function getToolBlockCallId(part: Record<string, unknown>): string {
-  for (const key of ["id", "toolCallId", "tool_use_id"]) {
+  for (const key of ["id", "toolCallId", "tool_call_id", "tool_use_id"]) {
     const val = part[key];
     if (typeof val === "string" && val.trim()) {
       return val.trim();
@@ -315,7 +315,7 @@ export function extractInnerToolNames(name: string, input: unknown): string[] {
     addCall(match[1]);
   }
 
-  const searchRegex = /\bsearch\s*\(\s*\{[^}]*namespace\s*:\s*["']([^"']+)["']/g;
+  const searchRegex = /\bsearch\s*\(\s*\{[^}{]*namespace\s*:\s*["']([^"']+)["']/g;
   while ((match = searchRegex.exec(code)) !== null) {
     addCall(`search(${match[1]})`);
   }
@@ -369,7 +369,9 @@ export function looksLikeCompactionMessage(msg: unknown, text: string): boolean 
   }
   const role = String((msg as Record<string, unknown>)?.role ?? "");
   if (role === "user" || /<details\b/i.test(text)) return false;
-  return /<summary>[\s\S]*?<\/summary>/i.test(text);
+  const lower = text.toLowerCase();
+  const openIdx = lower.indexOf("<summary>");
+  return openIdx >= 0 && lower.indexOf("</summary>", openIdx + 9) >= 0;
 }
 
 export function normalizeContextMessages(raw: unknown): unknown[] | null {

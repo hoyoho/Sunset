@@ -59,9 +59,9 @@ function appendTextToMessage(message: unknown, text: string): boolean {
 }
 
 function hasInjectedTag(text: string, tag: string): boolean {
-  if (!text) return false;
+  if (!text || !text.includes(tag)) return false;
   const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|\\n)\\s*${escaped}(?:\\s|$)`).test(text);
+  return new RegExp(`(?:^|\\n)[ \\t]*${escaped}(?:\\s|$)`).test(text);
 }
 
 export function isEnrichedRecoveryMessage(text: string): boolean {
@@ -130,7 +130,9 @@ export function isCompactionSummaryMessage(message: unknown): boolean {
     return true;
   }
   if (record.role === "user" || /<details\b/i.test(text)) return false;
-  return /<summary>[\s\S]*?<\/summary>/i.test(text);
+  const lower = text.toLowerCase();
+  const openIdx = lower.indexOf("<summary>");
+  return openIdx >= 0 && lower.indexOf("</summary>", openIdx + 9) >= 0;
 }
 
 function extractMarkdownSection(
@@ -212,7 +214,7 @@ export function countToolsSinceLastMemoryWrite(messages: unknown[]): number {
   let count = 0;
   const writeCallIds = new Set<string>();
   const callIdOf = (p: Record<string, unknown>): string => {
-    for (const key of ["id", "toolCallId", "tool_use_id"]) {
+    for (const key of ["id", "toolCallId", "tool_call_id", "tool_use_id"]) {
       const val = p[key];
       if (typeof val === "string" && val.trim()) return val.trim();
     }

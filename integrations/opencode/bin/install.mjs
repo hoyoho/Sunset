@@ -260,6 +260,9 @@ function isSunsetPluginEntry(entry) {
       entry.endsWith('integrations\\opencode')
     );
   }
+  if (Array.isArray(entry) && typeof entry[0] === 'string') {
+    return isSunsetPluginEntry(entry[0]);
+  }
   if (entry && typeof entry === 'object' && typeof entry.package === 'string') {
     return (
       entry.package.includes(PLUGIN_DIR_NAME) ||
@@ -401,6 +404,14 @@ export async function installPlugin(rawOptions = {}) {
   let configUpdated = false;
   if (opts.writeConfig) {
     configPath = findConfigFile(target.baseDir, target.mode);
+    const relPluginRef = path
+      .relative(path.dirname(configPath), target.pluginDir)
+      .split(path.sep)
+      .join('/');
+    const resolvedPackageRef =
+      relPluginRef.startsWith('./') || relPluginRef.startsWith('../')
+        ? relPluginRef
+        : `./${relPluginRef}`;
     const config = fs.existsSync(configPath)
       ? parseJsonc(fs.readFileSync(configPath, 'utf8'))
       : {};
@@ -415,10 +426,18 @@ export async function installPlugin(rawOptions = {}) {
           ? prev.options
           : {};
       const mergedOpts = { ...prevOpts, ...optionsPatch };
+      if (
+        optionsPatch.sunsetUrl &&
+        prevOpts.sunsetUrl &&
+        optionsPatch.sunsetUrl !== prevOpts.sunsetUrl &&
+        !Object.hasOwn(optionsPatch, 'authToken')
+      ) {
+        delete mergedOpts.authToken;
+      }
       list[existingIdx] =
         Object.keys(mergedOpts).length > 0
-          ? { package: target.packageRef, options: mergedOpts }
-          : { package: target.packageRef };
+          ? { package: resolvedPackageRef, options: mergedOpts }
+          : { package: resolvedPackageRef };
       // Deduplicate any extra historical entries
       for (let i = list.length - 1; i > existingIdx; i -= 1) {
         if (isSunsetPluginEntry(list[i])) list.splice(i, 1);
@@ -426,8 +445,8 @@ export async function installPlugin(rawOptions = {}) {
     } else {
       list.push(
         Object.keys(optionsPatch).length > 0
-          ? { package: target.packageRef, options: optionsPatch }
-          : { package: target.packageRef }
+          ? { package: resolvedPackageRef, options: optionsPatch }
+          : { package: resolvedPackageRef }
       );
     }
 
@@ -435,14 +454,41 @@ export async function installPlugin(rawOptions = {}) {
     configUpdated = true;
     if (!opts.dryRun) {
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+      const hasToken = list.some(
+        (entry) =>
+          entry &&
+          typeof entry === 'object' &&
+          entry.options &&
+          typeof entry.options.authToken === 'string' &&
+          entry.options.authToken.trim().length > 0
+      );
+      fs.writeFileSync(
+        configPath,
+        `${JSON.stringify(config, null, 2)}\n`,
+        hasToken ? { encoding: 'utf8', mode: 0o600 } : 'utf8'
+      );
+      if (hasToken) {
+        try {
+          fs.chmodSync(configPath, 0o600);
+        } catch {
+          // Windows 等不支持 POSIX chmod 时忽略
+        }
+      }
     }
   }
 
   return {
     mode: target.mode,
     pluginDir: target.pluginDir,
-    packageRef: target.packageRef,
+    packageRef: configPath
+      ? (() => {
+          const rel = path
+            .relative(path.dirname(configPath), target.pluginDir)
+            .split(path.sep)
+            .join('/');
+          return rel.startsWith('./') || rel.startsWith('../') ? rel : `./${rel}`;
+        })()
+      : target.packageRef,
     artifactKind: artifact.kind,
     configPath,
     configUpdated,
@@ -465,7 +511,11 @@ export function setPluginEnabled(rawOptions = {}) {
   }
 
   const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
-  const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+  const pluginsKey =
+    !Array.isArray(config.plugins) && Array.isArray(config.plugin)
+      ? 'plugin'
+      : 'plugins';
+  const list = Array.isArray(config[pluginsKey]) ? [...config[pluginsKey]] : [];
   const idx = list.findIndex(isSunsetPluginEntry);
   if (idx < 0) {
     throw new Error('配置文件中尚未安装 sunset-memory-compaction 插件');
@@ -473,19 +523,34 @@ export function setPluginEnabled(rawOptions = {}) {
 
   const prev = list[idx];
   const prevOpts =
-    prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
-      ? prev.options
-      : {};
-  const pkgRef =
-    prev && typeof prev === 'object' && typeof prev.package === 'string'
-      ? prev.package
+    Array.isArray(prev) && prev[1] && typeof prev[1] === 'object'
+      ? prev[1]
+      : prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
+        ? prev.options
+        : {};
+  const fallbackPkgRef =
+    target.mode === 'project'
+      ? (() => {
+          const rel = path.relative(path.dirname(configPath), target.pluginDir).replace(/\\/g, '/');
+          return rel.startsWith('./') || rel.startsWith('../') ? rel : `./${rel}`;
+        })()
       : target.packageRef;
+  const pkgRef =
+    typeof prev === 'string'
+      ? prev
+      : Array.isArray(prev) && typeof prev[0] === 'string'
+        ? prev[0]
+        : prev && typeof prev === 'object' && typeof prev.package === 'string'
+          ? prev.package
+          : fallbackPkgRef;
 
-  list[idx] = {
-    package: pkgRef,
-    options: { ...prevOpts, enabled },
-  };
-  config.plugins = list;
+  list[idx] = Array.isArray(prev)
+    ? [pkgRef, { ...prevOpts, enabled }]
+    : {
+        package: pkgRef,
+        options: { ...prevOpts, enabled },
+      };
+  config[pluginsKey] = list;
 
   if (!opts.dryRun) {
     fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');

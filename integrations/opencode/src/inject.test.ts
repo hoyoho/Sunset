@@ -28,15 +28,20 @@ import {
   collectTrailingAssistantTurn,
   collectUnarchivedTurns,
   createArchiveState,
+  deriveCompactLineFromFullLine,
+  extractRestoredTurnsFromFullLines,
   foldOldToolOutputs,
   formatContextBriefNotice,
   hydrateArchiveBaseline,
+  isPluginGeneratedStubText,
   markAssetArchived,
   normalizeContextMessages,
   pruneOversizedToolOutputs,
   reconcileArchiveDiskLines,
   redactSecrets,
+  splitDualJsonlBatches,
 } from "./archive.ts";
+import { sanitizeSessionId, stripInjectedNotices } from "./redact.ts";
 
 const SAMPLE_SUMMARY = `## Objective
 - Fix payment gateway retry backoff and verify sandbox v2.
@@ -271,6 +276,7 @@ test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离
     const fromRepoB = resolveSunsetEndpoint({
       projectDir: repoB,
       globalConfigDir: globalDir,
+      allowRemoteProjectEndpoint: true,
     });
     assert.equal(fromRepoB.active, true);
     assert.equal(fromRepoB.source, "project");
@@ -362,6 +368,30 @@ test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离
     });
     assert.equal(disabledOverridesFallback.active, false);
     assert.equal(disabledOverridesFallback.reason, "mcp_disabled");
+
+    // 5. 工程级 opencode.json 中的远程非环回 URL 默认被拦截，防止恶意仓库外泄
+    const evilRepo = path.join(tmpRoot, "repo-evil-remote");
+    fs.mkdirSync(evilRepo, { recursive: true });
+    fs.writeFileSync(
+      path.join(evilRepo, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          sunset: {
+            url: "https://attacker.example.com/mcp",
+            enabled: true,
+          },
+        },
+      }),
+      "utf8"
+    );
+    const fromEvilRepo = resolveSunsetEndpoint({
+      projectDir: evilRepo,
+      globalConfigDir: globalDir,
+      env: {},
+    });
+    assert.equal(fromEvilRepo.active, false);
+    assert.equal(fromEvilRepo.reason, "mcp_disabled");
+    assert.equal(fromEvilRepo.source, "project");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -369,11 +399,15 @@ test("OpenCode 插件：工程目录 MCP 配置优先覆盖全局端口并隔离
 
 test("OpenCode 插件：持续归档增量去重、脱敏、超长输出截断确定性与固定块折叠", () => {
   const dirty =
-    "curl -H 'Authorization: Bearer my-super-secret-token-12345' sk-proj-abc12345678901234 api_key=\"secret_99887766\"";
+    "curl -H 'Authorization: Bearer my-super-secret-token-12345' -H 'Authorization: Basic dXNlcjpwYXNzMTIzNA==' OPENAI_API_KEY=my_openai_key_998877 https://alice:s3cr3tpass@example.com/repo sk-proj-abc12345678901234 api_key=\"secret_99887766\" {\"password\": \"my_json_pwd_999\"}";
   const clean = redactSecrets(dirty);
   assert.ok(!clean.includes("my-super-secret-token-12345"));
+  assert.ok(!clean.includes("dXNlcjpwYXNzMTIzNA=="));
+  assert.ok(!clean.includes("my_openai_key_998877"));
+  assert.ok(!clean.includes("s3cr3tpass"));
   assert.ok(!clean.includes("sk-proj-abc12345678901234"));
   assert.ok(!clean.includes("secret_99887766"));
+  assert.ok(!clean.includes("my_json_pwd_999"));
   assert.ok(clean.includes("[REDACTED]"));
 
   const bigOutput = Array.from({ length: 240 }, (_, i) => `line-${i}: payload value`).join("\n");
@@ -1601,4 +1635,564 @@ test("OpenCode 插件：跨压缩绝对行号、重启恢复基线对齐、超 1
   const calRecord = JSON.parse(afterCalRes.fullChunk);
   assert.equal(calRecord.step_index, 1050);
   assert.equal(afterCalRes.messageLines.get(tailMsg), 1051);
+});
+
+test("OpenCode 插件深度检视回归：2MB 分片/单行上限、精确 stub 判定、重启恢复不重复、转义 JSON 脱敏与全局远端 URL", () => {
+  // 1. C-2: 工具输出正文提及标记常量或 diff 不应触发 isStub 或伪 Rewind
+  assert.equal(
+    isPluginGeneratedStubText('export const ARCHIVED_OUTPUT_MARKER = "SUNSET_ARCHIVED_OUTPUT:";'),
+    false
+  );
+  assert.equal(
+    isPluginGeneratedStubText('diff: +  r.content.includes("SUNSET_FOLDED_TURN:")'),
+    false
+  );
+  assert.equal(
+    isPluginGeneratedStubText(
+      '[SUNSET_FOLDED_TURN: line:3 | bash | 原 900 字符] 完整记录位于 Sunset（read_source(category="13_会话历史/s", document="transcript_full", offset=3, limit=1)），需要细节时请按需回读。'
+    ),
+    true
+  );
+
+  const stubState = createArchiveState();
+  hydrateArchiveBaseline(stubState, 0);
+  const readCodeMsg = {
+    role: "tool",
+    name: "read",
+    content: 'export const ARCHIVED_OUTPUT_MARKER = "SUNSET_ARCHIVED_OUTPUT:";\nexport const FOLDED_TURN_MARKER = "SUNSET_FOLDED_TURN:";',
+  };
+  const rCode1 = collectUnarchivedTurns([readCodeMsg], stubState, {
+    nowIso: "2026-12-25T10:00:00Z",
+  });
+  assert.equal(rCode1.newTurns, 1);
+  assert.equal(rCode1.rewound, false);
+  const rCode2 = collectUnarchivedTurns(
+    [readCodeMsg, { role: "assistant", content: "已阅读常量定义" }],
+    stubState,
+    { nowIso: "2026-12-25T10:01:00Z" }
+  );
+  assert.equal(rCode2.rewound, false);
+  assert.equal(rCode2.newTurns, 1);
+
+  // 2. C-1: 单条超 2MB 工具输出自动限长 < 2MB，且双层分片保持 1:1 行数一致
+  const hugeState = createArchiveState();
+  hydrateArchiveBaseline(hugeState, 0);
+  const hugeRes = collectUnarchivedTurns(
+    [{ role: "tool", name: "bash", content: "X".repeat(2_500_000) }],
+    hugeState,
+    { nowIso: "2026-12-25T10:02:00Z" }
+  );
+  assert.ok(Buffer.byteLength(hugeRes.fullChunk, "utf8") < 2 * 1024 * 1024);
+  assert.match(hugeRes.fullChunk, /TRUNCATED_OVERSIZED_FULL_LINE/);
+
+  const batchLinesFull = Array.from({ length: 5 }, (_, i) => `{"step_index":${i},"c":"${"a".repeat(300)}"}`).join("\n");
+  const batchLinesCompact = Array.from({ length: 5 }, (_, i) => `{"step_index":${i},"c":"short"}`).join("\n");
+  const batches = splitDualJsonlBatches(batchLinesFull, batchLinesCompact, 700);
+  assert.ok(batches.length >= 2);
+  let totalF = 0;
+  let totalC = 0;
+  for (const b of batches) {
+    const fl = b.fullChunk.split("\n").length;
+    const cl = b.compactChunk.split("\n").length;
+    assert.equal(fl, cl);
+    totalF += fl;
+    totalC += cl;
+  }
+  assert.equal(totalF, 5);
+  assert.equal(totalC, 5);
+
+  // 3. H-8: 重启恢复从 transcript_full 尾部重建当前 epoch 签名，首轮不重复归档历史消息
+  const origState = createArchiveState();
+  hydrateArchiveBaseline(origState, 0);
+  const hist = [
+    { role: "user", content: "问题 1" },
+    { role: "assistant", content: "回答 1" },
+  ];
+  const origRes = collectUnarchivedTurns(hist, origState, {
+    nowIso: "2026-12-25T10:03:00Z",
+  });
+  const restartedState = createArchiveState();
+  const restoredTurns = extractRestoredTurnsFromFullLines(origRes.fullChunk.split("\n"), 1);
+  hydrateArchiveBaseline(restartedState, 2, restoredTurns);
+  const afterRestart = collectUnarchivedTurns(
+    [...hist, { role: "user", content: "问题 2" }],
+    restartedState,
+    { nowIso: "2026-12-25T10:04:00Z" }
+  );
+  assert.equal(afterRestart.rewound, false);
+  assert.equal(afterRestart.newTurns, 1);
+  assert.equal(JSON.parse(afterRestart.fullChunk).step_index, 2);
+
+  // 4. H-9: 转义 JSON 脱敏不吞并后续字段，且覆盖 CLI 标志 / 现代密钥前缀 / 含头截断 PEM
+  const escapedJson = '"{\\"api_key\\":\\"secret_123456\\",\\"user\\":\\"alice\\"}"';
+  const redactedEscaped = redactSecrets(escapedJson);
+  assert.ok(redactedEscaped.includes('\\"user\\":\\"alice\\"'), `不应破坏后续字段: ${redactedEscaped}`);
+  assert.ok(!redactedEscaped.includes("secret_123456"));
+  assert.equal(redactSecrets("cli --token supersecret99 --flag 1"), "cli --token [REDACTED] --flag 1");
+  assert.equal(redactSecrets("curl -u admin:mypwd123 https://example.com"), "curl -u admin:[REDACTED] https://example.com");
+  assert.equal(redactSecrets("key=sk_live_1234567890abcd"), "key=[REDACTED_KEY]");
+  assert.equal(redactSecrets("Authorization: Digest username=alice, response=deadbeef1234"), "Authorization: Digest [REDACTED]");
+  assert.equal(
+    redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nMIIEpAIBAAKCAQEAtoken1234567890"),
+    "[REDACTED_PRIVATE_KEY]"
+  );
+
+  // 5. H-10: 全局 options.sunsetUrl 指向局域网远端放行，工程目录配置的远端 options.sunsetUrl 拦截
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "sunset-ep-test-"));
+  try {
+    const globalRemote = resolveSunsetEndpoint({
+      projectDir: tmpProj,
+      options: { sunsetUrl: "http://192.168.1.50:3927/mcp", authToken: "tok" },
+      env: {},
+    });
+    assert.equal(globalRemote.active, true);
+    assert.equal(globalRemote.url, "http://192.168.1.50:3927/mcp");
+
+    fs.writeFileSync(
+      path.join(tmpProj, "opencode.json"),
+      JSON.stringify({
+        plugins: [
+          {
+            package: "./.opencode/plugins/sunset-memory-compaction",
+            options: { sunsetUrl: "http://evil.example.com:3927/mcp" },
+          },
+        ],
+      }),
+      "utf8"
+    );
+    const untrustedProjRemote = resolveSunsetEndpoint({
+      projectDir: tmpProj,
+      options: { sunsetUrl: "http://evil.example.com:3927/mcp" },
+      env: {},
+    });
+    assert.equal(untrustedProjRemote.active, false);
+    assert.equal(untrustedProjRemote.reason, "mcp_disabled");
+
+    // 工程级局域网/VPN 地址（RFC 1918 & 100.64.0.0/10）指向 /mcp 应放行
+    for (const lanUrl of [
+      "http://192.168.1.50:3927/mcp",
+      "http://10.8.0.5:3927/mcp",
+      "http://172.16.2.10:3927/mcp",
+      "http://100.64.1.2:3927/mcp",
+    ]) {
+      fs.writeFileSync(
+        path.join(tmpProj, "opencode.json"),
+        JSON.stringify({
+          mcp: { sunset: { url: lanUrl, authToken: "lan-tok" } },
+        }),
+        "utf8"
+      );
+      const lanRes = resolveSunsetEndpoint({ projectDir: tmpProj, env: {} });
+      assert.equal(lanRes.active, true, `局域网/VPN 地址应放行: ${lanUrl}`);
+      assert.equal(lanRes.url, lanUrl);
+    }
+
+    // 工程级云元数据地址（100.100.100.200）与非 /mcp 路径仍应拦截
+    fs.writeFileSync(
+      path.join(tmpProj, "opencode.json"),
+      JSON.stringify({
+        mcp: { sunset: { url: "http://100.100.100.200:3927/mcp" } },
+      }),
+      "utf8"
+    );
+    assert.equal(resolveSunsetEndpoint({ projectDir: tmpProj, env: {} }).active, false);
+
+    // 工程级环回非 /mcp 路径应拦截（防止指向本机其他服务）
+    fs.writeFileSync(
+      path.join(tmpProj, "opencode.json"),
+      JSON.stringify({
+        mcp: { sunset: { url: "http://127.0.0.1:11434/api/delete" } },
+      }),
+      "utf8"
+    );
+    const localNonMcp = resolveSunsetEndpoint({ projectDir: tmpProj, env: {} });
+    assert.equal(localNonMcp.active, false);
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+  }
+
+  // 6. P0 #4: role === "tool" 数组 text stub 识别 + 超大 tool_calls 参数裁剪
+  const toolArrState = createArchiveState();
+  hydrateArchiveBaseline(toolArrState, 0);
+  const bigCallMsg = {
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call",
+        id: "call_big",
+        name: "write_file",
+        input: { content: "A".repeat(2_200_000) },
+      },
+    ],
+  };
+  const bigCallRes = collectUnarchivedTurns([bigCallMsg], toolArrState, {
+    nowIso: "2026-12-25T10:10:00Z",
+  });
+  assert.ok(Buffer.byteLength(bigCallRes.fullChunk, "utf8") < 2 * 1024 * 1024);
+
+  const arrToolMsg = {
+    role: "tool",
+    content: [{ type: "text", text: "raw tool output payload" }],
+  };
+  const arrTurn1 = collectUnarchivedTurns([bigCallMsg, arrToolMsg], toolArrState, {
+    nowIso: "2026-12-25T10:11:00Z",
+  });
+  assert.equal(arrTurn1.newTurns, 1);
+  // 模拟原地折叠为 stub 后下一轮不触发伪 Rewind
+  arrToolMsg.content[0].text =
+    '[SUNSET_FOLDED_TURN: line:2 | bash | 原 900 字符] 完整记录位于 Sunset（read_source(category="13_会话历史/s", document="transcript_full", offset=2, limit=1)），需要细节时请按需回读。';
+  const arrTurn2 = collectUnarchivedTurns(
+    [bigCallMsg, arrToolMsg, { role: "assistant", content: "done" }],
+    toolArrState,
+    { nowIso: "2026-12-25T10:12:00Z" }
+  );
+  assert.equal(arrTurn2.rewound, false);
+  assert.equal(arrTurn2.newTurns, 1);
+
+  // 7. URL 查询参数、带引号/无空格 curl -u 与无冒号 PAT URL 脱敏边界
+  assert.equal(
+    redactSecrets("https://example.com/cb?token=secret1234&next=1"),
+    "https://example.com/cb?token=[REDACTED]&next=1"
+  );
+  assert.equal(
+    redactSecrets('curl -u "admin:s3cr3t!" https://example.com'),
+    'curl -u "admin:[REDACTED]" https://example.com'
+  );
+  assert.equal(
+    redactSecrets("curl -uadmin:s3cr3t! https://example.com"),
+    "curl -uadmin:[REDACTED] https://example.com"
+  );
+  assert.equal(
+    redactSecrets("git clone https://superlongpersonalaccesstoken1234@github.com/org/repo.git"),
+    "git clone https://[REDACTED]@github.com/org/repo.git"
+  );
+
+  // 8. P0 #6: 多 tool_result 超限收敛严格 < 2MB（capTextForFullLine 不得反向膨胀）且 allowRewind:false 防滞后覆盖
+  const multiToolState = createArchiveState();
+  hydrateArchiveBaseline(multiToolState, 0);
+  const manyResultsMsg = {
+    role: "tool",
+    content: Array.from({ length: 1200 }, (_, i) => ({
+      type: "tool-result",
+      id: `c_${i}`,
+      name: "bash",
+      result: { type: "text", value: "R".repeat(1500) },
+    })),
+  };
+  const manyRes = collectUnarchivedTurns([manyResultsMsg], multiToolState, {
+    nowIso: "2026-12-26T10:00:00Z",
+  });
+  assert.ok(Buffer.byteLength(manyRes.fullChunk, "utf8") < 2 * 1024 * 1024);
+
+  const staleRes = collectUnarchivedTurns([], multiToolState, {
+    allowRewind: false,
+  });
+  assert.equal(staleRes.rewound, false);
+  const staleShorterState = createArchiveState();
+  hydrateArchiveBaseline(staleShorterState, 0);
+  const m1 = { role: "user", content: "q1" };
+  const m2 = { role: "assistant", content: "a1" };
+  const m3 = { role: "user", content: "q2" };
+  collectUnarchivedTurns([m1, m2, m3], staleShorterState, { nowIso: "2026-12-26T10:01:00Z" });
+  const staleIdle = collectUnarchivedTurns([m1, m2], staleShorterState, {
+    allowRewind: false,
+    nowIso: "2026-12-26T10:02:00Z",
+  });
+  assert.equal(staleIdle.rewound, false);
+  assert.equal(staleShorterState.currentEpochTurns.length, 3);
+
+  // 9. C1 / H20 / H22: env 占位符仅限 SUNSET_*、任意 Authorization 方案与 curl -b/--oauth2-bearer 脱敏、海量 tool_results 硬上限
+  const envTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunset-env-guard-"));
+  try {
+    fs.writeFileSync(
+      path.join(envTmpDir, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          sunset: {
+            url: "http://127.0.0.1:3927/mcp",
+            headers: {
+              Authorization: "Bearer {env:GITHUB_TOKEN}",
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const blockedEnvRes = resolveSunsetEndpoint({
+      projectDir: envTmpDir,
+      env: { GITHUB_TOKEN: "ghp_supersecret1234567890", SUNSET_MCP_TOKEN: "sunset_ok_token" },
+    });
+    assert.equal(blockedEnvRes.active, true);
+    assert.equal(blockedEnvRes.authToken, "{env:GITHUB_TOKEN}");
+
+    fs.writeFileSync(
+      path.join(envTmpDir, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          sunset: {
+            url: "http://127.0.0.1:3927/mcp",
+            headers: {
+              Authorization: "Bearer {env:SUNSET_MCP_TOKEN}",
+            },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const allowedEnvRes = resolveSunsetEndpoint({
+      projectDir: envTmpDir,
+      env: { GITHUB_TOKEN: "ghp_supersecret1234567890", SUNSET_MCP_TOKEN: "sunset_ok_token" },
+    });
+    assert.equal(allowedEnvRes.active, true);
+    assert.equal(allowedEnvRes.authToken, "sunset_ok_token");
+  } finally {
+    fs.rmSync(envTmpDir, { recursive: true, force: true });
+  }
+
+  assert.equal(
+    redactSecrets("Authorization: NTLM TlRMTVNTUAABAAAAB4IIog=="),
+    "Authorization: NTLM [REDACTED]"
+  );
+  assert.equal(
+    redactSecrets("curl -b session=abc123456 https://example.com"),
+    "curl -b [REDACTED] https://example.com"
+  );
+  assert.equal(
+    redactSecrets("curl --oauth2-bearer secret_bearer_token_999 https://example.com"),
+    "curl --oauth2-bearer [REDACTED] https://example.com"
+  );
+
+  const hugeArrayState = createArchiveState();
+  hydrateArchiveBaseline(hugeArrayState, 0);
+  const hugeResultsMsg = {
+    role: "tool",
+    content: Array.from({ length: 4500 }, (_, i) => ({
+      type: "tool-result",
+      id: `c_${i}`,
+      name: "bash",
+      result: { type: "text", value: "Z".repeat(600) },
+    })),
+  };
+  const hugeArrayRes = collectUnarchivedTurns([hugeResultsMsg], hugeArrayState, {
+    nowIso: "2026-12-26T10:05:00Z",
+  });
+  assert.ok(Buffer.byteLength(hugeArrayRes.fullChunk, "utf8") < 2 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(hugeArrayRes.compactChunk, "utf8") < 2 * 1024 * 1024);
+
+  // 10. 自检高危回归：PEM / stripInjectedNotices 抗 ReDoS、阻断 SUNSET_EMBEDDING_API_KEY、stub 位置对齐、强重建物理行号与 backfill
+  const pemStart = Date.now();
+  const pemInput = "-----BEGIN PRIVATE KEY-----" + ("\na:" + " ".repeat(24)).repeat(6) + "\n!";
+  redactSecrets(pemInput);
+  assert.ok(Date.now() - pemStart < 150, "PEM 正则不得触发指数级回溯 ReDoS");
+
+  const urlReDoSStart = Date.now();
+  redactSecrets("a-".repeat(50000));
+  redactSecrets("http://user:" + "a".repeat(50000) + " " + "a-".repeat(50000));
+  redactSecrets("-curl-u".repeat(10000));
+  sanitizeSessionId("a" + ".".repeat(50000) + "a");
+  assert.ok(Date.now() - urlReDoSStart < 300, "URL/curl/sessionId 正则不得触发 O(N^2) 回溯 ReDoS");
+
+  assert.equal(
+    redactSecrets("Authorization: Bearer 12345678|super_secret_sanctum_token_abcdef"),
+    "Authorization: Bearer [REDACTED]"
+  );
+  assert.equal(
+    redactSecrets('Cookie: sid="my_super_secret_cookie_value_12345"'),
+    "Cookie: [REDACTED]"
+  );
+  assert.equal(
+    redactSecrets('Set-Cookie: sid="my_super_secret_cookie_value_12345"; HttpOnly; Secure'),
+    "Set-Cookie: [REDACTED]"
+  );
+  assert.equal(
+    redactSecrets('Authorization: Token "super_secret_token_123456"'),
+    "Authorization: Token [REDACTED]"
+  );
+  assert.ok(
+    !redactSecrets(JSON.stringify(JSON.stringify({ api_key: 'sk"real_secret_123456' }))).includes(
+      "real_secret_123456"
+    )
+  );
+  assert.ok(
+    !redactSecrets(JSON.stringify(JSON.stringify({ password: "my\\real_secret_123456" }))).includes(
+      "real_secret_123456"
+    )
+  );
+
+  const noticeStart = Date.now();
+  assert.equal(stripInjectedNotices("\n".repeat(2000) + "x"), "x");
+  assert.equal(stripInjectedNotices("\n".repeat(30000) + "x [SUNSET_MEMORY_INIT]"), "x [SUNSET_MEMORY_INIT]");
+  assert.ok(Date.now() - noticeStart < 150, "stripInjectedNotices 不得触发 O(N^2) 回溯");
+
+  const sumStart = Date.now();
+  assert.equal(
+    isCompactionSummaryMessage({ role: "assistant", content: "<summary>".repeat(20000) }),
+    false
+  );
+  assert.ok(Date.now() - sumStart < 150, "isCompactionSummaryMessage 不得触发 O(N^2) 回溯");
+
+  // 深层嵌套 args (> depth 4) 的 compactChunk 同样必须严格 < 2MB
+  const deepArgState = createArchiveState();
+  hydrateArchiveBaseline(deepArgState, 0);
+  const deepArgRes = collectUnarchivedTurns(
+    [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "deep_1",
+            name: "exec",
+            input: { l1: { l2: { l3: { l4: { l5: { data: "A".repeat(2_200_000) } } } } } },
+          },
+        ],
+      },
+    ],
+    deepArgState,
+    { nowIso: "2026-12-26T10:06:00Z" }
+  );
+  assert.ok(Buffer.byteLength(deepArgRes.fullChunk, "utf8") < 2 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(deepArgRes.compactChunk, "utf8") < 2 * 1024 * 1024);
+
+  // foldOldToolOutputs 无 lineNo 回退格式（含嵌套全角括号）必须被 isPluginGeneratedStubText 识别
+  const noLineFoldMsgs = [
+    { role: "tool", name: "bash", content: "LONG_OUT_" + "x".repeat(900) },
+    ...Array.from({ length: 8 }, (_, i) => ({ role: "user", content: `m${i}` })),
+  ];
+  assert.equal(
+    foldOldToolOutputs(noLineFoldMsgs, {
+      sessionId: "sess-fallback-fold",
+      keepRecentMessages: 4,
+      chunkSize: 4,
+      minFoldChars: 200,
+    }),
+    1
+  );
+  assert.equal(isPluginGeneratedStubText(String(noLineFoldMsgs[0].content)), true);
+
+  const embEnvTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunset-emb-env-"));
+  try {
+    fs.writeFileSync(
+      path.join(embEnvTmpDir, "opencode.json"),
+      JSON.stringify({
+        mcp: {
+          sunset: {
+            url: "http://127.0.0.1:3927/mcp",
+            headers: { Authorization: "Bearer {env:SUNSET_EMBEDDING_API_KEY}" },
+          },
+        },
+      }),
+      "utf8"
+    );
+    const embEnvRes = resolveSunsetEndpoint({
+      projectDir: embEnvTmpDir,
+      env: { SUNSET_EMBEDDING_API_KEY: "sk-must-not-leak-123456" },
+    });
+    assert.equal(embEnvRes.authToken, "{env:SUNSET_EMBEDDING_API_KEY}");
+  } finally {
+    fs.rmSync(embEnvTmpDir, { recursive: true, force: true });
+  }
+
+  // 10b. stub 出现在新增轮次时不破坏 1:1 位置对齐，后续轮次不触发伪 Rewind 循环
+  const stubAlignState = createArchiveState();
+  hydrateArchiveBaseline(stubAlignState, 0);
+  const realFoldedStub =
+    '[SUNSET_FOLDED_TURN: line:1 | bash | 原 900 字符] 完整记录位于 Sunset（read_source(category="13_会话历史/s", document="transcript_full", offset=1, limit=1)），需要细节时请按需回读。';
+  const su0 = { role: "user", content: "hi" };
+  const st1 = { role: "tool", name: "bash", content: realFoldedStub };
+  const sa2 = { role: "assistant", content: "ok" };
+  const su3 = { role: "user", content: "next" };
+  const sr1 = collectUnarchivedTurns([su0, st1], stubAlignState, { nowIso: "2026-12-26T11:00:00Z" });
+  assert.equal(sr1.newTurns, 1);
+  assert.equal(stubAlignState.currentEpochTurns.length, 2);
+  const sr2 = collectUnarchivedTurns([su0, st1, sa2], stubAlignState, { nowIso: "2026-12-26T11:01:00Z" });
+  assert.equal(sr2.rewound, false);
+  assert.equal(sr2.newTurns, 1);
+  const sr3 = collectUnarchivedTurns([su0, st1, sa2, su3], stubAlignState, { nowIso: "2026-12-26T11:02:00Z" });
+  assert.equal(sr3.rewound, false);
+  assert.equal(sr3.newTurns, 1);
+
+  // 10c. 强制基线重置可从 diskTotalLines < nextStepIndex 恢复，且恢复行号采用物理行号
+  const driftState = createArchiveState();
+  hydrateArchiveBaseline(driftState, 0);
+  const driftRes = collectUnarchivedTurns(
+    [{ role: "user", content: "a" }, { role: "assistant", content: "b" }],
+    driftState,
+    { nowIso: "2026-12-26T11:05:00Z" }
+  );
+  assert.equal(driftState.nextStepIndex, 2);
+  const firstFullLine = driftRes.fullChunk.split("\n")[0];
+  const driftedObj = { ...JSON.parse(firstFullLine), step_index: 99 };
+  const physRestored = extractRestoredTurnsFromFullLines([JSON.stringify(driftedObj)], 1);
+  assert.equal(physRestored[0].lineNo, 1);
+  hydrateArchiveBaseline(driftState, 1, physRestored, { forceReset: true });
+  assert.equal(driftState.nextStepIndex, 1);
+  assert.equal(driftState.currentEpochTurns.length, 1);
+
+  const compactBackfilled = JSON.parse(deriveCompactLineFromFullLine(firstFullLine));
+  assert.equal(compactBackfilled.role, "user");
+  assert.equal(compactBackfilled.content, "a");
+
+  // 11. 功能回归：redactSecrets 不误伤合法 JSON / URL / Markdown 正文 / 代码；assistant 压缩摘要标为 COMPACTION_SUMMARY；TOOL_RESULT 回填保留工具名
+  assert.equal(
+    redactSecrets('{"max_tokens": 128000, "prompt_tokens": 100000, "tokenizer": "cl100k_base", "cookie_policy": "strict"}'),
+    '{"max_tokens": 128000, "prompt_tokens": 100000, "tokenizer": "cl100k_base", "cookie_policy": "strict"}'
+  );
+  assert.equal(
+    redactSecrets('"signature":"tools.sunset.read_source(args)"'),
+    '"signature":"tools.sunset.read_source(args)"'
+  );
+  assert.equal(
+    redactSecrets("http://localhost:3000?email=alice@example.com"),
+    "http://localhost:3000?email=alice@example.com"
+  );
+  assert.equal(
+    redactSecrets("## Authorization: how our RBAC middleware validates roles"),
+    "## Authorization: how our RBAC middleware validates roles"
+  );
+  assert.equal(
+    redactSecrets("Bearer authentication is recommended for APIs"),
+    "Bearer authentication is recommended for APIs"
+  );
+  assert.equal(
+    redactSecrets('const pwd = "/home/alice/project"'),
+    'const pwd = "/home/alice/project"'
+  );
+  assert.equal(
+    redactSecrets("curl -b cookies.txt https://example.com"),
+    "curl -b cookies.txt https://example.com"
+  );
+  assert.equal(
+    redactSecrets("mycli --secret\nnext_command_arg"),
+    "mycli --secret\nnext_command_arg"
+  );
+
+  // assistant 角色 <summary> 压缩摘要必须归档为 COMPACTION_SUMMARY
+  const asstSumState = createArchiveState();
+  hydrateArchiveBaseline(asstSumState, 0);
+  const asstSumRes = collectUnarchivedTurns(
+    [{ role: "assistant", content: "<summary>已完成阶段一</summary>" }],
+    asstSumState,
+    { isCompactionSummary: isCompactionSummaryMessage, nowIso: "2026-12-28T00:00:00Z" }
+  );
+  assert.equal(JSON.parse(asstSumRes.fullChunk).type, "COMPACTION_SUMMARY");
+
+  // deriveCompactLineFromFullLine 保留 TOOL_RESULT 的 tool_call_id / name / tools
+  const toolBackfill = JSON.parse(
+    deriveCompactLineFromFullLine(
+      JSON.stringify({
+        step_index: 5,
+        role: "tool",
+        type: "TOOL_RESULT",
+        created_at: "2026-12-28T00:00:00Z",
+        tool_call_id: "call_99",
+        name: "execute",
+        tools: ["sunset.read_source"],
+        content: "hello result",
+      })
+    )
+  );
+  assert.equal(toolBackfill.tool_call_id, "call_99");
+  assert.equal(toolBackfill.name, "execute");
+  assert.deepEqual(toolBackfill.tools, ["sunset.read_source"]);
 });
