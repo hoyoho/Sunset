@@ -194,6 +194,20 @@ function formatAssetMarkdown(relPath, spec) {
     : `[${safeAlt}](./${encodedDest})`;
 }
 
+async function isNestedDocumentDir(dirPath) {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  return entries.some(
+    (entry) =>
+      (entry.isFile() && /\.(?:md|jsonl)$/i.test(entry.name)) ||
+      (entry.isDirectory() && isVersionDirName(entry.name))
+  );
+}
+
 async function resolveAssetTarget(rootDir, versionDir, name) {
   const normalized = normalizeAssetName(name);
   const cleanVersionDir = resolveWithinRoot(rootDir, versionDir);
@@ -207,6 +221,14 @@ async function resolveAssetTarget(rootDir, versionDir, name) {
   assertNotMetaPath(rootDir, target);
   await assertRealPathWithinRoot(rootDir, target);
   await assertRealPathWithinRoot(cleanVersionDir, target);
+
+  let curDir = cleanVersionDir;
+  for (let i = 0; i < normalized.segments.length - 1; i += 1) {
+    curDir = path.join(curDir, normalized.segments[i]);
+    if (await isNestedDocumentDir(curDir)) {
+      throw new Error(`附件路径不能跨入子文档目录：${normalized.relPath}`);
+    }
+  }
 
   return {
     ...normalized,
@@ -248,9 +270,10 @@ async function decodeInputBuffer(
     const resolved = path.isAbsolute(trimmed)
       ? path.resolve(trimmed)
       : path.resolve(rootDir, trimmed);
-    if (!isOutsideRoot(path.relative(path.resolve(rootDir), resolved))) {
-      assertNotMetaPath(rootDir, resolved);
+    if (isOutsideRoot(path.relative(path.resolve(rootDir), resolved))) {
+      throw new Error('sourcePath 必须位于当前工程目录内');
     }
+    assertNotMetaPath(rootDir, resolved);
     const srcExt = path.extname(resolved).toLowerCase();
     const srcSpec = ASSET_TYPES[srcExt];
     if (!srcSpec || srcSpec.kind !== spec.kind) {
@@ -269,9 +292,10 @@ async function decodeInputBuffer(
     }
     const realSource = await fs.realpath(resolved);
     const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
-    if (!isOutsideRoot(path.relative(realRoot, realSource))) {
-      assertNotMetaPath(realRoot, realSource);
+    if (isOutsideRoot(path.relative(realRoot, realSource))) {
+      throw new Error('sourcePath 必须位于当前工程目录内');
     }
+    assertNotMetaPath(realRoot, realSource);
     if (lstat.size <= 0 || lstat.size > MAX_ASSET_BYTES) {
       throw new Error(
         lstat.size <= 0
@@ -284,16 +308,26 @@ async function decodeInputBuffer(
     if (typeof dataBase64 !== 'string') {
       throw new Error('dataBase64 必须是字符串');
     }
+    const maxEncodedLen = Math.ceil((MAX_ASSET_BYTES * 4) / 3) + 4;
+    if (dataBase64.length > maxEncodedLen + 512) {
+      throw new Error(`附件大小不能超过 ${MAX_ASSET_BYTES / (1024 * 1024)}MB`);
+    }
     let payload = dataBase64.trim();
-    const dataUrlMatch = /^\s*data:[^;,]+(?:\s*;[^;,]+)*\s*;\s*base64,([\s\S]+)$/i.exec(payload);
-    if (dataUrlMatch) {
-      payload = dataUrlMatch[1];
+    if (/^data:/i.test(payload)) {
+      const commaIdx = payload.indexOf(',');
+      if (commaIdx > 5) {
+        const meta = payload.slice(5, commaIdx);
+        const parts = meta.split(';').map((p) => p.trim().toLowerCase());
+        if (parts.slice(1).includes('base64')) {
+          payload = payload.slice(commaIdx + 1);
+        }
+      }
     }
     payload = payload.replace(/\s+/g, '');
     if (!payload || !/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 !== 0) {
       throw new Error('dataBase64 格式无效');
     }
-    if (payload.length > Math.ceil((MAX_ASSET_BYTES * 4) / 3) + 4) {
+    if (payload.length > maxEncodedLen) {
       throw new Error(`附件大小不能超过 ${MAX_ASSET_BYTES / (1024 * 1024)}MB`);
     }
     buffer = Buffer.from(payload, 'base64');
@@ -369,6 +403,7 @@ async function listAssetFiles(rootDir, versionDir) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
+        if (await isNestedDocumentDir(fullPath)) continue;
         await walk(fullPath, rel, false);
         continue;
       }

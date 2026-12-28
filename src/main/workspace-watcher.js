@@ -1,17 +1,27 @@
 const fsNative = require('node:fs');
 const path = require('node:path');
+const { samePath } = require('./storage/paths');
 const logger = require('./logger');
+
+const MAX_WATCHER_RETRIES = 3;
 
 function createWorkspaceWatcher(onChange) {
   let workspaceWatcher = null;
   let workspaceWatchRoot = null;
   let workspaceWatchTimer = null;
+  let restartTimer = null;
+  let retryCount = 0;
 
-  function stopWorkspaceWatcher() {
+  function stopWorkspaceWatcher({ keepRetries = false } = {}) {
     if (workspaceWatchTimer) {
       clearTimeout(workspaceWatchTimer);
       workspaceWatchTimer = null;
     }
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (!keepRetries) retryCount = 0;
     if (workspaceWatcher) {
       try {
         workspaceWatcher.close();
@@ -27,16 +37,20 @@ function createWorkspaceWatcher(onChange) {
     if (workspaceWatchTimer) clearTimeout(workspaceWatchTimer);
     workspaceWatchTimer = setTimeout(() => {
       workspaceWatchTimer = null;
-      if (workspaceWatchRoot === rootDir) onChange({ kind: 'fs', rootDir });
+      if (workspaceWatchRoot && samePath(workspaceWatchRoot, rootDir)) {
+        onChange({ kind: 'fs', rootDir });
+      }
     }, 180);
   }
 
-  function startWorkspaceWatcher(rootDir) {
+  function startWorkspaceWatcher(rootDir, { isRetry = false } = {}) {
     const next =
       typeof rootDir === 'string' && rootDir ? path.resolve(rootDir) : null;
 
-    if (workspaceWatcher && workspaceWatchRoot === next) return;
-    stopWorkspaceWatcher();
+    if (workspaceWatcher && workspaceWatchRoot && next && samePath(workspaceWatchRoot, next)) {
+      return;
+    }
+    stopWorkspaceWatcher({ keepRetries: isRetry });
     if (!next) return;
 
     try {
@@ -70,12 +84,26 @@ function createWorkspaceWatcher(onChange) {
             return;
           }
 
-          if (workspaceWatchRoot === next) scheduleWorkspaceFsChange(next);
+          if (workspaceWatchRoot && samePath(workspaceWatchRoot, next)) {
+            retryCount = 0;
+            scheduleWorkspaceFsChange(next);
+          }
         }
       );
       workspaceWatcher.on('error', (error) => {
-        logger.warn('watcher', '工作区文件监听出错，已停止监听', { error });
-        stopWorkspaceWatcher();
+        logger.warn('watcher', '工作区文件监听出错，尝试恢复', { error, retryCount });
+        const failedRoot = workspaceWatchRoot;
+        stopWorkspaceWatcher({ keepRetries: true });
+        if (failedRoot && retryCount < MAX_WATCHER_RETRIES) {
+          retryCount += 1;
+          const delayMs = 1000 * retryCount;
+          restartTimer = setTimeout(() => {
+            restartTimer = null;
+            if (fsNative.existsSync(failedRoot)) {
+              startWorkspaceWatcher(failedRoot, { isRetry: true });
+            }
+          }, delayMs);
+        }
       });
       workspaceWatchRoot = next;
     } catch (error) {

@@ -7,8 +7,11 @@ const {
   resolveWithinRoot,
   assertRealPathWithinRoot,
   isMetaPath,
+  pathKey,
   samePath,
 } = require('./paths');
+const { renameWithRetry } = require('./atomic');
+const { assertNotTimedOut } = require('./write-queue');
 
 const TRASH_SEGMENT = '.sunset';
 
@@ -90,6 +93,7 @@ async function deleteWithTrash(rootDir, targetPath, options = {}) {
   );
   const trashRelative = toRelative(root, trashPath);
 
+  assertNotTimedOut();
   await database.createDeleteTask(root, {
     taskId,
     targetPath: toRelative(root, target),
@@ -99,21 +103,36 @@ async function deleteWithTrash(rootDir, targetPath, options = {}) {
 
   try {
     await fs.mkdir(path.dirname(trashPath), { recursive: true });
+    await assertRealPathWithinRoot(root, path.dirname(trashPath), { allowMeta: true });
+    assertNotTimedOut();
     await database.updateDeleteTask(root, taskId, 'moving');
-    await fs.rename(target, trashPath);
+    await renameWithRetry(target, trashPath);
     await database.updateDeleteTask(root, taskId, 'moved');
 
     await database.updateDeleteTask(root, taskId, 'deleting');
-    await fs.rm(trashPath, { recursive: true, force: true });
-    await fs.rm(path.dirname(trashPath), { recursive: true, force: true });
+    let rmFailed = false;
+    try {
+      await fs.rm(trashPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await fs.rm(path.dirname(trashPath), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (rmError) {
+      rmFailed = true;
+      logger.warn('delete-protection', '清理回收站文件失败，将由后续清理兜底', {
+        taskId,
+        error: rmError,
+      });
+    }
 
     await database.updateDeleteTask(root, taskId, 'cleaning_meta');
     if (typeof options.onCleanup === 'function') {
       await options.onCleanup();
     }
 
-    await database.updateDeleteTask(root, taskId, 'done');
-    await database.removeDeleteTask(root, taskId);
+    if (!rmFailed) {
+      await database.updateDeleteTask(root, taskId, 'done');
+      await database.removeDeleteTask(root, taskId);
+    } else {
+      await database.updateDeleteTask(root, taskId, 'deleting', 'E_RM_DEFERRED');
+    }
 
     return {
       deleted: true,
@@ -148,7 +167,7 @@ async function retryDelete(rootDir, taskId, options = {}) {
     throw new Error('删除任务回收站路径不安全');
   }
   await assertRealPathWithinRoot(root, target);
-  await assertRealPathWithinRoot(root, trash);
+  await assertRealPathWithinRoot(root, trash, { allowMeta: true });
 
   const trashTaskDir = path.resolve(root, TRASH_SEGMENT, 'trash', String(task.taskId));
   const phase = String(task.phase || '');
@@ -161,17 +180,18 @@ async function retryDelete(rootDir, taskId, options = {}) {
   try {
     if (canMoveFromTarget && (await pathExists(target))) {
       await fs.mkdir(trashTaskDir, { recursive: true });
+      await assertRealPathWithinRoot(root, trashTaskDir, { allowMeta: true });
       await database.updateDeleteTask(root, taskId, 'moving');
-      await fs.rename(target, trash);
+      await renameWithRetry(target, trash);
       await database.updateDeleteTask(root, taskId, 'moved');
     }
 
     if (await pathExists(trash)) {
       await database.updateDeleteTask(root, taskId, 'deleting');
-      await fs.rm(trash, { recursive: true, force: true });
+      await fs.rm(trash, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     if (await pathExists(trashTaskDir)) {
-      await fs.rm(trashTaskDir, { recursive: true, force: true });
+      await fs.rm(trashTaskDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 
     // Only remove document metadata when target no longer exists (i.e. delete actually happened)
@@ -226,10 +246,32 @@ async function cleanupTrash(rootDir) {
         throw new Error('删除任务回收站路径不安全');
       }
       const trashExists = await pathExists(trash);
+      const targetExists = await pathExists(target);
       if (!trashExists && phase === 'failed') {
+        if (!targetExists) {
+          await database.removeDocumentState(root, target);
+          await database.removeComments(root, target);
+        }
         await database.removeDeleteTask(root, task.taskId);
         retried.push({ taskId: task.taskId, ok: true });
-      } else if (trashExists && !(await pathExists(target))) {
+      } else if (!trashExists && (phase === 'created' || phase === 'moving')) {
+        const updatedMs = task.updatedAt
+          ? Date.parse(String(task.updatedAt).replace(' ', 'T'))
+          : NaN;
+        if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > 5 * 60 * 1000) {
+          if (!targetExists) {
+            await database.removeDocumentState(root, target);
+            await database.removeComments(root, target);
+          }
+          await database.removeDeleteTask(root, task.taskId);
+          retried.push({ taskId: task.taskId, ok: true });
+        }
+      } else if (trashExists && targetExists && phase === 'failed') {
+        await assertRealPathWithinRoot(root, path.dirname(trash), { allowMeta: true });
+        await fs.rm(path.dirname(trash), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await database.removeDeleteTask(root, task.taskId);
+        retried.push({ taskId: task.taskId, ok: true });
+      } else if (trashExists && !targetExists) {
         await retryDelete(root, task.taskId, { allowMove: false });
         retried.push({ taskId: task.taskId, ok: true });
       }
@@ -248,7 +290,7 @@ async function cleanupTrash(rootDir) {
     try {
       const trash = resolveWithinRoot(root, fromRelative(root, task.trashPath));
       if (isSafeTrashTarget(root, trash, task.taskId)) {
-        referencedDirs.add(path.dirname(trash));
+        referencedDirs.add(pathKey(path.dirname(trash)));
       }
     } catch {
       // ignore invalid task paths
@@ -259,12 +301,21 @@ async function cleanupTrash(rootDir) {
   let removed = 0;
 
   try {
+    await assertRealPathWithinRoot(root, trashRoot, { allowMeta: true });
     const entries = await fs.readdir(trashRoot, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(trashRoot, entry.name);
-      if (referencedDirs.has(fullPath)) continue;
-      await fs.rm(fullPath, { recursive: true, force: true });
-      removed += 1;
+      if (referencedDirs.has(pathKey(fullPath))) continue;
+      try {
+        await assertRealPathWithinRoot(root, fullPath, { allowMeta: true });
+        await fs.rm(fullPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        removed += 1;
+      } catch (rmErr) {
+        logger.warn('delete-protection', '清理孤儿回收站目录失败', {
+          fullPath,
+          error: rmErr,
+        });
+      }
     }
   } catch {
     // trash directory does not exist or cannot be read

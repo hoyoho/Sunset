@@ -1,4 +1,3 @@
-const path = require('node:path');
 const { META_DIR_NAME } = require('./paths');
 
 const RESERVED_NAMES = new Set([
@@ -30,9 +29,18 @@ function normalizeName(value, options = {}) {
     options.metaMessage || `${field}不能使用应用元数据目录名`;
   let name = String(value ?? '').trim();
 
+  if (!name) throw new Error(`缺少${field}`);
+  if (
+    /[\\/:*?"<>|\u0000-\u001f]/.test(name) ||
+    name === '.' ||
+    name === '..'
+  ) {
+    throw new Error(`${field}包含非法字符`);
+  }
+
   if (options.stripMarkdown) {
     const extPattern = options.stripJsonl ? /\.(?:md|jsonl)$/i : /\.md$/i;
-    name = path.basename(name).replace(extPattern, '').trim();
+    name = name.replace(extPattern, '').trim();
   }
 
   if (!name) throw new Error(`缺少${field}`);
@@ -52,6 +60,9 @@ function normalizeName(value, options = {}) {
   }
   if (name.replace(/[. ]+$/, '').toLowerCase() === META_DIR_NAME) {
     throw new Error(metaMessage);
+  }
+  if (name.startsWith('.')) {
+    throw new Error(`${field}不能以 . 开头`);
   }
 
   return name;

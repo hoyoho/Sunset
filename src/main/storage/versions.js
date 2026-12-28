@@ -132,11 +132,14 @@ async function hasDocumentLeafContent(rootDir, dirPath, entries) {
   return false;
 }
 
+const MAX_FOLDER_DEPTH = 12;
+
 async function listFolders(rootDir) {
   if (typeof rootDir !== 'string') throw new Error('参数无效');
   const root = path.resolve(rootDir);
 
   async function walk(dir, depth = 0) {
+    if (depth > MAX_FOLDER_DEPTH) return [];
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -154,6 +157,7 @@ async function listFolders(rootDir) {
         (entry) =>
           entry.isDirectory() &&
           !entry.name.startsWith('.') &&
+          entry.name !== 'node_modules' &&
           !isVersionDirName(entry.name)
       )
       .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
@@ -218,20 +222,20 @@ async function scanFolder(rootDir, folderPath) {
   for (const entry of entries) {
     if (!entry.isFile()) continue;
 
-    const match = FILE_PATTERN.exec(entry.name);
-    if (match) {
-      if (type.versioned === false) continue;
+    if (type.versioned !== false) {
+      const match = FILE_PATTERN.exec(entry.name);
+      if (match) {
+        const version = match[2];
+        if (versions.has(version)) continue;
 
-      const version = match[2];
-      if (versions.has(version)) continue;
-
-      versions.set(version, {
-        version,
-        base: match[1].trim(),
-        fileName: entry.name,
-        filePath: path.join(folder, entry.name),
-      });
-      continue;
+        versions.set(version, {
+          version,
+          base: match[1].trim(),
+          fileName: entry.name,
+          filePath: path.join(folder, entry.name),
+        });
+        continue;
+      }
     }
 
     if (isPlainDocumentFile(entry.name, type)) plainFiles.push(entry.name);
@@ -268,6 +272,7 @@ module.exports = {
   FILE_PATTERN,
   VERSION_DIR_PATTERN,
   isVersionDirName,
+  hasDocumentLeafContent,
   documentFolderOfFile,
   compareVersions,
   nextVersion,

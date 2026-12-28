@@ -1,6 +1,7 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const crypto = require('node:crypto');
+const { assertNotTimedOut } = require('./write-queue');
 
 async function renameWithRetry(temp, target, beforeReplace) {
   const maxAttempts = 5;
@@ -28,6 +29,7 @@ async function writeFileAtomic(target, content, beforeReplace) {
   if (typeof target !== 'string' || (!isBuffer && typeof content !== 'string')) {
     throw new Error('参数无效');
   }
+  assertNotTimedOut();
 
   let existingMode = null;
   if (process.platform !== 'win32') {
@@ -56,7 +58,10 @@ async function writeFileAtomic(target, content, beforeReplace) {
     if (existingMode !== null) {
       await fs.chmod(temp, existingMode).catch(() => {});
     }
-    await renameWithRetry(temp, target, beforeReplace);
+    await renameWithRetry(temp, target, async () => {
+      assertNotTimedOut();
+      if (beforeReplace) await beforeReplace();
+    });
   } catch (error) {
     if (handle) {
       try {
@@ -74,13 +79,19 @@ async function writeFileAtomic(target, content, beforeReplace) {
   }
 }
 
+const TEMP_CLEANUP_MIN_AGE_MS = 60 * 1000;
+const MAX_TEMP_CLEANUP_DEPTH = 12;
+
 async function cleanupTempFiles(rootDir) {
   if (typeof rootDir !== 'string' || !rootDir) return 0;
 
   const root = path.resolve(rootDir);
+  const currentPidPrefix = `.tmp-${process.pid}-`;
+  const now = Date.now();
   let removed = 0;
 
-  async function walk(dir) {
+  async function walk(dir, depth = 0) {
+    if (depth > MAX_TEMP_CLEANUP_DEPTH) return;
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -89,6 +100,7 @@ async function cleanupTempFiles(rootDir) {
     }
 
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (
           entry.name === '.sunset' ||
@@ -98,7 +110,7 @@ async function cleanupTempFiles(rootDir) {
         ) {
           continue;
         }
-        await walk(path.join(dir, entry.name));
+        await walk(path.join(dir, entry.name), depth + 1);
         continue;
       }
 
@@ -107,8 +119,13 @@ async function cleanupTempFiles(rootDir) {
         entry.name.startsWith('.tmp-') &&
         entry.name.endsWith('.tmp')
       ) {
+        if (entry.name.startsWith(currentPidPrefix)) continue;
+        const fullPath = path.join(dir, entry.name);
         try {
-          await fs.unlink(path.join(dir, entry.name));
+          const stat = await fs.lstat(fullPath);
+          if (stat.isSymbolicLink()) continue;
+          if (now - stat.mtimeMs < TEMP_CLEANUP_MIN_AGE_MS) continue;
+          await fs.unlink(fullPath);
           removed += 1;
         } catch {
           // ignore cleanup errors
@@ -117,8 +134,8 @@ async function cleanupTempFiles(rootDir) {
     }
   }
 
-  await walk(root);
+  await walk(root, 0);
   return removed;
 }
 
-module.exports = { writeFileAtomic, cleanupTempFiles };
+module.exports = { writeFileAtomic, renameWithRetry, cleanupTempFiles };

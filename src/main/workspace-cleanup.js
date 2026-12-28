@@ -1,5 +1,6 @@
 const path = require('node:path');
 const logger = require('./logger');
+const { samePath } = require('./storage/paths');
 
 function normalizeRoot(rootDir) {
   return typeof rootDir === 'string' && rootDir
@@ -11,20 +12,30 @@ function createWorkspaceCleanup({
   cleanupTempFiles,
   cleanupTrash,
   enqueueWrite,
+  isActiveRoot = () => true,
 }) {
   let lastRoot = null;
 
   async function run(root) {
+    if (!isActiveRoot(root)) return null;
     try {
       await cleanupTempFiles(root);
     } catch (error) {
       logger.warn('workspace-cleanup', '清理临时文件失败', { root, error });
     }
-    try {
-      await cleanupTrash(root);
-    } catch (error) {
-      logger.warn('workspace-cleanup', '清理回收站失败', { root, error });
-    }
+    if (!isActiveRoot(root)) return null;
+    return enqueueWrite(
+      root,
+      async () => {
+        if (!isActiveRoot(root)) return;
+        try {
+          await cleanupTrash(root);
+        } catch (error) {
+          logger.warn('workspace-cleanup', '清理回收站失败', { root, error });
+        }
+      },
+      { timeoutMs: 0 }
+    );
   }
 
   function mark(rootDir) {
@@ -38,12 +49,10 @@ function createWorkspaceCleanup({
       lastRoot = null;
       return null;
     }
-    if (root === lastRoot) return null;
+    if (lastRoot && samePath(root, lastRoot)) return null;
 
     lastRoot = root;
-    return enqueueWrite(root, () => run(root), {
-      timeoutMs: 0,
-    }).catch((error) => {
+    return run(root).catch((error) => {
       logger.warn('workspace-cleanup', '调度后台清理任务失败', { root, error });
     });
   }
@@ -51,4 +60,4 @@ function createWorkspaceCleanup({
   return { mark, schedule };
 }
 
-module.exports = { createWorkspaceCleanup, normalizeRoot };
+module.exports = { createWorkspaceCleanup };

@@ -3,6 +3,7 @@ const { WRITE_TIMEOUT_MS } = require('../constants');
 const { pathKey } = require('./paths');
 
 const tails = new Map();
+const inflightActuals = new Map();
 const context = new AsyncLocalStorage();
 
 function createTimeoutController(timeoutMs) {
@@ -82,6 +83,9 @@ function enqueueWrite(rootDir, operation, options = {}) {
   // 否则内层会等待外层 tail，形成死锁。
   const active = context.getStore();
   if (active && active.key === key) {
+    if (active.controller?.isTimedOut?.()) {
+      return Promise.reject(timeoutError());
+    }
     return Promise.resolve().then(operation);
   }
 
@@ -111,8 +115,33 @@ function enqueueWrite(rootDir, operation, options = {}) {
   const result = previous.then(run, run);
   const tail = result
     .then(
-      () => (actual ? actual.catch(() => {}) : undefined),
-      () => (actual ? actual.catch(() => {}) : undefined)
+      () => undefined,
+      (error) => {
+        if (!actual) return undefined;
+        const settled = actual.catch(() => {});
+        const prevInflight = inflightActuals.get(key) || Promise.resolve();
+        const combinedInflight = Promise.all([prevInflight, settled]).then(() => undefined);
+        inflightActuals.set(key, combinedInflight);
+        combinedInflight.finally(() => {
+          if (inflightActuals.get(key) === combinedInflight) {
+            inflightActuals.delete(key);
+          }
+        });
+        if (error?.code !== 'WRITE_TIMEOUT') return settled;
+        let graceTimer = null;
+        return Promise.race([
+          settled,
+          new Promise((resolve) => {
+            graceTimer = setTimeout(resolve, 500);
+            graceTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+        });
+      }
     )
     .then(() => undefined);
 
@@ -147,9 +176,39 @@ function isWriteTimedOut() {
   );
 }
 
+function assertNotTimedOut() {
+  if (isWriteTimedOut()) {
+    throw timeoutError();
+  }
+}
+
+async function waitForInflightWrites(rootDir, maxWaitMs = 5000) {
+  const key = pathKey(rootDir);
+  const deadline = Date.now() + Math.max(200, Number(maxWaitMs) || 5000);
+  while (Date.now() < deadline) {
+    const tail = tails.get(key);
+    const inflight = inflightActuals.get(key);
+    const pending = [tail, inflight].filter(Boolean);
+    if (pending.length === 0) break;
+    const remaining = Math.max(50, deadline - Date.now());
+    let timer = null;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, remaining);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+}
+
 module.exports = {
   enqueueWrite,
   pauseWriteTimeout,
   resumeWriteTimeout,
   isWriteTimedOut,
+  assertNotTimedOut,
+  waitForInflightWrites,
 };

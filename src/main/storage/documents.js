@@ -5,21 +5,56 @@ const {
   resolveWithinRoot,
   assertNotMetaPath,
   assertRealPathWithinRoot,
+  samePath,
 } = require('./paths');
 const { deleteWithTrash } = require('./delete-protection');
 const { writeFileAtomic } = require('./atomic');
-const { scanFolder, nextVersion, isVersionDirName } = require('./versions');
+const { assertNotTimedOut } = require('./write-queue');
+const { scanFolder, nextVersion, isVersionDirName, hasDocumentLeafContent } = require('./versions');
 const { ASSET_TYPES, MAX_ASSET_BYTES } = require('./assets');
 const { getTypeForFolderPath } = require('../document-types');
 const { normalizeName } = require('./names');
+
+async function assertNotDocumentLeafParent(rootDir, parent) {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(parent));
+  const depth = rel ? rel.split(path.sep).filter(Boolean).length : 0;
+  if (depth < 2) return;
+  let entries;
+  try {
+    entries = await fs.readdir(parent, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const type = getTypeForFolderPath(rootDir, parent);
+  if (type.versioned === false) {
+    const folderName = path.basename(parent).toLowerCase();
+    const expectedExt = type.id === 'session-archive' ? '.jsonl' : '.md';
+    const hasSameNameDoc = entries.some(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.toLowerCase() === `${folderName}${expectedExt}`
+    );
+    if (hasSameNameDoc) {
+      throw new Error('当前目录已是文档目录，不能在其下新建子文档或子目录');
+    }
+    return;
+  }
+  if (await hasDocumentLeafContent(rootDir, parent, entries)) {
+    throw new Error('当前目录已是文档目录，不能在其下新建子文档或子目录');
+  }
+}
 
 async function createMarkdown(rootDir, folderPath, baseName) {
   if (typeof baseName !== 'string') throw new Error('参数无效');
 
   const parent = resolveWithinRoot(rootDir, folderPath);
+  if (samePath(parent, rootDir)) {
+    throw new Error('不能直接在工程根目录创建文档，请选择具体分类目录');
+  }
   assertNotMetaPath(rootDir, parent);
   await assertRealPathWithinRoot(rootDir, parent);
-  const type = getTypeForFolderPath(rootDir, folderPath);
+  await assertNotDocumentLeafParent(rootDir, parent);
+  const type = getTypeForFolderPath(rootDir, parent);
   const base = normalizeName(baseName, {
     field: '文件名称',
     stripMarkdown: true,
@@ -38,6 +73,11 @@ async function createMarkdown(rootDir, folderPath, baseName) {
     folderCreated = true;
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
+    await assertRealPathWithinRoot(rootDir, folder);
+    const existingEntries = await fs.readdir(folder);
+    if (existingEntries.length > 0) {
+      throw new Error('同名目录已存在且非空，请换一个文档名称');
+    }
   }
   await assertRealPathWithinRoot(rootDir, folder);
 
@@ -62,6 +102,7 @@ async function createMarkdown(rootDir, folderPath, baseName) {
 
   let fileCreated = false;
   try {
+    assertNotTimedOut();
     try {
       await fs.writeFile(target, '', {
         encoding: 'utf8',
@@ -73,6 +114,7 @@ async function createMarkdown(rootDir, folderPath, baseName) {
       throw error;
     }
 
+    assertNotTimedOut();
     await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
     if (fileCreated) {
@@ -168,7 +210,8 @@ async function copyAssetsBetweenDirs(
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
-    await fs.copyFile(srcPath, dstPath);
+    assertNotTimedOut();
+    await fs.copyFile(srcPath, dstPath, fs.constants.COPYFILE_EXCL);
     copiedFiles.push(dstPath);
   }
 }
@@ -194,11 +237,17 @@ async function iterateFolder(rootDir, folderPath) {
   const fileName = `${base}_v${version}.md`;
   const versionDir = path.join(folder, `_v${version}`);
   let versionDirCreated = false;
+  assertNotTimedOut();
   try {
     await fs.mkdir(versionDir);
     versionDirCreated = true;
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
+    await assertRealPathWithinRoot(rootDir, versionDir);
+    const existingInVer = await fs.readdir(versionDir);
+    if (existingInVer.length > 0) {
+      throw new Error(`版本目录 _v${version} 已存在且非空`);
+    }
   }
   await assertRealPathWithinRoot(rootDir, versionDir);
   const target = path.join(versionDir, fileName);
@@ -238,6 +287,7 @@ async function iterateFolder(rootDir, folderPath) {
       copiedFiles,
       createdDirs
     );
+    assertNotTimedOut();
     await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
     if (versionDirCreated) {
@@ -266,11 +316,16 @@ async function iterateFolder(rootDir, folderPath) {
 
 async function createDirectory(rootDir, folderPath, name) {
   const parent = resolveWithinRoot(rootDir, folderPath);
+  if (samePath(parent, rootDir)) {
+    throw new Error('不能直接在工程根目录创建目录，请选择具体分类目录');
+  }
   assertNotMetaPath(rootDir, parent);
   await assertRealPathWithinRoot(rootDir, parent);
+  await assertNotDocumentLeafParent(rootDir, parent);
   const base = normalizeName(name, { field: '目录名称' });
 
   const target = path.join(parent, base);
+  assertNotTimedOut();
   try {
     await fs.mkdir(target, { recursive: false });
   } catch (error) {
@@ -307,12 +362,16 @@ async function getDocumentState(rootDir, folderPath) {
 
 async function setDocumentState(rootDir, folderPath, status) {
   const folder = resolveWithinRoot(rootDir, folderPath);
+  if (samePath(folder, rootDir)) {
+    throw new Error('不能对工程根目录设置文档状态');
+  }
   assertNotMetaPath(rootDir, folder);
   await assertRealPathWithinRoot(rootDir, folder);
   const type = getTypeForFolderPath(rootDir, folder);
   if (type.versioned === false) {
     throw new Error('非版本化文档不支持状态流转');
   }
+  assertNotTimedOut();
   const result = await database.setDocumentStatus(rootDir, folder, status);
   return { status: result.status };
 }

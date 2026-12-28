@@ -11,9 +11,15 @@ function isOutsideRoot(relative) {
   );
 }
 
+function resolveTargetAgainstRoot(root, targetPath) {
+  return path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(root, targetPath);
+}
+
 function isMetaPath(rootDir, targetPath) {
   const root = path.resolve(rootDir);
-  const target = path.resolve(targetPath);
+  const target = resolveTargetAgainstRoot(root, targetPath);
   const relative = path.relative(root, target);
 
   if (!relative) return false;
@@ -36,7 +42,7 @@ function resolveWithinRoot(rootDir, targetPath) {
   }
 
   const root = path.resolve(rootDir);
-  const target = path.resolve(targetPath);
+  const target = resolveTargetAgainstRoot(root, targetPath);
   const relative = path.relative(root, target);
 
   if (isOutsideRoot(relative)) {
@@ -46,9 +52,13 @@ function resolveWithinRoot(rootDir, targetPath) {
   return target;
 }
 
-async function assertRealPathWithinRoot(rootDir, targetPath) {
+async function assertRealPathWithinRoot(rootDir, targetPath, options = {}) {
+  const allowMeta = options.allowMeta === true;
   const root = path.resolve(rootDir);
-  const target = path.resolve(targetPath);
+  const target = resolveTargetAgainstRoot(root, targetPath);
+  if (!allowMeta) {
+    assertNotMetaPath(root, target);
+  }
   let realRoot;
 
   try {
@@ -65,6 +75,9 @@ async function assertRealPathWithinRoot(rootDir, targetPath) {
       const relative = path.relative(realRoot, real);
       if (isOutsideRoot(relative)) {
         throw new Error('路径不在当前目录内');
+      }
+      if (!allowMeta) {
+        assertNotMetaPath(realRoot, real);
       }
       return real;
     } catch (error) {

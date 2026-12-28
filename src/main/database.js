@@ -35,7 +35,9 @@ function onDatabaseClose(listener) {
 
 function normalizeKey(rootDir, folderPath) {
   const root = path.resolve(rootDir);
-  const target = path.resolve(folderPath);
+  const target = path.isAbsolute(folderPath)
+    ? path.resolve(folderPath)
+    : path.resolve(root, folderPath);
   const relative = path.relative(root, target);
 
   if (isOutsideRoot(relative)) {
@@ -141,22 +143,21 @@ const SCHEMA_SQL = `
 `;
 
 async function openDatabase(root, key, generation) {
-  await assertRealPathWithinRoot(root, root);
+  await assertRealPathWithinRoot(root, root, { allowMeta: true });
   const metaDir = path.join(root, META_FOLDER);
-  await assertRealPathWithinRoot(root, metaDir);
+  await assertRealPathWithinRoot(root, metaDir, { allowMeta: true });
   await fs.mkdir(metaDir, { recursive: true });
-  await assertRealPathWithinRoot(root, metaDir);
+  await assertRealPathWithinRoot(root, metaDir, { allowMeta: true });
 
   const databasePath = path.join(metaDir, DATABASE_FILE);
-  await assertRealPathWithinRoot(root, databasePath);
+  await assertRealPathWithinRoot(root, databasePath, { allowMeta: true });
   const database = new DatabaseSync(databasePath);
 
   try {
-    database.exec('PRAGMA journal_mode = WAL;');
     database.exec('PRAGMA busy_timeout = 5000;');
-    database.exec('BEGIN');
+    database.exec('PRAGMA journal_mode = WAL;');
+    database.exec('BEGIN IMMEDIATE');
     database.exec(SCHEMA_SQL);
-    database.exec('COMMIT');
 
     const columns = database.prepare('PRAGMA table_info(mcp_settings)').all();
     if (!columns.some((col) => col.name === 'auth_token')) {
@@ -171,6 +172,8 @@ async function openDatabase(root, key, generation) {
         "ALTER TABLE memory_checkpoints ADD COLUMN archive_ref TEXT NOT NULL DEFAULT ''"
       );
     }
+
+    database.exec('COMMIT');
   } catch (error) {
     try {
       database.exec('ROLLBACK');
@@ -229,6 +232,8 @@ function normalizeStatus(status) {
 }
 
 async function getDocumentStatus(rootDir, folderPath) {
+  if (!(await databaseFileExists(rootDir))) return null;
+
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, folderPath);
 
@@ -267,17 +272,20 @@ async function setDocumentStatus(rootDir, folderPath, status) {
 }
 
 async function removeDocumentState(rootDir, folderPath) {
+  if (!(await databaseFileExists(rootDir))) return;
+
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, folderPath);
   const prefix = `${key}/`;
+  const prefixEnd = `${key}0`;
 
   database
     .prepare(
       `DELETE FROM document_state
        WHERE document_path = ?
-          OR substr(document_path, 1, ?) = ?`
+          OR (document_path >= ? AND document_path < ?)`
     )
-    .run(key, prefix.length, prefix);
+    .run(key, prefix, prefixEnd);
 }
 
 async function getMcpSettings(rootDir) {
@@ -342,6 +350,8 @@ function mapCommentRow(row) {
 }
 
 async function getComments(rootDir, filePath) {
+  if (!(await databaseFileExists(rootDir))) return [];
+
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, filePath);
 
@@ -422,7 +432,7 @@ async function replaceComments(rootDir, filePath, comments) {
 
   let stored = [];
 
-  database.exec('BEGIN');
+  database.exec('BEGIN IMMEDIATE');
   try {
     // 按 comment_id 保留原创建时间；内容未变则保留原更新时间
     const previous = new Map();
@@ -492,17 +502,20 @@ async function replaceComments(rootDir, filePath, comments) {
 }
 
 async function removeComments(rootDir, folderPath) {
+  if (!(await databaseFileExists(rootDir))) return;
+
   const database = await ensureDatabase(rootDir);
   const key = normalizeKey(rootDir, folderPath);
   const prefix = `${key}/`;
+  const prefixEnd = `${key}0`;
 
   database
     .prepare(
       `DELETE FROM document_comments
        WHERE file_path = ?
-          OR substr(file_path, 1, ?) = ?`
+          OR (file_path >= ? AND file_path < ?)`
     )
-    .run(key, prefix.length, prefix);
+    .run(key, prefix, prefixEnd);
 }
 
 function mapDeleteTaskRow(row) {
@@ -580,6 +593,8 @@ async function getDeleteTask(rootDir, taskId) {
 }
 
 async function listDeleteTasks(rootDir) {
+  if (!(await databaseFileExists(rootDir))) return [];
+
   const database = await ensureDatabase(rootDir);
   const rows = database
     .prepare('SELECT * FROM delete_tasks ORDER BY rowid ASC')
@@ -754,7 +769,7 @@ async function recordMemoryHits(rootDir, entryIds = []) {
        last_used_at = excluded.last_used_at`
   );
 
-  database.exec('BEGIN');
+  database.exec('BEGIN IMMEDIATE');
   try {
     for (const id of uniqueIds) {
       stmt.run(id, now);
@@ -855,7 +870,7 @@ async function upsertMemoryVectors(rootDir, provider, items = []) {
        vector_json = excluded.vector_json,
        updated_at = excluded.updated_at`
   );
-  database.exec('BEGIN');
+  database.exec('BEGIN IMMEDIATE');
   try {
     for (const item of items) {
       stmt.run(
@@ -878,6 +893,59 @@ async function upsertMemoryVectors(rootDir, provider, items = []) {
   }
 }
 
+async function pruneMemoryStats(rootDir, validEntryIds = []) {
+  if (!(await databaseFileExists(rootDir))) return 0;
+  const database = await ensureDatabase(rootDir);
+  const validSet = new Set(validEntryIds.map((id) => String(id)));
+  const rows = database
+    .prepare('SELECT entry_id FROM memory_stats')
+    .all();
+  const staleIds = rows
+    .map((r) => String(r.entry_id))
+    .filter((id) => !validSet.has(id));
+  if (staleIds.length === 0) return 0;
+  const stmt = database.prepare('DELETE FROM memory_stats WHERE entry_id = ?');
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const id of staleIds) {
+      stmt.run(id);
+    }
+    database.exec('COMMIT');
+  } catch (error) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+  return staleIds.length;
+}
+
+async function deleteMemoryVectors(rootDir, provider, entryIds = []) {
+  if (!Array.isArray(entryIds) || entryIds.length === 0) return;
+  if (!(await databaseFileExists(rootDir))) return;
+  const database = await ensureDatabase(rootDir);
+  const providerKey = String(provider ?? 'local-hybrid');
+  const stmt = database.prepare(
+    'DELETE FROM memory_vectors WHERE entry_id = ? AND provider = ?'
+  );
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const id of entryIds) {
+      stmt.run(String(id), providerKey);
+    }
+    database.exec('COMMIT');
+  } catch (error) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
 async function pruneMemoryVectors(rootDir, provider, validEntryIds = []) {
   if (!(await databaseFileExists(rootDir))) return;
   const database = await ensureDatabase(rootDir);
@@ -893,7 +961,7 @@ async function pruneMemoryVectors(rootDir, provider, validEntryIds = []) {
   const stmt = database.prepare(
     'DELETE FROM memory_vectors WHERE entry_id = ? AND provider = ?'
   );
-  database.exec('BEGIN');
+  database.exec('BEGIN IMMEDIATE');
   try {
     for (const id of staleIds) {
       stmt.run(id, providerKey);
@@ -1048,6 +1116,8 @@ module.exports = {
   getMemoryStatsMap,
   getMemoryVectors,
   upsertMemoryVectors,
+  deleteMemoryVectors,
+  pruneMemoryStats,
   pruneMemoryVectors,
   DEFAULT_EMBEDDING_SETTINGS,
   getEmbeddingSettings,

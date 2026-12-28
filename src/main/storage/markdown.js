@@ -1,7 +1,7 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const database = require('../database');
-const { resolveMarkdownPath, assertRealPathWithinRoot } = require('./paths');
+const { resolveMarkdownPath, assertRealPathWithinRoot, samePath } = require('./paths');
 const { writeFileAtomic } = require('./atomic');
 const { scanFolder, documentFolderOfFile } = require('./versions');
 const { getTypeForFolderPath } = require('../document-types');
@@ -28,10 +28,7 @@ async function assertWritableLatest(rootDir, target, options = {}) {
   const latestPath = latest ? path.resolve(latest.filePath) : null;
   const targetPath = path.resolve(target);
 
-  if (
-    !latestPath ||
-    latestPath.toLowerCase() !== targetPath.toLowerCase()
-  ) {
+  if (!latestPath || !samePath(latestPath, targetPath)) {
     throw Object.assign(new Error('仅允许编辑最大版本'), {
       code: 'STALE_VERSION', recovery: { tool: 'get_info', latestVersion: latest?.version },
     });
