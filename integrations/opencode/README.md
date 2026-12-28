@@ -40,7 +40,7 @@
 npm run opencode:install
 ```
 
-当未检测到 `dist/index.mjs` 且本机没有 `esbuild` 时，安装器会自动将完整 TypeScript 源码（`index.ts`、`inject.ts`、`endpoint.ts`、`archive.ts`）复制到插件目录，OpenCode V2（Bun 运行时）可直接加载执行。
+当未检测到 `dist/index.mjs` 且本机没有 `esbuild` 时，安装器会自动将完整 TypeScript 源码（`index.ts`、`inject.ts`、`endpoint.ts`、`archive.ts`、`archive-types.ts`、`attachments.ts`、`host-adapter.ts`、`redact.ts`）复制到插件目录，OpenCode V2（Bun 运行时）可直接加载执行。
 
 按需安装到指定范围或覆盖默认参数：
 
@@ -101,6 +101,8 @@ node integrations/opencode/bin/install.mjs --project <目标工程目录> --role
 ```
 
 - **端点解析顺序**：当前工程 `mcp.servers.sunset` / `mcp.sunset` → `SUNSET_MCP_URL` 环境变量 → 插件 `options.sunsetUrl` → 全局 `mcp.servers.sunset` / `mcp.sunset` → 默认本地端口（仅在会话中检测到 Sunset MCP 工具且未显式禁用时回退）。
+- **工程级端点与局域网 / VPN 安全边界**：为防止打开不可信仓库时静默外泄上下文，工程级 `opencode.json` / `opencode.jsonc` 默认仅放行**本机环回与局域网/VPN 私网地址**（`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`、`fc00::/7`，排除云元数据地址且路径须以 `/mcp` 结尾），拦截工程级公网地址。若确需在工程配置中连接公网远端地址，可显式设置环境变量 `SUNSET_ALLOW_REMOTE_PROJECT_MCP=1`，或改用全局安装 `--global --url`。
+- **环境变量占位符**：配置中的 `{env:...}` 仅允许展开 `SUNSET_MCP_TOKEN` 与 `SUNSET_MCP_URL`（不会展开宿主任意密钥环境变量）。跨机/局域网工程配置推荐写成 `"headers": { "Authorization": "Bearer {env:SUNSET_MCP_TOKEN}" }`，避免把明文密钥提交到代码仓库。
 - **静默保护**：若当前工程与全局均未配置 Sunset MCP、Sunset MCP 被设为 `"enabled": false` 或 Sunset MCP 服务离线不可达，插件会自动完全静默，不注入任何提示，也不截断或归档任何消息。
 - **插件可选项**：默认开启 `archiveSession`、`outputTruncateChars: 16000`、`foldOldOutputs` 与 `autoBrief`，均可在 `opencode.jsonc` 的插件 `options` 中调整。
 
@@ -113,7 +115,7 @@ node integrations/opencode/bin/install.mjs --project <目标工程目录> --role
 | `--global` / `--project <dir>` | 安装到全局配置目录（默认）或指定业务工程 |
 | `--role <name>` | 设置默认角色（如 `DEV` / `ARCH` / `TEST`） |
 | `--url <sunsetUrl>` | 设置 Sunset MCP 地址（默认 `http://127.0.0.1:3927/mcp`） |
-| `--token <authToken>` | 设置 Bearer Token（仅远端监听鉴权时需要） |
+| `--token <authToken>` | 设置 Bearer Token（仅远端/局域网鉴权时需要；`--project` 场景推荐配合 `{env:SUNSET_MCP_TOKEN}` 避免明文入库） |
 | `--pulse-interval <n>` | 写入脉冲步数阈值（默认 `15`，`0` 关闭） |
 | `--no-auto-checkpoint` | 关闭压缩时自动调用 `save_checkpoint` |
 | `--no-cold-start` | 关闭新会话首轮冷启动提示 |
