@@ -9,13 +9,6 @@ const STRICT_ID_PREFIXES = new Set([
 
 const REF_PATTERN = /\b(SR|AR|TC|BUG|CHANGE|ISSUE|IR|RR|AC)-\d+\b/gi;
 
-const REF_FIELDS_BY_TYPE = {
-  'system-requirement': ['source', 'trace'],
-  'allocated-requirement': ['parentSr', 'designTrace', 'dependency'],
-  'test-case': ['source'],
-  'commit-record': ['requirement', 'bug', 'testCases', 'trace'],
-};
-
 const UPSTREAM_REF_FIELDS_BY_TYPE = {
   'system-requirement': ['source'],
   'allocated-requirement': ['parentSr', 'designTrace', 'dependency'],
@@ -43,10 +36,6 @@ function extractFieldsRefs(record, fieldKeys) {
   }
 
   return [...refs];
-}
-
-function extractReferences(record) {
-  return extractFieldsRefs(record, REF_FIELDS_BY_TYPE[record.typeId]);
 }
 
 function extractUpstreamReferences(record) {
@@ -92,7 +81,6 @@ function analyzeTraceability(records, options = {}) {
     const node = {
       ...raw,
       id,
-      refs: extractReferences({ ...raw, id }),
       upstreamRefs: extractUpstreamReferences({ ...raw, id }),
       downstreamRefs: extractDownstreamReferences({ ...raw, id }),
     };
@@ -129,7 +117,7 @@ function analyzeTraceability(records, options = {}) {
       });
     }
 
-    const upstream = root.refs.map((targetId) => {
+    const upstream = root.upstreamRefs.map((targetId) => {
       const target = byId.get(targetId);
       return target ? summarizeRecord(target) : { id: targetId, external: true };
     });
@@ -166,7 +154,7 @@ function analyzeTraceability(records, options = {}) {
 
   const brokenReferences = [];
   for (const node of nodes) {
-    for (const targetId of [...node.refs, ...node.downstreamRefs]) {
+    for (const targetId of new Set([...node.upstreamRefs, ...node.downstreamRefs])) {
       if (!byId.has(targetId) && STRICT_ID_PREFIXES.has(prefixOf(targetId))) {
         brokenReferences.push({
           sourceId: node.id,

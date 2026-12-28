@@ -350,7 +350,7 @@ test('项目记忆增删改查需要删除确认', async () => {
       content: '统一使用 pnpm。'
     });
     assert.ok(added.id.startsWith('mem-'));
-    assert.equal(added.id.length, 12);
+    assert.match(added.id, /^mem-[0-9a-f]{12}$/);
 
     const list = await service.listMemoryEntriesByFile(ctx.root, memory.filePath);
     assert.equal(list.entries.length, 1);
@@ -905,34 +905,45 @@ test('系统检视回归：listFolders 杂项 .md 不遮蔽子树、createMarkdo
 
     // 4. 拦截版本目录内部通过 symlink/junction 逃逸到上一版本的路径
     const escapeLink = path.join(path.dirname(v2.filePath), 'escape_v1');
-    fs.symlinkSync(
-      path.dirname(doc1.filePath),
-      escapeLink,
-      process.platform === 'win32' ? 'junction' : 'dir'
-    );
-    await assert.rejects(
-      workspace.readAsset('04_架构设计', '附件护栏', {
-        name: 'escape_v1/sub/pic.png',
-      }),
-      /不在当前目录内/
-    );
+    let symlinkSupported = true;
+    try {
+      fs.symlinkSync(
+        path.dirname(doc1.filePath),
+        escapeLink,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+    } catch (err) {
+      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+        symlinkSupported = false;
+      } else {
+        throw err;
+      }
+    }
+    if (symlinkSupported) {
+      await assert.rejects(
+        workspace.readAsset('04_架构设计', '附件护栏', {
+          name: 'escape_v1/sub/pic.png',
+        }),
+        /不在当前目录内/
+      );
 
-    // 5. 父目录符号链接指向 .sunset 时，sourcePath 也必须被 realpath 拦截
-    const metaLinkDir = path.join(ctx.root, 'link_to_meta');
-    fs.mkdirSync(path.join(ctx.root, '.sunset'), { recursive: true });
-    fs.writeFileSync(path.join(ctx.root, '.sunset', 'secret.json'), '{"k":1}', 'utf8');
-    fs.symlinkSync(
-      path.join(ctx.root, '.sunset'),
-      metaLinkDir,
-      process.platform === 'win32' ? 'junction' : 'dir'
-    );
-    await assert.rejects(
-      workspace.saveAsset('04_架构设计', '附件护栏', {
-        name: 'leak.json',
-        sourcePath: path.join(metaLinkDir, 'secret.json'),
-      }),
-      /元数据目录/
-    );
+      // 5. 父目录符号链接指向 .sunset 时，sourcePath 也必须被 realpath 拦截
+      const metaLinkDir = path.join(ctx.root, 'link_to_meta');
+      fs.mkdirSync(path.join(ctx.root, '.sunset'), { recursive: true });
+      fs.writeFileSync(path.join(ctx.root, '.sunset', 'secret.json'), '{"k":1}', 'utf8');
+      fs.symlinkSync(
+        path.join(ctx.root, '.sunset'),
+        metaLinkDir,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+      await assert.rejects(
+        workspace.saveAsset('04_架构设计', '附件护栏', {
+          name: 'leak.json',
+          sourcePath: path.join(metaLinkDir, 'secret.json'),
+        }),
+        /元数据目录/
+      );
+    }
 
     // 6. 中文全角空格 \u3000 文件名应正确 UTF-8 编码并返回 encodedRelativePath
     const spaceSaved = await workspace.saveAsset('04_架构设计', '附件护栏', {
@@ -941,6 +952,92 @@ test('系统检视回归：listFolders 杂项 .md 不遮蔽子树、createMarkdo
     });
     assert.equal(spaceSaved.encodedRelativePath, './测试%E3%80%80图.png');
     assert.equal(spaceSaved.markdown, '![测试\u3000图](./测试%E3%80%80图.png)');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('安全检视回归：非空子目录禁止删除、sourcePath 越界拦截与 saveComments 权限校验', async () => {
+  const ctx = createContext();
+  try {
+    const { workspace, service } = await ctx.setup();
+
+    // 1. 创建二级子目录并在其下放置文档，禁止通过 deleteDirectory 绕过非空校验递归删除
+    await workspace.createDirectory('12_综合目录', '子模块');
+    await workspace.createFile('12_综合目录/子模块', '子文档');
+
+    await assert.rejects(
+      workspace.deleteDirectory('12_综合目录', '子模块'),
+      /非空/
+    );
+    await assert.rejects(
+      service.deleteDirectory(ctx.root, path.join(ctx.root, '12_综合目录', '子模块')),
+      /非空/
+    );
+
+    // 2. sourcePath 不允许读取工作区外的宿主机文件
+    await workspace.createFile('04_架构设计', '附件边界');
+    const outsideFile = path.join(os.tmpdir(), `sunset-outside-${Date.now()}.txt`);
+    fs.writeFileSync(outsideFile, 'host secret', 'utf8');
+    try {
+      await assert.rejects(
+        workspace.saveAsset('04_架构设计', '附件边界', {
+          name: 'leak.txt',
+          sourcePath: outsideFile,
+        }),
+        /工程目录内/
+      );
+    } finally {
+      fs.rmSync(outsideFile, { force: true });
+    }
+
+    // 3. archiveSession(format="markdown") 沿用 13_会话历史 统一的 .jsonl 后缀并可被 readSource 正常回读
+    const mdArchived = await workspace.archiveSession({
+      sessionId: 'ses-md-check',
+      document: 'summary',
+      format: 'markdown',
+      mode: 'replace',
+      content: '## 摘要\n测试 Markdown 归档回读',
+    });
+    assert.equal(mdArchived.fileName, 'summary.jsonl');
+    const mdRead = await workspace.readSource('13_会话历史/ses-md-check', 'summary');
+    assert.match(mdRead.content, /测试 Markdown 归档回读/);
+
+    // 4. 非版本化目录中以 _v<数字> 命名的文档（如 API_v2）必须可被正常扫描与读取
+    await workspace.createFile('12_综合目录', 'API_v2');
+    const v2Info = await workspace.getInfo('12_综合目录', 'API_v2');
+    assert.equal(v2Info.document, 'API_v2');
+    assert.equal(v2Info.latestVersion, '0.1');
+
+    // 5. 自检高危回归：工作区从 A 切到 B 时，A 队列中待执行的写操作必须中止，绝不跨工程写入 B
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-switch-b-'));
+    try {
+      await files.initializeFolders(rootB);
+      let activeRoot = ctx.root;
+      const switchable = createWorkspaceService(() => activeRoot);
+      const { enqueueWrite } = require('../src/main/storage/write-queue');
+      let releaseFirst;
+      let markStarted;
+      const firstStarted = new Promise((resolve) => { markStarted = resolve; });
+      const firstHolding = enqueueWrite(
+        ctx.root,
+        () => new Promise((resolve) => {
+          releaseFirst = resolve;
+          markStarted();
+        })
+      );
+      await firstStarted;
+      const queuedWriteA = switchable.createFile('12_综合目录', '仅属A的文档');
+      activeRoot = rootB;
+      releaseFirst();
+      await firstHolding;
+      await assert.rejects(queuedWriteA, /工作区已切换/);
+      const existsInB = fs.existsSync(path.join(rootB, '12_综合目录', '仅属A的文档'));
+      assert.equal(existsInB, false, '切工作区后 A 的排队写入绝不可落入 B');
+    } finally {
+      database.closeDatabase(rootB);
+      fs.rmSync(rootB, { recursive: true, force: true });
+    }
   } finally {
     ctx.cleanup();
   }

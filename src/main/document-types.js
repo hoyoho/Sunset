@@ -439,7 +439,9 @@ function getTypeForFolderPath(rootDir, folderPath) {
   }
 
   const root = path.resolve(rootDir);
-  const target = path.resolve(folderPath);
+  const target = path.isAbsolute(folderPath)
+    ? path.resolve(folderPath)
+    : path.resolve(root, folderPath);
   const relative = path.relative(root, target);
 
   if (!relative || isOutsideRoot(relative)) {

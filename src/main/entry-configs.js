@@ -82,7 +82,7 @@ const ENTRY_CONFIGS = {
     idLabel: 'ID',
     idKey: 'id',
     required: ['content'],
-    nextId: () => `mem-${crypto.randomBytes(4).toString('hex')}`,
+    nextId: () => `mem-${crypto.randomBytes(6).toString('hex')}`,
   },
   'commit-record': {
     fields: COMMIT_FIELDS,

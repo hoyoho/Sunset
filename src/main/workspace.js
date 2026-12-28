@@ -1,5 +1,6 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const files = require('./files');
 const {
   STATUS_LABELS,
@@ -32,18 +33,10 @@ const {
   enqueueWrite,
   pauseWriteTimeout,
   resumeWriteTimeout,
-  isWriteTimedOut,
+  assertNotTimedOut,
 } = require('./storage/write-queue');
-
-function assertNotTimedOut() {
-  if (isWriteTimedOut()) {
-    throw Object.assign(new Error('写操作已超时，已中止写入'), {
-      code: 'WRITE_TIMEOUT',
-    });
-  }
-}
 const { normalizeName } = require('./storage/names');
-const { assertRealPathWithinRoot } = require('./storage/paths');
+const { assertRealPathWithinRoot, samePath } = require('./storage/paths');
 const { stamp } = require('./time');
 const {
   requireCapability,
@@ -170,7 +163,7 @@ function toolChoices(info) {
     const availableTools = mcpTools.filter((name) =>
       name === 'get_info' || (create && name === 'create_file')
       || (create && capabilities.createDirectory && name === 'create_directory')
-      || (name === 'delete_directory' && capabilities.delete)
+      || (name === 'delete_directory' && capabilities.delete && String(info.category || '').includes('/'))
     );
     return { availableTools, suggestedTools: availableTools.filter((name) => name.startsWith('create_')) };
   }
@@ -317,12 +310,32 @@ function createWorkspaceService(getRootDir, options = {}) {
     }
   }
 
+  const pinnedWriteRoot = new AsyncLocalStorage();
+
   function getRoot() {
     const root = getRootDir();
     if (typeof root !== 'string' || !root) {
       throw new Error('工作区未打开');
     }
+    const pinned = pinnedWriteRoot.getStore();
+    if (pinned && !samePath(pinned, root)) {
+      throw new Error('工作区已切换，操作已取消');
+    }
     return root;
+  }
+
+  function runPinnedWrite(root, fn) {
+    return enqueueWrite(root, () =>
+      pinnedWriteRoot.run(root, () => {
+        getRoot();
+        return fn();
+      })
+    );
+  }
+
+  function runPinned(fn) {
+    const pinnedRoot = getRoot();
+    return pinnedWriteRoot.run(pinnedRoot, () => fn(pinnedRoot));
   }
 
   function safeName(value, field) {
@@ -565,10 +578,7 @@ function createWorkspaceService(getRootDir, options = {}) {
       let latestContent = '';
       const versionInfos = await Promise.all(
         versions.map(async (item) => {
-          const text = (await fs.readFile(item.filePath, 'utf8')).replace(
-            /^\uFEFF/,
-            ''
-          );
+          const text = await files.readMarkdownText(root, item.filePath);
           const itemStatus =
             item.version === max.version ? status : 'stale';
           if (item.version === max.version) latestContent = text;
@@ -687,16 +697,17 @@ function createWorkspaceService(getRootDir, options = {}) {
         folder,
         fileName
       );
+      const docName = path.basename(result.folderPath);
 
       notify({
         kind: 'create',
         category: categoryName,
-        document: fileName,
+        document: docName,
       });
 
       return {
         category: categoryName,
-        document: fileName,
+        document: docName,
         version: '0.1',
         fileName: result.fileName,
       };
@@ -820,27 +831,25 @@ function createWorkspaceService(getRootDir, options = {}) {
         if (!args.entryId) throw new Error('缺少 entryId');
         assertEntryHash(data.raw, args.entryId, args.expectHash, config);
         result = deleteEntry(data.raw, args.entryId, config);
-        // skipConfirm 仅供 GUI 调用（GUI 已经弹过确认框）。
-        if (caps.typeId === 'project-memory' && options.skipConfirm !== true) {
-          const accepted = await confirmWithPause({
-            category: categoryKey(category),
-            document: safeName(document, '文档'),
-            kind: 'memory-entry',
-            entryId: String(args.entryId),
-            title: result.entry.title,
-          });
-          if (!accepted) throw new Error('用户取消删除');
-        }
       } else {
         throw new Error(`不支持的 operation：${operation}`);
       }
 
       assertNotTimedOut();
-      await files.writeMarkdownContent(
+      const hasComments = Array.isArray(data.comments) && data.comments.length > 0;
+      const writeRes = await files.writeMarkdownContent(
         root,
         target.filePath,
-        result.content
+        result.content,
+        { baseContent: data.raw, requireExactBase: hasComments }
       );
+      if (writeRes?.conflict) {
+        throw Object.assign(
+          new Error('文档在编辑期间被外部修改并产生冲突，请重新读取后再操作'),
+          { code: 'CONFLICT' }
+        );
+      }
+      const writtenContent = writeRes?.merged ? writeRes.content : result.content;
 
       if (Array.isArray(data.comments) && data.comments.length > 0) {
         if (operation === 'delete') {
@@ -873,7 +882,7 @@ function createWorkspaceService(getRootDir, options = {}) {
       const located =
         operation === 'delete'
           ? null
-          : findEntry(result.content, result.entry.id, config);
+          : findEntry(writtenContent, result.entry.id, config);
       const changed =
         operation === 'delete'
           ? []
@@ -948,11 +957,19 @@ function createWorkspaceService(getRootDir, options = {}) {
           );
 
       assertNotTimedOut();
-      await files.writeMarkdownContent(
+      const hasComments = Array.isArray(data.comments) && data.comments.length > 0;
+      const writeRes = await files.writeMarkdownContent(
         root,
         target.filePath,
-        result.content
+        result.content,
+        { baseContent: data.raw, requireExactBase: hasComments }
       );
+      if (writeRes?.conflict) {
+        throw Object.assign(
+          new Error('文档在编辑期间被外部修改并产生冲突，请重新读取后再操作'),
+          { code: 'CONFLICT' }
+        );
+      }
 
       notify({
         kind: 'source',
@@ -1065,19 +1082,21 @@ function createWorkspaceService(getRootDir, options = {}) {
           throw new Error('一级目录不支持删除目录');
         }
         const folder = folderOf(category);
-        requireCapability(root, folder, 'delete');
-        await assertRealPathWithinRoot(root, folder);
-        let entries;
+        const validateEmptyCategory = async () => {
+          requireCapability(root, folder, 'delete');
+          await assertRealPathWithinRoot(root, folder);
+          let entries;
+          try {
+            entries = await fs.readdir(folder);
+          } catch {
+            throw new Error('目录不存在');
+          }
+          if (entries.length > 0) {
+            throw new Error('分类目录非空，请先删除其内容');
+          }
+        };
 
-        try {
-          entries = await fs.readdir(folder);
-        } catch {
-          throw new Error('目录不存在');
-        }
-
-        if (entries.length > 0) {
-          throw new Error('分类目录非空，请先删除其内容');
-        }
+        await validateEmptyCategory();
 
         if (
           !(await confirmWithPause({
@@ -1087,37 +1106,71 @@ function createWorkspaceService(getRootDir, options = {}) {
         ) {
           throw new Error('用户取消删除');
         }
-        assertNotTimedOut();
 
-        await files.deleteDirectory(root, folder);
-        notify({
-          kind: 'delete',
-          category: categoryName,
-          document: null,
+        return enqueueWrite(root, async () => {
+          if (root !== getRoot()) throw new Error('工作区已切换，删除已取消');
+          await validateEmptyCategory();
+          assertNotTimedOut();
+          await files.deleteDirectory(root, folder);
+          notify({
+            kind: 'delete',
+            category: categoryName,
+            document: null,
+          });
+          return { category: categoryName, deleted: true };
         });
-
-        return { category: categoryName, deleted: true };
       }
 
       const documentName = safeName(document, '文档');
       const folder = folderOf(category, documentName);
-      requireCapability(root, folder, 'delete');
-      const scan = await files.scanFolder(root, folder);
+      const validateDocumentFolder = async () => {
+        requireCapability(root, folder, 'delete');
+        const scan = await files.scanFolder(root, folder);
+        if (!scan.exists) throw new Error('文件视图不存在');
 
-      if (!scan.exists) throw new Error('文件视图不存在');
+        const versions = scan.versions || [];
+        if (versions.length > 0) {
+          const type = getTypeForFolderPath(root, folder);
+          if (type.versioned === false) {
+            const checkNestedDocuments = async (dirPath, depth = 0) => {
+              if (depth > 12) {
+                throw new Error('分类目录包含深层子目录，请先清理后再删除');
+              }
+              await assertRealPathWithinRoot(root, dirPath);
+              const dirEntries = await fs.readdir(dirPath, { withFileTypes: true });
+              for (const entry of dirEntries) {
+                if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith('.')) {
+                  continue;
+                }
+                const childDir = path.join(dirPath, entry.name);
+                const subScan = await files.scanFolder(root, childDir);
+                if (subScan.versions.length > 0) {
+                  throw new Error('分类目录包含子文档，请先删除子文档');
+                }
+                await checkNestedDocuments(childDir, depth + 1);
+              }
+            };
+            await checkNestedDocuments(folder);
+          }
+          const state = await files.getDocumentState(root, folder);
+          const status = state.status || 'baseline';
+          requireStateCapability(
+            root,
+            folder,
+            status,
+            'canDeleteDocument',
+            '当前状态不可删除'
+          );
+        } else {
+          await assertRealPathWithinRoot(root, folder);
+          const entries = await fs.readdir(folder);
+          if (entries.length > 0) {
+            throw new Error('目录非空，请先删除其内容');
+          }
+        }
+      };
 
-      const versions = scan.versions || [];
-      if (versions.length > 0) {
-        const state = await files.getDocumentState(root, folder);
-        const status = state.status || 'baseline';
-        requireStateCapability(
-          root,
-          folder,
-          status,
-          'canDeleteDocument',
-          '当前状态不可删除'
-        );
-      }
+      await validateDocumentFolder();
 
       if (
         !(await confirmWithPause({
@@ -1127,20 +1180,23 @@ function createWorkspaceService(getRootDir, options = {}) {
       ) {
         throw new Error('用户取消删除');
       }
-      assertNotTimedOut();
 
-      await files.deleteDirectory(root, folder);
-      notify({
-        kind: 'delete',
-        category: categoryName,
-        document: documentName,
+      return runPinnedWrite(root, async () => {
+        await validateDocumentFolder();
+        assertNotTimedOut();
+        await files.deleteDirectory(root, folder);
+        notify({
+          kind: 'delete',
+          category: categoryName,
+          document: documentName,
+        });
+
+        return {
+          category: categoryName,
+          document: documentName,
+          deleted: true,
+        };
       });
-
-      return {
-        category: categoryName,
-        document: documentName,
-        deleted: true,
-      };
     },
 
     async deleteFile(category, document) {
@@ -1186,10 +1242,72 @@ function createWorkspaceService(getRootDir, options = {}) {
 
   Object.assign(service, memoryOps, reviewOps, sessionOps, assetOps);
 
+  const rawPatchEntry = service.patchEntry;
+  service.patchEntry = async (category, document, args = {}, options = {}) => {
+    const pinnedRoot = getRoot();
+    const operation = args?.operation || 'insert';
+    if (operation === 'delete' && options?.skipConfirm !== true) {
+      const { folder, target, status } = await pinnedWriteRoot.run(
+        pinnedRoot,
+        () => versionState(category, document, args.version)
+      );
+      const caps = requireCapability(pinnedRoot, folder, 'writeEntries', status);
+      if (caps.typeId === 'project-memory') {
+        if (!args.entryId) throw new Error('缺少 entryId');
+        const config = getEntryConfig(caps.typeId);
+        if (!config) throw new Error('当前文件类型缺少条目配置');
+        const data = await files.assertWritableLatest(pinnedRoot, target.filePath);
+        assertEntryHash(data.raw, args.entryId, args.expectHash, config);
+        const confirmedHash = findEntry(data.raw, args.entryId, config)?.hash;
+        const preview = deleteEntry(data.raw, args.entryId, config);
+        const accepted = await confirmDelete({
+          category: categoryKey(category),
+          document: safeName(document, '文档'),
+          kind: 'memory-entry',
+          entryId: String(args.entryId),
+          title: preview.entry.title,
+        });
+        if (!accepted) throw new Error('用户取消删除');
+        const effectiveExpectHash =
+          typeof args.expectHash === 'string' && args.expectHash.trim()
+            ? args.expectHash
+            : confirmedHash;
+        return runPinnedWrite(pinnedRoot, () =>
+          rawPatchEntry.call(
+            service,
+            category,
+            document,
+            {
+              ...args,
+              expectHash: effectiveExpectHash,
+            },
+            {
+              ...options,
+              skipConfirm: true,
+            }
+          )
+        );
+      }
+    }
+    return runPinnedWrite(pinnedRoot, () =>
+      rawPatchEntry.call(service, category, document, args, options)
+    );
+  };
+
+  for (const name of [
+    'searchMemory',
+    'getContextBrief',
+    'auditMemory',
+    'getCheckpoint',
+  ]) {
+    const original = service[name];
+    service[name] = (...args) =>
+      runPinned(() => original.apply(service, args));
+  }
+
   for (const name of [
     'createFile',
     'createDirectory',
-    'patchEntry',
     'saveMemory',
     'saveCheckpoint',
     'archiveSession',
@@ -1201,12 +1319,13 @@ function createWorkspaceService(getRootDir, options = {}) {
     'updateComment',
     'deleteComment',
     'writeSource',
-    'deleteDirectory',
     'setStatus',
   ]) {
     const original = service[name];
-    service[name] = (...args) =>
-      enqueueWrite(getRoot(), () => original.apply(service, args));
+    service[name] = (...args) => {
+      const pinnedRoot = getRoot();
+      return runPinnedWrite(pinnedRoot, () => original.apply(service, args));
+    };
   }
 
   return service;

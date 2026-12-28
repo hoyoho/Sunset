@@ -13,15 +13,12 @@ function countOccurrences(content, needle) {
 }
 
 function resolveTargetPair(source, oldString, newString) {
+  const sourceHasCrlf = source.includes('\r\n');
   let targetOld = oldString;
   let targetNew = newString;
   let count = countOccurrences(source, targetOld);
 
-  if (
-    count === 0 &&
-    source.includes('\r\n') &&
-    !oldString.includes('\r\n')
-  ) {
+  if (count === 0 && sourceHasCrlf && !oldString.includes('\r\n')) {
     const crlfOld = oldString.replace(/\r?\n/g, '\r\n');
     const crlfCount = countOccurrences(source, crlfOld);
     if (crlfCount > 0) {
@@ -29,6 +26,18 @@ function resolveTargetPair(source, oldString, newString) {
       targetNew = newString.replace(/\r?\n/g, '\r\n');
       count = crlfCount;
     }
+  } else if (count === 0 && !sourceHasCrlf && oldString.includes('\r\n')) {
+    const lfOld = oldString.replace(/\r\n/g, '\n');
+    const lfCount = countOccurrences(source, lfOld);
+    if (lfCount > 0) {
+      targetOld = lfOld;
+      targetNew = newString.replace(/\r\n/g, '\n');
+      count = lfCount;
+    }
+  } else if (count > 0 && sourceHasCrlf && targetNew.includes('\n') && !targetNew.includes('\r\n')) {
+    targetNew = targetNew.replace(/\r?\n/g, '\r\n');
+  } else if (count > 0 && !sourceHasCrlf && targetNew.includes('\r\n')) {
+    targetNew = targetNew.replace(/\r\n/g, '\n');
   }
 
   return { targetOld, targetNew, count };

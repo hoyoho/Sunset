@@ -1,4 +1,5 @@
 const path = require('node:path');
+const crypto = require('node:crypto');
 const files = require('./files');
 const database = require('./database');
 const {
@@ -13,12 +14,15 @@ const {
   requireStateCapability,
 } = require('./access-policy');
 const { enqueueWrite } = require('./storage/write-queue');
-const { isOutsideRoot, samePath } = require('./storage/paths');
+const {
+  assertRealPathWithinRoot,
+  isOutsideRoot,
+  samePath,
+} = require('./storage/paths');
 const { entriesView } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
 const { diffLines } = require('./diff');
 const { saveAssetFile, diffAssetDirs } = require('./storage/assets');
-const { assertRealPathWithinRoot } = require('./storage/paths');
 
 function createDocumentService(getRootDir, options = {}) {
   const workspace = createWorkspaceService(getRootDir, options);
@@ -142,6 +146,9 @@ function createDocumentService(getRootDir, options = {}) {
     },
 
     saveComments: async (rootDir, filePath, comments) => {
+      if (!Array.isArray(comments)) {
+        throw new Error('评论参数无效');
+      }
       const root = rootOf(rootDir);
       const folder = folderOfFile(root, filePath);
       const caps = requireCapability(root, folder, 'comment');
@@ -159,15 +166,103 @@ function createDocumentService(getRootDir, options = {}) {
       const status = await getFolderStatus(root, folder);
       const stateCaps = getCapabilities(root, folder, status);
       const existing = await files.readMarkdown(root, filePath);
-      const oldCount = Array.isArray(existing.comments)
-        ? existing.comments.length
-        : 0;
-      const newCount = Array.isArray(comments) ? comments.length : 0;
-      const key = newCount > oldCount ? 'canAddComment' : 'canModifyComment';
-      if (!stateCaps.state || stateCaps.state[key] !== true) {
+      const oldList = Array.isArray(existing.comments) ? existing.comments : [];
+      const oldById = new Map();
+      oldList.forEach((item, idx) => {
+        const key = item && item.id ? `id:${item.id}` : `idx:${idx}`;
+        oldById.set(key, item);
+      });
+      const lineCount = Math.max(String(existing.content || '').split('\n').length, 1);
+      const newList = [];
+      const seenInputIds = new Set();
+      comments.forEach((rawItem, idx) => {
+        if (!rawItem || typeof rawItem !== 'object') {
+          throw new Error('评论项格式无效');
+        }
+        const text = typeof rawItem.text === 'string' ? rawItem.text.trim() : '';
+        if (!text) {
+          throw new Error('评论内容不能为空');
+        }
+        const lineNum = Math.trunc(Number(rawItem.line));
+        const rawId = rawItem.id !== undefined && rawItem.id !== null ? String(rawItem.id).trim() : '';
+        const prev = oldById.get(rawId ? `id:${rawId}` : `idx:${idx}`);
+        const unchangedOutOfRange =
+          prev && Number(prev.line) === lineNum && lineNum >= 1;
+        if (
+          !Number.isFinite(lineNum) ||
+          lineNum < 1 ||
+          (lineNum > lineCount && !unchangedOutOfRange)
+        ) {
+          throw new Error(`评论行号超出范围（1-${lineCount}）`);
+        }
+        if (rawId) {
+          if (seenInputIds.has(rawId)) {
+            throw new Error(`存在重复的评论 ID：${rawId}`);
+          }
+          seenInputIds.add(rawId);
+        }
+        const normalizedItem = {
+          ...rawItem,
+          line: lineNum,
+          text,
+        };
+        if (rawId) {
+          normalizedItem.id = rawId;
+        } else {
+          delete normalizedItem.id;
+        }
+        newList.push(normalizedItem);
+      });
+      let hasAdded = false;
+      let hasModifiedOrDeleted = false;
+      const seenKeys = new Set();
+      newList.forEach((item, idx) => {
+        const key = item && item.id ? `id:${item.id}` : `idx:${idx}`;
+        const prev = oldById.get(key);
+        if (!prev || seenKeys.has(key)) {
+          hasAdded = true;
+          return;
+        }
+        seenKeys.add(key);
+        if (
+          Number(prev.line) !== Number(item.line) ||
+          String(prev.quote ?? '') !== String(item.quote ?? '') ||
+          String(prev.text ?? '') !== String(item.text ?? '') ||
+          String(prev.role ?? '') !== String(item.role ?? '')
+        ) {
+          hasModifiedOrDeleted = true;
+        }
+      });
+      for (const key of oldById.keys()) {
+        if (!seenKeys.has(key)) {
+          hasModifiedOrDeleted = true;
+          break;
+        }
+      }
+      if (hasModifiedOrDeleted && (!stateCaps.state || stateCaps.state.canModifyComment !== true)) {
         throw new Error('当前状态不可修改评论');
       }
-      return files.saveComments(root, filePath, comments);
+      if (hasAdded && (!stateCaps.state || stateCaps.state.canAddComment !== true)) {
+        throw new Error('当前状态不可新增评论');
+      }
+      if (
+        !hasAdded &&
+        !hasModifiedOrDeleted &&
+        (!stateCaps.state ||
+          (stateCaps.state.canAddComment !== true && stateCaps.state.canModifyComment !== true))
+      ) {
+        throw new Error('当前状态不可修改评论');
+      }
+      const persistedList = newList.map((item) => {
+        if (item.id) return item;
+        let nextId;
+        do {
+          nextId = `gui-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+        } while (seenInputIds.has(nextId));
+        seenInputIds.add(nextId);
+        return { ...item, id: nextId };
+      });
+      return files.saveComments(root, filePath, persistedList);
     },
 
     writeMarkdown: async (rootDir, filePath, content, baseContent, requireExactBase = false) => {

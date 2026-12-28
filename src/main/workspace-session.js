@@ -13,6 +13,7 @@ const { writeFileAtomic } = require('./storage/atomic');
 
 const SESSION_HISTORY_CATEGORY = '13_会话历史';
 const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_ARCHIVE_BYTES = 20 * 1024 * 1024;
 
 function sanitizeSessionId(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) {
@@ -21,14 +22,15 @@ function sanitizeSessionId(sessionId) {
   const cleaned = sessionId
     .trim()
     .replace(/[^A-Za-z0-9._\u4e00-\u9fff-]+/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 64);
+    .slice(0, 64)
+    .replace(/^[._-]+|[._-]+$/g, '');
   return normalizeName(cleaned || 'default', { field: '会话 ID' });
 }
 
 function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
   async function ensureSafeDir(root, dirPath) {
     assertNotMetaPath(root, dirPath);
+    await assertRealPathWithinRoot(root, dirPath);
     await fs.mkdir(dirPath, { recursive: true });
     await assertRealPathWithinRoot(root, dirPath);
   }
@@ -86,8 +88,8 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
 
     const normalizedContent =
       format === 'jsonl'
-        ? content.replace(/\r\n/g, '\n').replace(/\n+$/, '')
-        : content.replace(/\r\n/g, '\n').trimEnd();
+        ? content.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+        : content.replace(/\r\n?/g, '\n').trimEnd();
     const category = `${SESSION_HISTORY_CATEGORY}/${safeSession}`;
     const archiveRef = `${category}/${safeDoc}`;
 
@@ -99,7 +101,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
     }
 
     if (existing !== null && mode === 'append' && !normalizedContent) {
-      const base = existing.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      const base = existing.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
       const totalLines = base ? base.split('\n').length : 0;
       return {
         status: 'unchanged',
@@ -121,7 +123,7 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
         finalText = normalizedContent ? `${normalizedContent}\n` : '';
         startLine = normalizedContent ? 1 : 0;
       } else {
-        const existingBase = existing.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+        const existingBase = existing.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
         const prefix = existingBase ? `${existingBase}\n` : '';
         startLine = existingBase ? existingBase.split('\n').length + 1 : 1;
         finalText = `${prefix}${normalizedContent}\n`;
@@ -139,11 +141,15 @@ function createWorkspaceSessionOps({ getRoot, assertNotTimedOut, notify }) {
       finalText = `${body}\n`;
       startLine = 1;
     } else {
-      const existingBase = existing.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      const existingBase = existing.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
       const prefix = existingBase ? `${existingBase}\n\n` : '';
       const prefixLineCount = prefix ? prefix.split('\n').length - 1 : 0;
       startLine = prefixLineCount + 1;
       finalText = `${prefix}${normalizedContent}\n`;
+    }
+
+    if (Buffer.byteLength(finalText, 'utf8') > MAX_TOTAL_ARCHIVE_BYTES) {
+      throw new Error('归档文件总大小不能超过 20MB');
     }
 
     assertNotTimedOut();

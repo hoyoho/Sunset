@@ -12,7 +12,7 @@ const {
 
 const HEADING_PATTERN = /^##\s+(.+?)\s*$/;
 const TOP_HEADING_PATTERN = /^#\s+\S/;
-const FENCE_OPEN_PATTERN = /^\s*(`{3,}|~{3,})/;
+const FENCE_OPEN_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
 // 标题相似度阈值：低于它不提示，避免每次插入都冒出无关条目。
 // 0.6 能过滤掉「记忆A / 记忆B」这类只差一个字的短标题。
 const SIMILAR_TITLE_THRESHOLD = 0.6;
@@ -28,6 +28,7 @@ function trimBlankEdges(lines) {
 function finalizeEntry(entry) {
   entry.extraLines = trimBlankEdges(entry.extraLines);
   delete entry.inFieldTable;
+  delete entry.seenTableRow;
 }
 
 function parseEntryList(lines) {
@@ -39,7 +40,7 @@ function parseEntryList(lines) {
     const line = lines[index];
 
     if (fence) {
-      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
       if (
         closeMatch &&
         closeMatch[1][0] === fence.char &&
@@ -94,6 +95,7 @@ function parseEntryList(lines) {
         fieldMap: {},
         extraLines: [],
         inFieldTable: true,
+        seenTableRow: false,
       };
       continue;
     }
@@ -102,6 +104,7 @@ function parseEntryList(lines) {
 
     if (current.inFieldTable) {
       if (isTableLine(line)) {
+        current.seenTableRow = true;
         const cells = splitCells(line);
         if (cells.length < 2) continue;
 
@@ -112,7 +115,13 @@ function parseEntryList(lines) {
         current.fieldMap[label] = cells[1].trim();
         continue;
       }
-      if (!line.trim()) continue;
+      if (!line.trim()) {
+        if (current.seenTableRow) {
+          current.inFieldTable = false;
+          current.extraLines.push(line);
+        }
+        continue;
+      }
       current.inFieldTable = false;
     }
 
@@ -167,7 +176,15 @@ function parseDocument(content) {
 
 function findRawEntryOrNull(entries, entryId, config) {
   const id = String(entryId ?? '').trim();
-  return entries.find((item) => entryIdOf(item, config) === id);
+  const matches = entries.filter((item) => entryIdOf(item, config) === id);
+  if (matches.length > 1) {
+    const err = new Error(
+      `检测到重复的条目 ID：${id}（共 ${matches.length} 处），请先人工去重后再修改或删除`
+    );
+    err.code = 'DUPLICATE_ENTRY_ID';
+    throw err;
+  }
+  return matches[0] || null;
 }
 
 function findRawEntry(entries, entryId, config) {
@@ -463,8 +480,22 @@ function updateEntry(content, entryId, patch, config) {
 
 function insertEntry(content, fields, config) {
   const values = { ...(fields || {}) };
-  if (config.nextId && !values[config.idKey]) {
-    values[config.idKey] = config.nextId(content);
+  if (config.idKey) {
+    const rawIdVal =
+      values[config.idKey] !== undefined && values[config.idKey] !== null
+        ? String(values[config.idKey])
+        : '';
+    if (/[\r\n]/.test(rawIdVal)) {
+      throw new Error('条目 ID 不能包含换行符');
+    }
+    const trimmedId = rawIdVal.trim();
+    if (trimmedId) {
+      values[config.idKey] = trimmedId;
+    } else if (config.nextId) {
+      values[config.idKey] = config.nextId(content);
+    } else {
+      values[config.idKey] = '';
+    }
   }
   validateFields(values, config, 'insert');
 
@@ -534,20 +565,9 @@ function similarEntries(content, title, config, limit = 3, options = {}) {
       .map((id) => String(id ?? '').trim())
       .filter(Boolean)
   );
-  const skipInactive = options.skipInactive === true;
 
   return addressableEntries(parseEntries(content), config)
-    .filter((entry) => {
-      const id = entryIdOf(entry, config);
-      if (excludeSet.has(id)) return false;
-      if (skipInactive) {
-        const status = String(valuesOf(entry, config).status ?? '')
-          .trim()
-          .toLowerCase();
-        if (status === 'superseded' || status === 'archived') return false;
-      }
-      return true;
-    })
+    .filter((entry) => !excludeSet.has(entryIdOf(entry, config)))
     .map((entry) => {
       const candidate = normalizeComparableTitle(entry.title);
       return {

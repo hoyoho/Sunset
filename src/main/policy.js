@@ -112,10 +112,16 @@ function toolsForType(type) {
   );
 }
 
-function isCategoryNode(rootDir, folderPath) {
+function resolveFolderRelative(rootDir, folderPath) {
   const root = path.resolve(rootDir);
-  const target = path.resolve(folderPath);
-  const relative = path.relative(root, target);
+  const target = path.isAbsolute(folderPath)
+    ? path.resolve(folderPath)
+    : path.resolve(root, folderPath);
+  return path.relative(root, target);
+}
+
+function isCategoryNode(rootDir, folderPath) {
+  const relative = resolveFolderRelative(rootDir, folderPath);
 
   if (!relative || isOutsideRoot(relative)) {
     return false;
@@ -128,7 +134,10 @@ function getCapabilities(rootDir, folderPath, status) {
   const type = getTypeForFolderPath(rootDir, folderPath);
   const capabilities = resolveCapabilities(type);
   const state = getStateCapabilities(type, status);
-  const parts = path.relative(rootDir, folderPath).split(path.sep);
+  const relative = resolveFolderRelative(rootDir, folderPath);
+  const parts = relative && !isOutsideRoot(relative)
+    ? relative.split(path.sep).filter(Boolean)
+    : [];
   if (parts.length === 2 && parts[0].replace(/^\d+_/, '') === '问题跟踪' &&
       ISSUE_DOCUMENTS.includes(parts[1])) {
     capabilities.delete = false;

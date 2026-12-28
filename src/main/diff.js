@@ -256,6 +256,17 @@ function mergeMarkdown(base, local, disk) {
           edit.lines.every((line, i) => line === previous.lines[i])) continue;
       return null;
     }
+    if (
+      previous &&
+      ((previous.start === previous.end &&
+        edit.start === previous.start &&
+        edit.end > edit.start) ||
+        (previous.end > previous.start &&
+          edit.start === edit.end &&
+          edit.start === previous.end))
+    ) {
+      return null;
+    }
     if (edit.start < cursor) return null;
     for (; cursor < edit.start; cursor++) merged.push(original[cursor]);
     for (const line of edit.lines) merged.push(line);

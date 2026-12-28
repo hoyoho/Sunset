@@ -3,6 +3,7 @@
 const path = require('node:path');
 const files = require('./files');
 const { getTypeForFolderPath } = require('./document-types');
+const { assertNotTimedOut } = require('./storage/write-queue');
 const { canTransitionStatus } = require('./policy');
 const { diffLines } = require('./diff');
 const { diffAssetDirs } = require('./storage/assets');
@@ -235,6 +236,7 @@ function createWorkspaceReviewOps(ctx) {
       };
       comments.push(comment);
 
+      assertNotTimedOut();
       const saved = await files.saveComments(
         root,
         target.filePath,
@@ -316,6 +318,7 @@ function createWorkspaceReviewOps(ctx) {
       }
 
       comments[index] = comment;
+      assertNotTimedOut();
       const saved = await files.saveComments(
         root,
         target.filePath,
@@ -365,6 +368,7 @@ function createWorkspaceReviewOps(ctx) {
         throw new Error('评论不存在');
       }
 
+      assertNotTimedOut();
       await files.saveComments(root, target.filePath, next);
 
       notify({
@@ -418,6 +422,7 @@ function createWorkspaceReviewOps(ctx) {
       if (!canTransitionStatus(currentStatus, status)) {
         throw new Error('状态只能向更高优先级切换，如需编辑请先迭代');
       }
+      assertNotTimedOut();
       const result = await files.setDocumentState(root, folder, status);
 
       notify({
