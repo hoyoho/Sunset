@@ -3,12 +3,22 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const net = require('node:net');
+const dns = require('node:dns');
+const http = require('node:http');
+const https = require('node:https');
 const { enqueueWrite } = require('./storage/write-queue');
 const { pathKey: cacheRootKey } = require('./storage/paths');
 const logger = require('./logger');
 
+const MAX_EMBEDDING_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_EMBEDDING_BATCHES = 8;
+const MAX_CLUSTER_CACHE_SIZE = 16;
 const clusterCache = new Map();
 const vectorMemoryCache = new Map(); // rootKey -> Map<provider, Map<entryId, record>>
+const vectorLoadingPromises = new Map(); // `${rootKey}::${provider}` -> Promise<Map>
+const vectorCacheGenerations = new Map(); // rootKey -> number
+let globalCacheGeneration = 0;
 let closeHookRegistered = false;
 
 function ensureCloseHook(database) {
@@ -16,9 +26,21 @@ function ensureCloseHook(database) {
   closeHookRegistered = true;
   database.onDatabaseClose((closedKey) => {
     if (closedKey === null) {
+      globalCacheGeneration += 1;
       vectorMemoryCache.clear();
+      vectorLoadingPromises.clear();
+      vectorCacheGenerations.clear();
     } else {
+      vectorCacheGenerations.set(
+        closedKey,
+        (vectorCacheGenerations.get(closedKey) || 0) + 1
+      );
       vectorMemoryCache.delete(closedKey);
+      for (const key of vectorLoadingPromises.keys()) {
+        if (key.startsWith(`${closedKey}::`)) {
+          vectorLoadingPromises.delete(key);
+        }
+      }
     }
   });
 }
@@ -156,6 +178,10 @@ function buildClusterLookup(customPath) {
   }
 
   const value = { clusters, termToClusters, customHash };
+  if (clusterCache.size >= MAX_CLUSTER_CACHE_SIZE && !clusterCache.has(cacheKey)) {
+    const oldestKey = clusterCache.keys().next().value;
+    if (oldestKey !== undefined) clusterCache.delete(oldestKey);
+  }
   clusterCache.set(cacheKey, { cacheTag, value });
   return value;
 }
@@ -177,10 +203,12 @@ function extractSemanticTerms(text) {
   const cjk = lower.match(/[\u4e00-\u9fff]+/g) || [];
   for (const seg of cjk) {
     terms.push(seg);
-    for (let i = 0; i < seg.length - 1; i += 1) {
-      terms.push(seg.slice(i, i + 2));
-    }
     if (seg.length >= 3) {
+      for (let i = 0; i < seg.length - 1; i += 1) {
+        terms.push(seg.slice(i, i + 2));
+      }
+    }
+    if (seg.length >= 4) {
       for (let i = 0; i < seg.length - 2; i += 1) {
         terms.push(seg.slice(i, i + 3));
       }
@@ -286,7 +314,7 @@ function buildLocalSemanticVector(text, lookup, tagCooccurrence, fieldBoosts = {
       const neighbors = tagCooccurrence.get(term);
       if (!neighbors) continue;
       for (const [neighbor, freq] of neighbors) {
-        addTerm(`g:${neighbor}`, Math.min(0.6 + freq * 0.25, 1.4));
+        addTerm(`t:${neighbor}`, Math.min(0.35 + freq * 0.12, 0.7));
         const nClusters = lookup.termToClusters.get(neighbor);
         if (nClusters) {
           for (const cid of nClusters) {
@@ -343,14 +371,15 @@ function cosineSimilarityDense(arrA, arrB) {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < arrA.length; i += 1) {
-    const a = Number(arrA[i]) || 0;
-    const b = Number(arrB[i]) || 0;
+    const a = Number(arrA[i]);
+    const b = Number(arrB[i]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
     dot += a * b;
     normA += a * a;
     normB += b * b;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
+  return Number.isFinite(denom) && denom > 0 && Number.isFinite(dot) ? dot / denom : 0;
 }
 
 function entrySemanticText(entry) {
@@ -419,6 +448,122 @@ async function resolveEmbeddingConfig(rootDir, database) {
   return getEnvEmbeddingConfig();
 }
 
+function stripBrackets(hostname) {
+  const lower = String(hostname ?? '').trim().toLowerCase();
+  if (lower.startsWith('[') && lower.endsWith(']')) {
+    return lower.slice(1, -1);
+  }
+  return lower;
+}
+
+function parseIpv4ToUint32(ip) {
+  if (net.isIPv4(ip) === false) return null;
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return (((parts[0] << 24) >>> 0) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function isBlockedIpv4Uint32(ipNum) {
+  const firstOctet = (ipNum >>> 24) & 0xff;
+  const firstTwo = (ipNum >>> 16) & 0xffff;
+  // 0.0.0.0/8 (this network / unspecified)
+  if (firstOctet === 0) return true;
+  // 169.254.0.0/16 (link-local / cloud IMDS)
+  if (firstTwo === 0xa9fe) return true;
+  // 100.100.100.200 (Alibaba Cloud IMDS)
+  if (ipNum === 0x646464c8) return true;
+  // 192.0.0.192 (Oracle Cloud IMDS)
+  if (ipNum === 0xc00000c0) return true;
+  // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast (255.255.255.255)
+  if (firstOctet >= 224) return true;
+  return false;
+}
+
+function parseIpv6ToBigInt(rawIp) {
+  const ip = String(rawIp || '').split('%')[0].trim().toLowerCase();
+  if (!ip || net.isIPv6(ip) === false) return null;
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+
+  const expandHalf = (half) => {
+    if (!half) return [];
+    const tokens = half.split(':');
+    const groups = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4ToUint32(tok);
+        if (v4 === null) return null;
+        groups.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = expandHalf(halves[0]);
+  const right = halves.length === 2 ? expandHalf(halves[1]) : [];
+  if (left === null || right === null) return null;
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 2 ? missing < 0 : missing !== 0) return null;
+  const full = [...left, ...new Array(missing).fill(0), ...right];
+  if (full.length !== 8) return null;
+
+  let value = 0n;
+  for (const group of full) {
+    value = (value << 16n) | BigInt(group);
+  }
+  return value;
+}
+
+function isBlockedEmbeddingHost(rawHost) {
+  const host = stripBrackets(rawHost).split('%')[0];
+  if (!host) return true;
+
+  const v4 = parseIpv4ToUint32(host);
+  if (v4 !== null) {
+    return isBlockedIpv4Uint32(v4);
+  }
+
+  const v6 = parseIpv6ToBigInt(host);
+  if (v6 !== null) {
+    // ::/128 unspecified
+    if (v6 === 0n) return true;
+    // fe80::/10 link-local
+    if ((v6 >> 118n) === 0x3fan) return true;
+    // ff00::/8 multicast
+    if ((v6 >> 120n) === 0xffn) return true;
+    // 2002::/16 6to4 & 2001:0000::/32 Teredo (embedded IPv4 tunneling)
+    if ((v6 >> 112n) === 0x2002n) return true;
+    if ((v6 >> 96n) === 0x20010000n) return true;
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (v6 === 0xfd000ec2000000000000000000000254n) return true;
+    // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48
+    if ((v6 >> 32n) === 0x0064ff9b0000000000000000n) return true;
+    if ((v6 >> 80n) === 0x0064ff9b0001n) return true;
+    // IPv4-mapped ::ffff:0:0/96
+    if ((v6 >> 32n) === 0xffffn) {
+      return isBlockedIpv4Uint32(Number(v6 & 0xffffffffn));
+    }
+    // IPv4-translated ::ffff:0:0:0/96 (groups: 0:0:0:0:ffff:0:xxxx:xxxx -> >>32 == 0xffff0000n)
+    if ((v6 >> 32n) === 0xffff0000n) {
+      return isBlockedIpv4Uint32(Number(v6 & 0xffffffffn));
+    }
+    // IPv4-compatible ::/96 (excluding ::1 loopback)
+    if ((v6 >> 32n) === 0n && v6 !== 1n) {
+      return isBlockedIpv4Uint32(Number(v6 & 0xffffffffn));
+    }
+    return false;
+  }
+
+  return false;
+}
+
 function validateEmbeddingEndpoint(endpoint) {
   let parsed;
   try {
@@ -429,18 +574,163 @@ function validateEmbeddingEndpoint(endpoint) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('接口地址需以 http:// 或 https:// 开头');
   }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    !host ||
-    host === '0.0.0.0' ||
-    host === '::' ||
-    host === '[::]' ||
-    host.startsWith('169.254.') ||
-    host.startsWith('fe80:')
-  ) {
+  if (parsed.username || parsed.password) {
+    throw new Error('接口地址不允许包含内嵌认证信息，请改用 API Key 字段');
+  }
+  const host = stripBrackets(parsed.hostname);
+  if (isBlockedEmbeddingHost(host)) {
     throw new Error('禁止访问该接口主机地址');
   }
   return parsed.toString();
+}
+
+function createSafeEmbeddingLookup() {
+  return (hostname, options, callback) => {
+    const cb = typeof options === 'function' ? options : callback;
+    const opts = typeof options === 'function' ? {} : (options || {});
+    const cleanHost = stripBrackets(hostname);
+    if (isBlockedEmbeddingHost(cleanHost)) {
+      cb(new Error('禁止访问该接口主机地址'));
+      return;
+    }
+    if (net.isIP(cleanHost)) {
+      const family = net.isIPv6(cleanHost) ? 6 : 4;
+      if (opts.all) {
+        cb(null, [{ address: cleanHost, family }]);
+      } else {
+        cb(null, cleanHost, family);
+      }
+      return;
+    }
+    dns.lookup(cleanHost, { all: true, verbatim: opts.verbatim !== false }, (err, records) => {
+      if (err) {
+        cb(err);
+        return;
+      }
+      if (!Array.isArray(records) || records.length === 0) {
+        cb(new Error('接口域名解析失败'));
+        return;
+      }
+      for (const rec of records) {
+        if (isBlockedEmbeddingHost(rec.address)) {
+          cb(new Error('接口域名解析到了受限地址'));
+          return;
+        }
+      }
+      if (opts.all) {
+        cb(null, records);
+      } else {
+        const preferred =
+          opts.family === 4 || opts.family === 6
+            ? records.find((r) => r.family === opts.family) || records[0]
+            : records[0];
+        cb(null, preferred.address, preferred.family);
+      }
+    });
+  };
+}
+
+function postJsonWithSafeLookup(endpoint, payload, { headers, timeoutMs, signal, maxBytes = MAX_EMBEDDING_RESPONSE_BYTES }) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(endpoint);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+    let settled = false;
+    let timer = null;
+
+    const finish = (err, data) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(data);
+    };
+
+    const reqHost = stripBrackets(parsed.hostname);
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: reqHost,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': String(bodyBuf.length),
+        },
+        lookup: createSafeEmbeddingLookup(),
+        ...(parsed.protocol === 'https:' && !net.isIP(reqHost) ? { servername: reqHost } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode || 0;
+        if (statusCode >= 300 && statusCode < 400) {
+          res.destroy();
+          req.destroy();
+          finish(new Error(`HTTP ${statusCode}（禁止重定向）`));
+          return;
+        }
+        if (statusCode < 200 || statusCode >= 300) {
+          res.destroy();
+          req.destroy();
+          finish(new Error(`HTTP ${statusCode}`));
+          return;
+        }
+        const declared = Number(res.headers['content-length']);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          res.resume();
+          req.destroy();
+          finish(new Error('Embedding 响应体超过大小限制'));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish(new Error('Embedding 响应体超过大小限制'));
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on('end', () => {
+          try {
+            const parsedJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finish(null, parsedJson);
+          } catch (error) {
+            finish(error);
+          }
+        });
+        res.on('aborted', () => finish(new Error('Embedding 响应连接中断')));
+        res.on('error', (error) => finish(error));
+      }
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('Embedding 请求已取消'));
+      finish(new Error('Embedding 请求已取消'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      req.destroy(new Error('Embedding 请求超时'));
+      finish(new Error('Embedding 请求超时'));
+    }, Math.max(500, Number(timeoutMs) || 4000));
+    timer.unref?.();
+
+    req.on('error', (error) => finish(error));
+    req.end(bodyBuf);
+  });
 }
 
 function isNumericEmbedding(vec) {
@@ -451,33 +741,48 @@ function isNumericEmbedding(vec) {
   );
 }
 
-async function fetchDenseEmbeddings(texts, config) {
+async function fetchDenseEmbeddings(texts, config, options = {}) {
   const rawEndpoint = config?.url || config?.endpoint;
   if (!rawEndpoint || !Array.isArray(texts) || texts.length === 0) return null;
   const endpoint = validateEmbeddingEndpoint(rawEndpoint);
   const headers = { 'Content-Type': 'application/json' };
-  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+  if (config.apiKey) {
+    const rawKey = String(config.apiKey);
+    if (/[\r\n]/.test(rawKey)) {
+      throw new Error('API Key 不能包含换行符');
+    }
+    headers.Authorization = `Bearer ${rawKey}`;
+  }
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    redirect: 'error',
-    body: JSON.stringify({
+  const timeoutMs = Math.max(
+    500,
+    Number(options.timeoutMs ?? config.timeoutMs) || 4000
+  );
+  const json = await postJsonWithSafeLookup(
+    endpoint,
+    {
       model: config.model || 'bge-m3',
       input: texts,
-    }),
-    signal: AbortSignal.timeout(Math.max(500, Number(config.timeoutMs) || 4000)),
-  });
-  if (!response.ok) {
-    await response.body?.cancel?.().catch(() => {});
-    throw new Error(`HTTP ${response.status}`);
-  }
-  const json = await response.json();
+    },
+    {
+      headers,
+      timeoutMs,
+      signal: options.signal,
+    }
+  );
   if (!Array.isArray(json?.data) || json.data.length !== texts.length) {
     throw new Error('接口返回格式无效：缺少 data[].embedding');
   }
   const items = json.data.every((item) => typeof item?.index === 'number')
-    ? [...json.data].sort((a, b) => a.index - b.index)
+    ? (() => {
+        const sorted = [...json.data].sort((a, b) => a.index - b.index);
+        for (let i = 0; i < sorted.length; i += 1) {
+          if (sorted[i].index !== i) {
+            throw new Error('接口返回格式无效：data[].index 索引不连续');
+          }
+        }
+        return sorted;
+      })()
     : json.data;
   const vectors = items.map((item) => item?.embedding);
   if (!vectors.every(isNumericEmbedding)) {
@@ -536,24 +841,72 @@ async function loadProviderVectors(rootDir, database, provider) {
   ensureCloseHook(database);
   const rKey = cacheRootKey(rootDir);
   let byProvider = vectorMemoryCache.get(rKey);
-  if (!byProvider) {
-    byProvider = new Map();
-    vectorMemoryCache.set(rKey, byProvider);
+  if (byProvider?.has(provider)) {
+    return byProvider.get(provider);
   }
-  let cached = byProvider.get(provider);
-  if (!cached) {
-    cached = await database.getMemoryVectors(rootDir, provider);
-    byProvider.set(provider, cached);
+  const loadKey = `${rKey}::${provider}`;
+  let inflight = vectorLoadingPromises.get(loadKey);
+  if (!inflight) {
+    const startGlobalGen = globalCacheGeneration;
+    const startRootGen = vectorCacheGenerations.get(rKey) || 0;
+    inflight = Promise.resolve()
+      .then(() => database.getMemoryVectors(rootDir, provider))
+      .then((loaded) => {
+        if (
+          globalCacheGeneration === startGlobalGen &&
+          (vectorCacheGenerations.get(rKey) || 0) === startRootGen
+        ) {
+          let mapByProvider = vectorMemoryCache.get(rKey);
+          if (!mapByProvider) {
+            mapByProvider = new Map();
+            vectorMemoryCache.set(rKey, mapByProvider);
+            if (vectorMemoryCache.size > 8) {
+              const oldestKey = vectorMemoryCache.keys().next().value;
+              if (oldestKey !== undefined && oldestKey !== rKey) {
+                vectorMemoryCache.delete(oldestKey);
+              }
+            }
+          }
+          mapByProvider.set(provider, loaded);
+        }
+        return loaded;
+      })
+      .finally(() => {
+        if (vectorLoadingPromises.get(loadKey) === inflight) {
+          vectorLoadingPromises.delete(loadKey);
+        }
+      });
+    vectorLoadingPromises.set(loadKey, inflight);
   }
-  return cached;
+  return inflight;
 }
 
-async function persistProviderVectors(rootDir, database, provider, upserts, validIds) {
+async function persistProviderVectors(
+  rootDir,
+  database,
+  provider,
+  upserts,
+  validIds,
+  deleteIds = null,
+  expectedGen = null,
+  isActive = null
+) {
   if (!database || !rootDir) return;
+  if (isActive && !isActive()) return;
   ensureCloseHook(database);
   const rKey = cacheRootKey(rootDir);
+  if (expectedGen) {
+    const currentLocalGen = vectorCacheGenerations.get(rKey) || 0;
+    if (
+      globalCacheGeneration !== expectedGen.globalGen ||
+      currentLocalGen !== expectedGen.localGen
+    ) {
+      return;
+    }
+  }
   const byProvider = vectorMemoryCache.get(rKey);
   const cached = byProvider?.get(provider);
+  let hasStale = false;
   if (cached) {
     for (const item of upserts || []) {
       cached.set(String(item.entryId), {
@@ -565,16 +918,43 @@ async function persistProviderVectors(rootDir, database, provider, upserts, vali
     if (Array.isArray(validIds)) {
       const validSet = new Set(validIds.map((id) => String(id)));
       for (const id of cached.keys()) {
-        if (!validSet.has(id)) cached.delete(id);
+        if (!validSet.has(id)) {
+          cached.delete(id);
+          hasStale = true;
+        }
       }
     }
+    if (Array.isArray(deleteIds)) {
+      for (const id of deleteIds) {
+        if (cached.delete(String(id))) hasStale = true;
+      }
+    }
+  } else if (Array.isArray(validIds)) {
+    hasStale = true;
   }
+  const hasUpserts = Array.isArray(upserts) && upserts.length > 0;
+  const hasDeletes = Array.isArray(deleteIds) && deleteIds.length > 0;
+  if (!hasUpserts && !hasDeletes && !hasStale) return;
+
   await enqueueWrite(rootDir, async () => {
-    if (upserts && upserts.length > 0) {
+    if (isActive && !isActive()) return;
+    if (expectedGen) {
+      const currentLocalGen = vectorCacheGenerations.get(rKey) || 0;
+      if (
+        globalCacheGeneration !== expectedGen.globalGen ||
+        currentLocalGen !== expectedGen.localGen
+      ) {
+        return;
+      }
+    }
+    if (hasUpserts) {
       await database.upsertMemoryVectors(rootDir, provider, upserts);
     }
-    if (Array.isArray(validIds)) {
+    if (Array.isArray(validIds) && hasStale) {
       await database.pruneMemoryVectors(rootDir, provider, validIds);
+    }
+    if (hasDeletes && typeof database.deleteMemoryVectors === 'function') {
+      await database.deleteMemoryVectors(rootDir, provider, deleteIds);
     }
   }).catch((error) => {
     logger.warn('memory-semantic', '持久化语义向量缓存失败', { provider, error });
@@ -587,9 +967,26 @@ async function computeSemanticSimilarities({
   entries,
   query,
   scope = '',
+  signal,
+  isActive = null,
 }) {
   const queryText = [query, scope].filter(Boolean).join(' ').trim();
   if (!queryText || !Array.isArray(entries) || entries.length === 0) {
+    return { provider: 'local-hybrid', scores: new Map() };
+  }
+
+  ensureCloseHook(database);
+  const rKeyMain = rootDir ? cacheRootKey(rootDir) : '';
+  const initialGen = {
+    globalGen: globalCacheGeneration,
+    localGen: rKeyMain ? vectorCacheGenerations.get(rKeyMain) || 0 : 0,
+  };
+  const isStillActive = () =>
+    globalCacheGeneration === initialGen.globalGen &&
+    (rKeyMain ? (vectorCacheGenerations.get(rKeyMain) || 0) === initialGen.localGen : true) &&
+    (!isActive || isActive());
+
+  if (!isStillActive()) {
     return { provider: 'local-hybrid', scores: new Map() };
   }
 
@@ -598,6 +995,9 @@ async function computeSemanticSimilarities({
   const tagCo = buildTagCooccurrenceMap(entries);
   const tagCoHash = tagCooccurrenceFingerprint(tagCo);
   const config = await resolveEmbeddingConfig(rootDir, database);
+  if (!isStillActive()) {
+    return { provider: 'local-hybrid', scores: new Map() };
+  }
   const customHash = lookup.customHash || 'builtin';
 
   // 1. 始终可用的 local-hybrid 向量层（同步计算 + SQLite/内存缓存）
@@ -631,7 +1031,18 @@ async function computeSemanticSimilarities({
     }
   }
 
-  await persistProviderVectors(rootDir, database, localProvider, toUpsertLocal, validEntryIds);
+  if (isStillActive()) {
+    await persistProviderVectors(
+      rootDir,
+      database,
+      localProvider,
+      toUpsertLocal,
+      validEntryIds,
+      null,
+      initialGen,
+      isActive
+    );
+  }
 
   const queryVec = buildLocalSemanticVector(queryText, lookup, tagCo);
   const localScores = new Map();
@@ -641,27 +1052,44 @@ async function computeSemanticSimilarities({
   }
 
   // 2. 若配置了外部 Embedding 端点（如本地 Ollama / OpenAI-compatible），叠加稠密向量相似度
-  if (config.url) {
+  if (config.url && isStillActive()) {
     try {
       const cachedDense = await loadProviderVectors(rootDir, database, config.provider);
+      if (!isStillActive()) {
+        return { provider: 'local-hybrid', scores: localScores };
+      }
+      const validIdSet = new Set(validEntryIds.map((id) => String(id)));
+      const staleDenseIds = Array.from(cachedDense.keys()).filter(
+        (id) => !validIdSet.has(String(id))
+      );
       const missingEntries = [];
+      const cachedCandidates = [];
       const denseVectors = new Map();
 
       for (const entry of entries) {
         const text = entrySemanticText(entry);
         const hash = semanticContentHash(`${config.url}:${text}`);
         const cached = cachedDense.get(entry.id);
-        if (cached && cached.contentHash === hash && Array.isArray(cached.vector)) {
+        if (cached && cached.contentHash === hash && isNumericEmbedding(cached.vector)) {
           denseVectors.set(entry.id, cached.vector);
+          cachedCandidates.push({ entry, text, hash, dims: cached.vector.length });
         } else {
           missingEntries.push({ entry, text, hash });
         }
       }
 
+      const perReqTimeout = Math.max(500, Number(config.timeoutMs) || 4000);
+      const totalBudgetMs = Math.min(20000, Math.max(8000, perReqTimeout * 3));
+      const deadline = Date.now() + totalBudgetMs;
+      const remainingTimeout = () => Math.max(500, Math.min(perReqTimeout, deadline - Date.now()));
+
       let queryDense = null;
       if (missingEntries.length <= 31) {
         const batchInputs = [queryText, ...missingEntries.map((item) => item.text)];
-        const embeddings = await fetchDenseEmbeddings(batchInputs, config);
+        const embeddings = await fetchDenseEmbeddings(batchInputs, config, {
+          timeoutMs: remainingTimeout(),
+          signal,
+        });
         if (embeddings && embeddings.length === batchInputs.length) {
           queryDense = embeddings[0];
           const toUpsertDense = [];
@@ -676,17 +1104,25 @@ async function computeSemanticSimilarities({
               vector: vec,
             });
           }
-          await persistProviderVectors(rootDir, database, config.provider, toUpsertDense, validEntryIds);
+          if (isStillActive()) {
+            await persistProviderVectors(rootDir, database, config.provider, toUpsertDense, null, null, initialGen, isActive);
+          }
         }
       } else {
-        const queryEmbeddings = await fetchDenseEmbeddings([queryText], config);
+        const queryEmbeddings = await fetchDenseEmbeddings([queryText], config, {
+          timeoutMs: remainingTimeout(),
+          signal,
+        });
         queryDense = queryEmbeddings?.[0] || null;
         const CHUNK_SIZE = 32;
-        for (let start = 0; start < missingEntries.length; start += CHUNK_SIZE) {
-          const chunk = missingEntries.slice(start, start + CHUNK_SIZE);
+        const maxToEmbed = Math.min(missingEntries.length, CHUNK_SIZE * MAX_EMBEDDING_BATCHES);
+        for (let start = 0; start < maxToEmbed; start += CHUNK_SIZE) {
+          if (Date.now() >= deadline || !isStillActive() || signal?.aborted) break;
+          const chunk = missingEntries.slice(start, Math.min(start + CHUNK_SIZE, maxToEmbed));
           const chunkVectors = await fetchDenseEmbeddings(
             chunk.map((item) => item.text),
-            config
+            config,
+            { timeoutMs: remainingTimeout(), signal }
           );
           if (!chunkVectors || chunkVectors.length !== chunk.length) {
             throw new Error('分批向量化返回长度不匹配');
@@ -703,17 +1139,68 @@ async function computeSemanticSimilarities({
               vector: vec,
             });
           }
-          await persistProviderVectors(rootDir, database, config.provider, toUpsertChunk, null);
+          if (isStillActive()) {
+            await persistProviderVectors(rootDir, database, config.provider, toUpsertChunk, null, null, initialGen, isActive);
+          }
         }
-        await persistProviderVectors(rootDir, database, config.provider, [], validEntryIds);
+      }
+
+      // 模型升级导致维度变化时，丢弃不匹配维度的旧缓存并补算（受预算约束）
+      if (queryDense && isStillActive()) {
+        const dimMismatched = cachedCandidates.filter((c) => c.dims !== queryDense.length);
+        if (dimMismatched.length > 0 && Date.now() < deadline) {
+          const toRefresh = dimMismatched.slice(0, 32);
+          try {
+            const refreshed = await fetchDenseEmbeddings(
+              toRefresh.map((item) => item.text),
+              config,
+              { timeoutMs: remainingTimeout(), signal }
+            );
+            if (refreshed && refreshed.length === toRefresh.length) {
+              const toUpsertRefreshed = [];
+              for (let i = 0; i < toRefresh.length; i += 1) {
+                const item = toRefresh[i];
+                const vec = refreshed[i];
+                denseVectors.set(item.entry.id, vec);
+                toUpsertRefreshed.push({
+                  entryId: item.entry.id,
+                  contentHash: item.hash,
+                  dims: vec.length,
+                  vector: vec,
+                });
+              }
+              if (isStillActive()) {
+                await persistProviderVectors(rootDir, database, config.provider, toUpsertRefreshed, null, null, initialGen, isActive);
+              }
+            }
+          } catch {
+            // 维度刷新失败时忽略，旧维度项相似度回退为 0
+          }
+        }
+      }
+
+      if (staleDenseIds.length > 0 && isStillActive()) {
+        await persistProviderVectors(
+          rootDir,
+          database,
+          config.provider,
+          [],
+          null,
+          staleDenseIds,
+          initialGen,
+          isActive
+        );
       }
 
       if (queryDense) {
         const blendedScores = new Map();
         for (const entry of entries) {
-          const denseSim = Math.max(0, cosineSimilarityDense(queryDense, denseVectors.get(entry.id)));
+          const denseVec = denseVectors.get(entry.id);
           const localSim = localScores.get(entry.id) || 0;
-          const combined = denseSim * 0.7 + localSim * 0.3;
+          const combined =
+            denseVec && denseVec.length === queryDense.length
+              ? Math.max(0, cosineSimilarityDense(queryDense, denseVec)) * 0.7 + localSim * 0.3
+              : localSim;
           if (combined > 0) blendedScores.set(entry.id, Number(combined.toFixed(4)));
         }
         return { provider: config.provider, scores: blendedScores };
@@ -770,5 +1257,6 @@ module.exports = {
   computeRrfBonus,
   getEnvEmbeddingConfig,
   resolveEmbeddingConfig,
+  validateEmbeddingEndpoint,
   testEmbeddingConnection,
 };

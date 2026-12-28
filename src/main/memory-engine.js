@@ -434,9 +434,11 @@ function searchMemoryEntries(entries, options = {}) {
   const typeFilter = type !== undefined && String(type).trim()
     ? normalizeMemoryType(type).toLowerCase()
     : '';
-  const statusFilter = status === 'all'
-    ? 'all'
-    : parseStrictStatus(status) || 'active';
+  const rawStatus = String(status ?? '').trim().toLowerCase();
+  const statusFilter =
+    rawStatus === 'all' || rawStatus === '全部'
+      ? 'all'
+      : parseStrictStatus(rawStatus) || 'active';
 
   const tokens = tokenizeQuery(query);
   const hasQuery = Boolean(String(query ?? '').trim());
@@ -643,7 +645,7 @@ function buildContextBrief(entries, checkpoints, options = {}) {
     );
     return {
       entry,
-      queryMatched: hasTask ? (res.matched || semanticMatched) : (!hasScope || semanticMatched),
+      queryMatched: hasTask ? (res.matched || semanticMatched) : (hasScope && semanticMatched),
       scopeMatched: baseRes.scopeMatched,
       score,
     };
@@ -769,7 +771,7 @@ function extractSourceFilePaths(sourceText) {
       .replace(/#L?\d+(?:-L?\d+)?$/i, '')
       .replace(/:\d+(?::\d+)?$/, '')
       .trim();
-    if (!cleaned || /[\s\u4e00-\u9fff]/.test(cleaned)) continue;
+    if (!cleaned || /\s/.test(cleaned)) continue;
     // 只把明确的绝对路径或带路径分隔符/常见源码后缀的视为文件证据
     const looksLikePath =
       cleaned.startsWith('/') ||
@@ -1089,8 +1091,10 @@ function auditMemoryEntries(entries, options = {}) {
   }
   possibleDuplicates.sort((a, b) => b.score - a.score);
 
-  // 2. Stale entries (active, not pinned, never used or older than staleDays)
-  const cutoffMs = Date.now() - Math.max(1, Number(staleDays) || 30) * 86400 * 1000;
+  // 2. Stale entries (active, not pinned, older than staleDays and unused or stale)
+  const parsedStaleDays = Number(staleDays);
+  const effectiveStaleDays = Number.isFinite(parsedStaleDays) && parsedStaleDays >= 0 ? parsedStaleDays : 30;
+  const cutoffMs = effectiveStaleDays === 0 ? Date.now() + 1 : Date.now() - effectiveStaleDays * 86400 * 1000;
   const staleEntries = [];
   for (const entry of activeEntries) {
     if (entry.pinned) continue;
@@ -1105,8 +1109,10 @@ function auditMemoryEntries(entries, options = {}) {
       Number.isFinite(lastUsedMs) ? lastUsedMs : 0,
       Number.isFinite(updatedMs) ? updatedMs : 0
     );
-    const isOld = !isNeverUsed && latestActivityMs > 0 && latestActivityMs < cutoffMs;
-    if (isNeverUsed || isOld) {
+    const isNeverUsedStale =
+      isNeverUsed && (effectiveStaleDays === 0 || !Number.isFinite(updatedMs) || updatedMs < cutoffMs);
+    const isOld = !isNeverUsed && effectiveStaleDays > 0 && latestActivityMs > 0 && latestActivityMs < cutoffMs;
+    if (isNeverUsedStale || isOld) {
       staleEntries.push({
         id: entry.id,
         role: entry.role,
@@ -1142,14 +1148,28 @@ function auditMemoryEntries(entries, options = {}) {
 
   // 4. Code/doc evidence source staleness check
   const sourceMissing = [];
-  const checkRoots = Array.from(
-    new Set(
-      [codeRoot, rootDir]
-        .map((d) => String(d || '').trim())
-        .filter((d) => Boolean(d) && !/^(\\\\|\/\/)/.test(d))
-        .map((d) => path.resolve(d))
-    )
-  );
+  const normalizedRoot = String(rootDir || '').trim() && !/^(\\\\|\/\/)/.test(String(rootDir || '').trim())
+    ? path.resolve(String(rootDir).trim())
+    : '';
+  const rawCodeRoot = String(codeRoot || '').trim();
+  let ignoredCodeRoot = '';
+  const safeCodeRoot =
+    rawCodeRoot && !/^(\\\\|\/\/)/.test(rawCodeRoot)
+      ? (() => {
+          const resolved = path.isAbsolute(rawCodeRoot)
+            ? path.resolve(rawCodeRoot)
+            : path.resolve(normalizedRoot || process.cwd(), rawCodeRoot);
+          if (normalizedRoot && isOutsideRoot(path.relative(normalizedRoot, resolved))) {
+            ignoredCodeRoot = rawCodeRoot;
+            return '';
+          }
+          return resolved;
+        })()
+      : (() => {
+          if (rawCodeRoot) ignoredCodeRoot = rawCodeRoot;
+          return '';
+        })();
+  const checkRoots = Array.from(new Set([safeCodeRoot, normalizedRoot].filter(Boolean)));
   const isInsideAnyRoot = (candidate) =>
     checkRoots.some((base) => !isOutsideRoot(path.relative(base, candidate)));
   for (const entry of activeEntries) {
@@ -1222,6 +1242,14 @@ function auditMemoryEntries(entries, options = {}) {
     incompleteMetadata: incompleteMetadata.slice(0, 30),
     sourceMissing: sourceMissing.slice(0, 30),
     supersededEntries: supersededEntries.slice(0, 30),
+    ...(ignoredCodeRoot
+      ? {
+          ignoredCodeRoot,
+          warnings: [
+            `codeRoot "${ignoredCodeRoot}" 不在当前工程目录内，出于安全策略已忽略，仅按工程目录校验 source 路径`,
+          ],
+        }
+      : {}),
   };
 }
 

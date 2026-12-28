@@ -27,7 +27,7 @@ const {
 } = require('./memory-engine');
 const { computeSemanticSimilarities } = require('./memory-semantic');
 const { getTypeForFolderPath } = require('./document-types');
-const { enqueueWrite } = require('./storage/write-queue');
+const { enqueueWrite, assertNotTimedOut } = require('./storage/write-queue');
 const { normalizeName } = require('./storage/names');
 const logger = require('./logger');
 
@@ -68,6 +68,7 @@ function createWorkspaceMemoryOps(ctx) {
     const root = getRoot();
     const memoryRoot = await memoryRootCategory();
     const roleFolder = path.join(root, memoryRoot, roleInfo.dirName);
+    await assertRealPathWithinRoot(root, roleFolder);
     await fs.mkdir(roleFolder, { recursive: true });
     await assertRealPathWithinRoot(root, roleFolder);
 
@@ -160,7 +161,7 @@ function createWorkspaceMemoryOps(ctx) {
   }
 
   return {
-    async searchMemory(args = {}) {
+    async searchMemory(args = {}, ctx = {}) {
       const {
         query = '',
         limit = 20,
@@ -180,17 +181,29 @@ function createWorkspaceMemoryOps(ctx) {
       if (roles !== undefined && !Array.isArray(roles)) {
         throw new Error('roles 必须是字符串数组');
       }
+      const root = getRoot();
       const { documents, entries } = await loadAllMemoryEntries();
+      getRoot();
       let semantic = { provider: 'lexical-only', scores: null };
       if (hybrid !== false && query.trim()) {
         semantic = await computeSemanticSimilarities({
-          rootDir: getRoot(),
+          rootDir: root,
           database,
           entries,
           query,
           scope: typeof scope === 'string' ? scope : '',
+          signal: ctx?.signal,
+          isActive: () => {
+            try {
+              getRoot();
+              return true;
+            } catch {
+              return false;
+            }
+          },
         });
       }
+      getRoot();
       const result = searchMemoryEntries(entries, {
         query,
         role,
@@ -204,9 +217,11 @@ function createWorkspaceMemoryOps(ctx) {
         semanticScores: semantic.scores,
       });
       if (recordHits !== false && query.trim() && result.hitIds.length > 0) {
-        await enqueueWrite(getRoot(), () =>
-          database.recordMemoryHits(getRoot(), result.hitIds)
-        ).catch((error) => {
+        getRoot();
+        await enqueueWrite(root, () => {
+          getRoot();
+          return database.recordMemoryHits(root, result.hitIds);
+        }).catch((error) => {
           logger.warn('memory', '记录记忆检索命中次数失败', { error });
         });
       }
@@ -221,6 +236,7 @@ function createWorkspaceMemoryOps(ctx) {
     },
 
     async saveMemory(args = {}) {
+      const pinnedRoot = getRoot();
       const {
         category,
         document,
@@ -313,6 +329,13 @@ function createWorkspaceMemoryOps(ctx) {
       }
       fields.updatedAt = stamp();
 
+      if (
+        supersedes !== undefined &&
+        typeof supersedes !== 'string' &&
+        !Array.isArray(supersedes)
+      ) {
+        throw new Error('supersedes 必须是字符串或字符串数组');
+      }
       const supersedeList = (
         Array.isArray(supersedes)
           ? supersedes
@@ -320,7 +343,10 @@ function createWorkspaceMemoryOps(ctx) {
             ? [supersedes.trim()]
             : []
       )
-        .map((id) => String(id ?? '').trim())
+        .map((id) => {
+          if (typeof id !== 'string') throw new Error('supersedes 元素必须是字符串');
+          return id.trim();
+        })
         .filter(Boolean);
 
       let cachedEntries = null;
@@ -408,6 +434,22 @@ function createWorkspaceMemoryOps(ctx) {
         throw new Error('目标必须是项目记忆文档');
       }
 
+      if (supersedeList.length > 0) {
+        let effectiveStatus = fields.status;
+        const trimmedEntryId = entryId ? String(entryId).trim() : '';
+        if (!effectiveStatus && trimmedEntryId) {
+          const allLoaded = cachedEntries || (await loadAllMemoryEntries()).entries;
+          const existingSelf = allLoaded.find((e) => e.id === trimmedEntryId);
+          effectiveStatus = existingSelf?.status || 'active';
+        }
+        if ((effectiveStatus || 'active') !== 'active') {
+          throw new Error('仅生效状态（active）的记忆允许使用 supersedes 淘汰旧条目');
+        }
+      }
+
+      if (pinnedRoot !== getRoot()) {
+        throw new Error('工作区已切换，写入已取消');
+      }
       const result = await patchEntry(
         target.category,
         target.document,
@@ -433,6 +475,10 @@ function createWorkspaceMemoryOps(ctx) {
       ) {
         supersededResults = [];
         for (const rawOldId of supersedeList) {
+          assertNotTimedOut();
+          if (pinnedRoot !== getRoot()) {
+            throw new Error('工作区已切换，后续淘汰已终止');
+          }
           const oldId = String(rawOldId ?? '').trim();
           if (!oldId || oldId === result.entry.id) continue;
           const oldTarget = await findMemoryEntryTarget(oldId);
@@ -440,21 +486,32 @@ function createWorkspaceMemoryOps(ctx) {
             supersededResults.push({ entryId: oldId, status: 'not_found' });
             continue;
           }
-          await patchEntry(oldTarget.category, oldTarget.document, {
-            operation: 'update',
-            entryId: oldId,
-            fields: {
+          try {
+            await patchEntry(oldTarget.category, oldTarget.document, {
+              operation: 'update',
+              entryId: oldId,
+              fields: {
+                status: 'superseded',
+                supersededBy: result.entry.id,
+                updatedAt: stamp(),
+              },
+            });
+            supersededResults.push({
+              entryId: oldId,
+              category: oldTarget.category,
+              document: oldTarget.document,
               status: 'superseded',
-              supersededBy: result.entry.id,
-              updatedAt: stamp(),
-            },
-          });
-          supersededResults.push({
-            entryId: oldId,
-            category: oldTarget.category,
-            document: oldTarget.document,
-            status: 'superseded',
-          });
+            });
+          } catch (error) {
+            if (error?.code === 'WRITE_TIMEOUT') throw error;
+            supersededResults.push({
+              entryId: oldId,
+              category: oldTarget.category,
+              document: oldTarget.document,
+              status: 'failed',
+              error: error?.message || String(error),
+            });
+          }
         }
       }
 
@@ -507,7 +564,7 @@ function createWorkspaceMemoryOps(ctx) {
       };
     },
 
-    async getContextBrief(args = {}) {
+    async getContextBrief(args = {}, ctx = {}) {
       const {
         role,
         roles,
@@ -525,18 +582,43 @@ function createWorkspaceMemoryOps(ctx) {
         throw new Error('roles 必须是字符串数组');
       }
 
+      const root = getRoot();
       const { entries } = await loadAllMemoryEntries();
-      const checkpoints = await database.listMemoryCheckpoints(getRoot(), { limit: 50 });
+      getRoot();
+      const targetRoleKey =
+        role !== undefined && String(role).trim()
+          ? normalizeRole(role).key
+          : SHARED_ROLE_KEY;
+      const [ownCheckpoints, recentCheckpoints] = await Promise.all([
+        database.listMemoryCheckpoints(root, { role: targetRoleKey, limit: 20 }),
+        database.listMemoryCheckpoints(root, { limit: 100 }),
+      ]);
+      getRoot();
+      const cpByKey = new Map();
+      for (const cp of [...ownCheckpoints, ...recentCheckpoints]) {
+        cpByKey.set(`${cp.role}\0${cp.taskKey}`, cp);
+      }
+      const checkpoints = Array.from(cpByKey.values());
       let semantic = { provider: 'lexical-only', scores: null };
       if (task.trim() || scope.trim()) {
         semantic = await computeSemanticSimilarities({
-          rootDir: getRoot(),
+          rootDir: root,
           database,
           entries,
           query: task,
           scope,
+          signal: ctx?.signal,
+          isActive: () => {
+            try {
+              getRoot();
+              return true;
+            } catch {
+              return false;
+            }
+          },
         });
       }
+      getRoot();
       const brief = buildContextBrief(entries, checkpoints, {
         role,
         roles,
@@ -550,9 +632,11 @@ function createWorkspaceMemoryOps(ctx) {
       });
 
       if (brief.hitIds.length > 0) {
-        await enqueueWrite(getRoot(), () =>
-          database.recordMemoryHits(getRoot(), brief.hitIds)
-        ).catch((error) => {
+        getRoot();
+        await enqueueWrite(root, () => {
+          getRoot();
+          return database.recordMemoryHits(root, brief.hitIds);
+        }).catch((error) => {
           logger.warn('memory', '记录上下文简报命中次数失败', { error });
         });
       }
@@ -602,6 +686,7 @@ function createWorkspaceMemoryOps(ctx) {
         clear = false,
       } = args;
 
+      const pinnedRoot = getRoot();
       const roleInfo = normalizeRole(role);
       if (typeof taskKey !== 'string' || !taskKey.trim()) {
         throw new Error('taskKey 必须是非空字符串');
@@ -609,7 +694,8 @@ function createWorkspaceMemoryOps(ctx) {
       const normalizedTaskKey = taskKey.trim();
 
       if (clear === true) {
-        const res = await database.deleteMemoryCheckpoint(getRoot(), {
+        if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
+        const res = await database.deleteMemoryCheckpoint(pinnedRoot, {
           role: roleInfo.key,
           taskKey: normalizedTaskKey,
         });
@@ -641,7 +727,8 @@ function createWorkspaceMemoryOps(ctx) {
         );
       }
       if (providedValues.every((val) => !val.trim())) {
-        const existing = await database.getMemoryCheckpoint(getRoot(), {
+        if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
+        const existing = await database.getMemoryCheckpoint(pinnedRoot, {
           role: roleInfo.key,
           taskKey: normalizedTaskKey,
         });
@@ -652,7 +739,8 @@ function createWorkspaceMemoryOps(ctx) {
         }
       }
 
-      const checkpoint = await database.saveMemoryCheckpoint(getRoot(), {
+      if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
+      const checkpoint = await database.saveMemoryCheckpoint(pinnedRoot, {
         role: roleInfo.key,
         taskKey: normalizedTaskKey,
         goal,
@@ -699,23 +787,34 @@ function createWorkspaceMemoryOps(ctx) {
         return { role: roleInfo.key, checkpoint };
       }
 
+      const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
       const allCheckpoints = await database.listMemoryCheckpoints(getRoot(), {
-        limit: 50,
+        limit: Math.min(100, safeLimit + 10),
       });
-      const peerCheckpoints = allCheckpoints.filter(
-        (item) => item.role !== roleInfo.key
-      );
+      const peerCheckpoints = allCheckpoints
+        .filter((item) => item.role !== roleInfo.key)
+        .slice(0, safeLimit);
       return { role: roleInfo.key, checkpoint, peerCheckpoints };
     },
 
     async auditMemory(args = {}) {
       const { role, staleDays = 30, duplicateThreshold = 0.65, codeRoot = '' } = args;
+      const root = getRoot();
       const { entries } = await loadAllMemoryEntries();
+      const validIds = entries.map((entry) => entry.id);
+      if (root === getRoot()) {
+        await enqueueWrite(root, () => {
+          if (root !== getRoot()) return;
+          return database.pruneMemoryStats(root, validIds);
+        }).catch((error) => {
+          logger.warn('memory', '清理孤儿记忆统计失败', { error });
+        });
+      }
       const report = auditMemoryEntries(entries, {
         role,
         staleDays,
         duplicateThreshold,
-        rootDir: getRoot(),
+        rootDir: root,
         codeRoot: typeof codeRoot === 'string' ? codeRoot : '',
       });
       const rolesAvailable = await listAvailableMemoryRoles();

@@ -334,11 +334,15 @@ test('audit_memory 确定性记忆体检：重复、陈旧与缺元数据检测'
   assert.equal(audit.summary.byRole.TEST, 1);
   assert.equal(audit.possibleDuplicates.length, 1);
   assert.equal(audit.possibleDuplicates[0].sameRole, false);
-  // TEST 条目未被检索过，应进 staleEntries；且缺 scope/tags 进 incompleteMetadata
-  assert.equal(audit.staleEntries.length, 1);
-  assert.equal(audit.staleEntries[0].role, 'TEST');
+  // 新建条目在默认 staleDays=30 内不应被误标为陈旧；缺 scope/tags 进 incompleteMetadata
+  assert.equal(audit.staleEntries.length, 0);
   assert.equal(audit.incompleteMetadata.length, 1);
   assert.deepEqual(audit.incompleteMetadata[0].missing, ['scope', 'tags']);
+
+  // staleDays=0 时未命中过的 TEST 条目进入 staleEntries
+  const { data: auditZero } = await ctx.call('audit_memory', { staleDays: 0 });
+  assert.equal(auditZero.staleEntries.length, 1);
+  assert.equal(auditZero.staleEntries[0].role, 'TEST');
 });
 
 
