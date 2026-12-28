@@ -69,6 +69,8 @@
 
   async function open() {
     const seq = ++openSeq;
+    busy = false;
+    testBtnEl.disabled = false;
     clearError();
     hasWorkspace = false;
     statusEl.textContent = '正在读取 Embedding 设置…';
@@ -110,24 +112,28 @@
 
   async function testConnection() {
     if (busy) return;
+    const seq = openSeq;
     clearError();
     const form = readFormValues();
     setBusy(true);
     statusEl.textContent = '正在测试 Embedding 接口连接…';
     try {
       const res = await window.sunset.testEmbeddingSettings(form);
+      if (seq !== openSeq || modalEl.hidden) return;
       statusEl.textContent = `连接成功 · ${res.model} · 维度 ${res.dims} · ${res.latencyMs}ms`;
       deps.showToast(`Embedding 连接成功（维度 ${res.dims}，${res.latencyMs}ms）`);
     } catch (error) {
+      if (seq !== openSeq || modalEl.hidden) return;
       statusEl.textContent = '连接测试失败';
       showError(deps.errorText(error));
     } finally {
-      setBusy(false);
+      if (seq === openSeq) setBusy(false);
     }
   }
 
   async function save() {
-    if (busy) return;
+    if (busy || !hasWorkspace) return;
+    const seq = openSeq;
     clearError();
     const form = readFormValues();
     if (form.enabled) {
@@ -148,6 +154,7 @@
     setBusy(true);
     try {
       const saved = await window.sunset.saveEmbeddingSettings(form);
+      if (seq !== openSeq || modalEl.hidden) return;
       close();
       deps.showToast(
         saved.enabled
@@ -155,9 +162,10 @@
           : '已切换回内置 local-hybrid 语义检索'
       );
     } catch (error) {
+      if (seq !== openSeq || modalEl.hidden) return;
       showError(deps.errorText(error));
     } finally {
-      setBusy(false);
+      if (seq === openSeq) setBusy(false);
     }
   }
 

@@ -5,8 +5,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 
+import { EditorState } from 'prosemirror-state';
 import { Marked } from 'marked';
 import { createMarkedCjkTokenizer } from '../src/editor-bundle/cjk-emphasis.js';
+import { createInputRulesPlugin } from '../src/editor-bundle/input-rules.js';
 import {
   parseMarkdownToDoc,
   serializeDocToMarkdown,
@@ -306,6 +308,19 @@ test('Mermaid SVG 净化保留 foreignObject HTML 标签且 CSS 隔离防止文�
   );
   assert.match(markdownViewSrc, /FORBID_TAGS/);
   assert.match(nodeViewsSrc, /FORBID_TAGS/);
+  assert.doesNotMatch(markdownViewSrc, /if\s*\(!window\.DOMPurify\)\s*return\s+svg/);
+  assert.doesNotMatch(nodeViewsSrc, /window\.DOMPurify[\s\S]*?:\s*svg\s*;/);
+
+  const mvSandbox = {
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {} },
+  };
+  vm.runInNewContext(markdownViewSrc, mvSandbox);
+  assert.equal(
+    mvSandbox.window.SunsetMarkdownView.sanitizeMermaidSvg('<svg><script>alert(1)</script></svg>'),
+    '',
+    'DOMPurify 缺失时 sanitizeMermaidSvg 必须 Fail-Closed 返回空串'
+  );
 });
 
 test('Mermaid 与普通图片支持右键菜单放大查看，并正确接入查看器模态与样式隔离', () => {
@@ -669,4 +684,93 @@ test('request-guard 并发请求令牌正确失效旧请求并支持显式 inval
   guard.invalidate();
   assert.equal(isSecond(), false);
   assert.equal(guard.current(), 3);
+});
+
+test('WYSIWYG 混排列表内嵌套任务列表与标题内换行往返不损坏', () => {
+  const nestedMixed = [
+    '- 普通项',
+    '  - [x] 子任务完成',
+    '  - [ ] 子任务待办',
+    '- [x] 顶层任务',
+    '',
+  ].join('\n');
+  const doc = parseMarkdownToDoc(nestedMixed);
+  const out = serializeDocToMarkdown(doc);
+  assert.doesNotMatch(out, /\\\[/);
+  assert.match(out, /\[x\] 子任务完成/);
+  assert.match(out, /\[ \] 子任务待办/);
+
+  const headingBr = '## 第一行<br>第二行\n';
+  const headingDoc = parseMarkdownToDoc(headingBr);
+  const headingOut = serializeDocToMarkdown(headingDoc);
+  assert.equal(headingOut.trim(), '## 第一行<br>第二行');
+
+  // P1 #14: - > [x] quoted 不得被误转为任务项；0. 起始有序列表保留 order=0
+  const quotedList = '- > [x] quoted item\n';
+  const quotedDoc = parseMarkdownToDoc(quotedList);
+  assert.equal(quotedDoc.firstChild.type.name, 'bullet_list');
+  const zeroList = parseMarkdownToDoc('0. 第零项\n1. 第一项\n');
+  assert.equal(zeroList.firstChild.attrs.order, 0);
+
+  // P0 #1: Mermaid 净化不得开启 SANITIZE_NAMED_PROPS（会破坏 marker-end/style 的 #id 引用）
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const mvSrc = fs.readFileSync(path.join(rootDir, 'src', 'renderer', 'markdown-view.js'), 'utf8');
+  const nvSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'node-views.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(rootDir, 'src', 'renderer', 'index.html'), 'utf8');
+  assert.doesNotMatch(mvSrc, /MERMAID_DOMPURIFY_CONFIG\s*=\s*\{[\s\S]*?SANITIZE_NAMED_PROPS/);
+  assert.doesNotMatch(nvSrc, /SANITIZE_NAMED_PROPS/);
+
+  // 自检高危回归：Mermaid secure 必须锁定 dompurifyConfig/maxTextSize/maxEdges/suppressErrorRendering，禁止 feImage 与 xlink:href，且 CSP 禁止 frame-src
+  for (const src of [mvSrc, nvSrc]) {
+    assert.match(src, /dompurifyConfig:\s*\{/);
+    assert.match(src, /'dompurifyConfig'/);
+    assert.match(src, /'maxTextSize'/);
+    assert.match(src, /'maxEdges'/);
+    assert.match(src, /'suppressErrorRendering'/);
+    assert.match(src, /'feImage'/);
+    assert.match(src, /FORBID_ATTR:\s*\[[^\]]*'xlink:href'/);
+  }
+  assert.match(mvSrc, /removeAttributeNS\s*\(/);
+  assert.match(htmlSrc, /frame-src 'none'/);
+  assert.match(htmlSrc, /child-src 'none'/);
+  const mainIndexSrc = fs.readFileSync(path.join(rootDir, 'src', 'main', 'index.js'), 'utf8');
+  assert.match(mainIndexSrc, /installFileRequestGuard\s*\(\)/);
+  assert.match(mainIndexSrc, /webRequest\.onBeforeRequest/);
+  assert.match(mainIndexSrc, /OUTLINE_SCRIPT_PATH/);
+
+  // 自检高危回归：多段落普通列表项第 2 段输入 [ ] 不得删除第 1 段
+  const multiParaBullet = parseMarkdownToDoc('- 第一段\n\n  [ ]\n');
+  const rulesPlugin = createInputRulesPlugin();
+  const state = EditorState.create({ doc: multiParaBullet, plugins: [rulesPlugin] });
+  let secondParaTo = -1;
+  multiParaBullet.descendants((node, pos) => {
+    if (node.type.name === 'paragraph' && node.textContent === '[ ]') {
+      secondParaTo = pos + 1 + node.content.size;
+    }
+  });
+  assert.ok(secondParaTo > 0);
+  let dispatched = false;
+  const mockView = {
+    state,
+    dispatch: () => {
+      dispatched = true;
+    },
+  };
+  rulesPlugin.props.handleTextInput(mockView, secondParaTo, secondParaTo, ' ');
+  assert.equal(dispatched, false, '非首段输入 [ ] 不得触发单列表项整表替换');
+
+  // 自检高危回归：--- / $$ 段落存在尾部文本时不得误删整段
+  for (const raw of ['---important text\n', '$$E = mc^2\n']) {
+    const trailingDoc = parseMarkdownToDoc(raw);
+    const trailingState = EditorState.create({ doc: trailingDoc, plugins: [rulesPlugin] });
+    const triggerLen = raw.startsWith('---') ? 3 : 2;
+    let fired = false;
+    rulesPlugin.props.handleTextInput(
+      { state: trailingState, dispatch: () => { fired = true; } },
+      1 + triggerLen,
+      1 + triggerLen,
+      ' '
+    );
+    assert.equal(fired, false, `含尾部文本的段落不应触发整段替换: ${raw.trim()}`);
+  }
 });

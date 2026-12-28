@@ -423,13 +423,13 @@
     pendingMode = 'memory';
     pendingRecord = null;
     pendingMemory = {
-      node,
+      node: resolved.node,
       schema,
       target: resolved.target,
     };
 
     recordTitleEl.textContent = '增加记忆';
-    recordHintEl.textContent = `「${node.name}」`;
+    recordHintEl.textContent = `「${resolved.node.name}」`;
     hideError();
     renderForm(schema, {});
     window.SunsetDialogs.open(recordModalEl);

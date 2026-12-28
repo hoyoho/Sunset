@@ -14,7 +14,8 @@ function renderPreviewMath(containerEl) {
       { left: '$', right: '$', display: false },
       { left: '\\(', right: '\\)', display: false },
     ],
-    ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+    ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'svg'],
+    ignoredClasses: ['tex2jax_ignore', 'mermaid-block', 'pm-mermaid-preview'],
     throwOnError: false,
   });
 }

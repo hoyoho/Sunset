@@ -597,6 +597,8 @@
         state.checkpoints = cpRes.checkpoints || [];
         if (state.mode === 'audit') {
           state.audit = auditRes || null;
+        } else {
+          state.audit = null;
         }
         renderBody();
       } catch (error) {
@@ -670,6 +672,26 @@
 
     return {
       refresh,
+      reset() {
+        if (state.searchTimer) {
+          clearTimeout(state.searchTimer);
+          state.searchTimer = null;
+        }
+        state.requestSeq += 1;
+        state.query = '';
+        state.role = '';
+        state.type = '';
+        state.status = 'active';
+        state.mode = 'list';
+        state.rolesAvailable = ['shared'];
+        state.entries = [];
+        state.total = 0;
+        state.checkpoints = [];
+        state.audit = null;
+        if (searchInput) searchInput.value = '';
+        if (auditBtn) auditBtn.textContent = '体检';
+        renderBody();
+      },
       refreshIfVisible() {
         if (!container.hidden) refresh();
       },
@@ -684,6 +706,9 @@
     },
     refresh() {
       return instance?.refresh();
+    },
+    reset() {
+      return instance?.reset();
     },
     refreshIfVisible() {
       return instance?.refreshIfVisible();

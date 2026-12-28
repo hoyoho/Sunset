@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
-import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
+import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state';
 import { Decoration, EditorView, keymap, lineNumbers } from '@codemirror/view';
 import { sunsetLanguages, sunsetSyntaxHighlighting } from './highlight.js';
 
@@ -103,10 +103,14 @@ export function createSourceEditor({
 
     setValue(text, { silent = true } = {}) {
       suppressChange = silent;
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: text },
-      });
-      suppressChange = false;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: text },
+          annotations: Transaction.addToHistory.of(false),
+        });
+      } finally {
+        suppressChange = false;
+      }
     },
 
     focus() {

@@ -14,6 +14,10 @@ import { editorSchema } from './schema.js';
 
 function markInputRule(regexp, markType) {
   return new InputRule(regexp, (state, match, start, end) => {
+    const $start = state.doc.resolve(start);
+    if ($start.marks().some((m) => m.type === editorSchema.marks.code)) {
+      return null;
+    }
     const text = match[1];
     if (!text) return null;
     const tr = state.tr;
@@ -54,9 +58,13 @@ function codeBlockRule(nodeType) {
 }
 
 function horizontalRuleInputRule() {
-  return new InputRule(/^(?:---|___|\*\*\*)\s$/, (state, _match, start) => {
+  return new InputRule(/^(?:---|___|\*\*\*)\s$/, (state, _match, start, end) => {
     const $start = state.doc.resolve(start);
-    if ($start.parent.type !== editorSchema.nodes.paragraph || $start.depth < 1) {
+    if (
+      $start.parent.type !== editorSchema.nodes.paragraph ||
+      $start.depth < 1 ||
+      end !== $start.end()
+    ) {
       return null;
     }
     const hr = editorSchema.nodes.horizontal_rule.create();
@@ -71,20 +79,42 @@ function horizontalRuleInputRule() {
 }
 
 function mathBlockInputRule() {
-  return new InputRule(/^\$\$\s$/, (state, _match, start) => {
+  return new InputRule(/^\$\$\s$/, (state, _match, start, end) => {
     const $start = state.doc.resolve(start);
-    if ($start.parent.type !== editorSchema.nodes.paragraph) return null;
+    if (
+      $start.parent.type !== editorSchema.nodes.paragraph ||
+      $start.depth < 1 ||
+      end !== $start.end()
+    ) {
+      return null;
+    }
     const mathNode = editorSchema.nodes.math_block.create({ content: 'E = mc^2' });
+    const blockStart = $start.before();
+    const blockEnd = $start.after();
     const tr = state.tr;
-    tr.replaceWith($start.before(), $start.after(), mathNode);
-    tr.setSelection(NodeSelection.create(tr.doc, $start.before()));
+    tr.replaceWith(blockStart, blockEnd, mathNode);
+    let mathPos = blockStart;
+    if (tr.doc.nodeAt(mathPos)?.type !== editorSchema.nodes.math_block) {
+      const limit = Math.min(tr.doc.content.size, blockStart + 4);
+      for (let pos = blockStart; pos <= limit; pos += 1) {
+        if (tr.doc.nodeAt(pos)?.type === editorSchema.nodes.math_block) {
+          mathPos = pos;
+          break;
+        }
+      }
+    }
+    if (tr.doc.nodeAt(mathPos)?.type === editorSchema.nodes.math_block) {
+      tr.setSelection(NodeSelection.create(tr.doc, mathPos));
+    }
     return tr;
   });
 }
 
 function isSafeHref(href) {
-  const value = String(href ?? '').trim();
-  if (!value) return false;
+  const value = String(href ?? '')
+    .replace(/[\u0000-\u001F\u007F]+/g, '')
+    .trim();
+  if (!value || value.startsWith('//')) return false;
   if (
     value.startsWith('#') ||
     value.startsWith('/') ||
@@ -100,24 +130,49 @@ function taskListInputRule() {
     const checked = match[1].toLowerCase() === 'x';
     const $start = state.doc.resolve(start);
     if ($start.parent.type !== editorSchema.nodes.paragraph) return null;
+    if (
+      $start.depth >= 2 &&
+      $start.node($start.depth - 1).type === editorSchema.nodes.task_item
+    ) {
+      return null;
+    }
     const blockStart = $start.before();
     const blockEnd = $start.after();
-    const isSingleBulletItem =
+    const inListItem =
       $start.depth >= 2 &&
-      $start.node($start.depth - 1).type === editorSchema.nodes.list_item &&
+      $start.node($start.depth - 1).type === editorSchema.nodes.list_item;
+    const isFirstBlockInListItem =
+      inListItem && $start.index($start.depth - 1) === 0;
+    const isSingleBulletItem =
+      isFirstBlockInListItem &&
+      $start.depth >= 3 &&
       $start.node($start.depth - 2).type === editorSchema.nodes.bullet_list &&
       $start.node($start.depth - 2).childCount === 1;
+    // 多条普通列表项或列表项非首段内输入 [ ] 时不替换整棵列表，避免误删前段
+    if (inListItem && !isSingleBulletItem) return null;
+
     const listStart = isSingleBulletItem ? $start.before($start.depth - 2) : null;
     const listEnd = isSingleBulletItem ? $start.after($start.depth - 2) : null;
+    const extraBlocks = [];
+    if (isSingleBulletItem) {
+      const listItemNode = $start.node($start.depth - 1);
+      for (let i = 1; i < listItemNode.childCount; i += 1) {
+        extraBlocks.push(listItemNode.child(i));
+      }
+    }
 
     const tr = state.tr;
     tr.delete(start, end);
     const mappedStart = tr.mapping.map(blockStart);
     const mappedEnd = tr.mapping.map(blockEnd);
     const remainingPara = tr.doc.nodeAt(mappedStart);
+    const firstPara =
+      remainingPara && remainingPara.type === editorSchema.nodes.paragraph
+        ? remainingPara
+        : editorSchema.nodes.paragraph.create();
     const taskItem = editorSchema.nodes.task_item.create(
       { checked },
-      remainingPara ? remainingPara.content : editorSchema.nodes.paragraph.create().content,
+      [firstPara, ...extraBlocks],
     );
     const taskList = editorSchema.nodes.task_list.create(null, taskItem);
 
@@ -136,9 +191,15 @@ function taskListInputRule() {
 }
 
 function inlineMathInputRule() {
-  return new InputRule(/\$([^$\n]+)\$$/, (state, match, start, end) => {
+  return new InputRule(/(?<!\\)\$([^$\n]+)\$$/, (state, match, start, end) => {
+    const $start = state.doc.resolve(start);
+    if ($start.marks().some((m) => m.type === editorSchema.marks.code)) {
+      return null;
+    }
     const content = match[1];
-    if (!content.trim() || content.startsWith('$')) return null;
+    if (!content.trim() || content.startsWith('$') || /^\s|\s$/.test(content)) {
+      return null;
+    }
     const node = editorSchema.nodes.math_inline.create({ content });
     return state.tr.replaceWith(start, end, node);
   });
@@ -146,6 +207,10 @@ function inlineMathInputRule() {
 
 function imageInputRule() {
   return new InputRule(/!\[([^\]]*)\]\(([^)\s]+)\)$/, (state, match, start, end) => {
+    const $start = state.doc.resolve(start);
+    if ($start.marks().some((m) => m.type === editorSchema.marks.code)) {
+      return null;
+    }
     const alt = match[1] || '';
     const src = match[2];
     const node = editorSchema.nodes.image.create({ src, alt });
@@ -155,6 +220,10 @@ function imageInputRule() {
 
 function linkInputRule() {
   return new InputRule(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)$/, (state, match, start, end) => {
+    const $start = state.doc.resolve(start);
+    if ($start.marks().some((m) => m.type === editorSchema.marks.code)) {
+      return null;
+    }
     const text = match[1];
     const href = match[2];
     if (!isSafeHref(href)) return null;
@@ -176,11 +245,11 @@ export function createInputRulesPlugin() {
       codeBlockRule(editorSchema.nodes.code_block),
       mathBlockInputRule(),
       horizontalRuleInputRule(),
-      markInputRule(/\*\*([^*]+)\*\*$/, editorSchema.marks.strong),
-      markInputRule(/__([^_]+)__$/, editorSchema.marks.strong),
-      markInputRule(/(?<!\*)\*([^*]+)\*$/, editorSchema.marks.em),
-      markInputRule(/(?<!_)_([^_]+)_$/, editorSchema.marks.em),
-      markInputRule(/~~([^~]+)~~$/, editorSchema.marks.strike),
+      markInputRule(/\*\*([^*\s][^*]*?[^*\s]|[^*\s])\*\*$/, editorSchema.marks.strong),
+      markInputRule(/(?<![\w_])__([^_\s][^_]*?[^_\s]|[^_\s])__$/, editorSchema.marks.strong),
+      markInputRule(/(?<!\*)\*([^*\s][^*]*?[^*\s]|[^*\s])\*$/, editorSchema.marks.em),
+      markInputRule(/(?<![\w_])_([^_\s][^_]*?[^_\s]|[^_\s])_$/, editorSchema.marks.em),
+      markInputRule(/~~([^~\s][^~]*?[^~\s]|[^~\s])~~$/, editorSchema.marks.strike),
       markInputRule(/`([^`]+)`$/, editorSchema.marks.code),
       inlineMathInputRule(),
       imageInputRule(),

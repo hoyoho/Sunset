@@ -278,11 +278,15 @@
     runSearch({ keepIndex: true, scroll: false });
   }
 
+  let preserveNextScheduledIndex = false;
+
   function scheduleSearch() {
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    const keepIndex = preserveNextScheduledIndex;
+    preserveNextScheduledIndex = false;
     searchDebounceTimer = setTimeout(() => {
       searchDebounceTimer = null;
-      runSearch({ scroll: true });
+      runSearch({ keepIndex, scroll: !keepIndex });
     }, 120);
   }
 
@@ -293,7 +297,9 @@
     }
 
     if (searchDebounceTimer || searchTotal === 0) {
-      runSearch({ scroll: true });
+      const keep = preserveNextScheduledIndex;
+      preserveNextScheduledIndex = false;
+      runSearch({ scroll: true, keepIndex: keep });
       return;
     }
 
@@ -338,8 +344,13 @@
       Boolean(options.replace) && Boolean(deps.canReplaceSource());
     updateAvailability();
 
-    searchInputEl.focus();
-    searchInputEl.select();
+    if (searchReplaceExpanded && searchInputEl.value) {
+      searchReplaceInputEl.focus();
+      searchReplaceInputEl.select();
+    } else {
+      searchInputEl.focus();
+      searchInputEl.select();
+    }
     runSearch({ scroll: false });
   }
 
@@ -383,7 +394,35 @@
     searchTrigger = null;
   }
 
-  function buildReplacementForSlice(slice) {
+  function expandRegexReplacement(template, match, fullText) {
+    return template.replace(
+      /\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g,
+      (tok, name, num) => {
+        if (tok === '$$') return '$';
+        if (tok === '$&') return match[0] ?? '';
+        if (tok === '$`') return fullText.slice(0, match.index);
+        if (tok === "$'") return fullText.slice(match.index + match[0].length);
+        if (name !== undefined) {
+          return match.groups && Object.hasOwn(match.groups, name)
+            ? (match.groups[name] ?? '')
+            : '';
+        }
+        if (num !== undefined) {
+          const idx = Number(num);
+          if (idx >= 1 && idx < match.length) return match[idx] ?? '';
+          if (num.length === 2) {
+            const first = Number(num[0]);
+            if (first >= 1 && first < match.length) {
+              return (match[first] ?? '') + num[1];
+            }
+          }
+        }
+        return tok;
+      }
+    );
+  }
+
+  function buildReplacementForSlice(slice, fullText, start, end) {
     const raw = searchReplaceInputEl.value;
     if (!searchOptions.regex) return raw;
 
@@ -394,6 +433,16 @@
       return null;
     }
     if (!regex) return null;
+
+    if (typeof fullText === 'string' && Number.isInteger(start) && Number.isInteger(end)) {
+      const globalFlags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`;
+      const contextual = new RegExp(regex.source, globalFlags);
+      contextual.lastIndex = start;
+      const m = contextual.exec(fullText);
+      if (m && m.index === start && m[0].length === end - start) {
+        return expandRegexReplacement(raw, m, fullText);
+      }
+    }
 
     const flags = regex.flags.replace('g', '');
     const single = new RegExp(`^(?:${regex.source})$`, flags);
@@ -406,7 +455,11 @@
       return;
     }
 
-    if (searchDebounceTimer) runSearch({ scroll: false });
+    if (searchDebounceTimer) {
+      const keep = preserveNextScheduledIndex;
+      preserveNextScheduledIndex = false;
+      runSearch({ scroll: false, keepIndex: keep });
+    }
     if (searchTotal === 0 || searchIndex < 0) {
       runSearch({ scroll: false });
       return;
@@ -420,7 +473,7 @@
       if (!range) return;
       const text = editor.getValue();
       const slice = text.slice(range.start, range.end);
-      const replacement = buildReplacementForSlice(slice);
+      const replacement = buildReplacementForSlice(slice, text, range.start, range.end);
       if (replacement === null) return;
       const nextCursorPos = range.start + replacement.length;
       editor.replaceRange(range.start, range.end, replacement);
@@ -431,15 +484,26 @@
       }
       searchReplaceInputEl.focus();
     } else if (editor.kind === 'wysiwyg') {
-      const prevIdx = searchIndex;
-      const replaced = editor.replaceCurrent((matchedText) =>
-        buildReplacementForSlice(matchedText)
+      preserveNextScheduledIndex = true;
+      const res = editor.replaceCurrent((matchedText, blockText, blockStart, blockEnd) =>
+        buildReplacementForSlice(matchedText, blockText, blockStart, blockEnd)
       );
-      if (replaced) {
-        runSearch({ keepIndex: false, scroll: false });
-        if (searchTotal > 0) {
-          focusSearchMatch(Math.min(prevIdx, searchTotal - 1), { scroll: false });
+      if (res) {
+        if (typeof res === 'object' && Number.isInteger(res.total)) {
+          if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+          }
+          preserveNextScheduledIndex = false;
+          searchTotal = res.total;
+          searchIndex = res.activeIndex;
+          updateSearchStatus();
+          updateSearchReplaceAvailability();
+        } else {
+          runSearch({ keepIndex: true, scroll: false });
         }
+      } else {
+        preserveNextScheduledIndex = false;
       }
       searchReplaceInputEl.focus();
     }

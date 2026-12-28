@@ -42,6 +42,48 @@ function configureMermaidFromSunsetTheme() {
     window.mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
+      suppressErrorRendering: true,
+      dompurifyConfig: {
+        FORBID_TAGS: [
+          'style',
+          'iframe',
+          'object',
+          'embed',
+          'img',
+          'image',
+          'feImage',
+          'use',
+          'form',
+          'input',
+          'button',
+          'textarea',
+          'select',
+          'option',
+          'dialog',
+          'audio',
+          'video',
+          'picture',
+          'source',
+        ],
+        FORBID_ATTR: ['srcset', 'background', 'srcdoc', 'xlink:href'],
+        ALLOW_DATA_ATTR: false,
+      },
+      secure: [
+        'secure',
+        'securityLevel',
+        'startOnLoad',
+        'maxTextSize',
+        'maxEdges',
+        'suppressErrorRendering',
+        'dompurifyConfig',
+        'theme',
+        'themeCSS',
+        'themeVariables',
+        'htmlLabels',
+        'fontFamily',
+        'deterministicIds',
+        'deterministicIDSeed',
+      ],
       theme: 'base',
       htmlLabels: true,
       flowchart: { useMaxWidth: true, wrappingWidth: 200 },
@@ -86,8 +128,15 @@ export class CodeBlockNodeView {
     this.langInput.value = node.attrs.params || '';
     this.langInput.setAttribute('spellcheck', 'false');
 
+    this.langInput.addEventListener('input', () => this.updateLangAttr());
     this.langInput.addEventListener('change', () => this.updateLangAttr());
     this.langInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        this.updateLangAttr();
+        if (this.onSave) this.onSave();
+        return;
+      }
       if (e.key === 'Enter' || e.key === 'Escape') {
         e.preventDefault();
         this.updateLangAttr();
@@ -315,15 +364,18 @@ export class CodeBlockNodeView {
         const result = await window.mermaid.render(id, source);
         if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
         const svg = typeof result === 'string' ? result : result?.svg || '';
-        const cleanSvg = window.SunsetMarkdownView?.sanitizeMermaidSvg
-          ? window.SunsetMarkdownView.sanitizeMermaidSvg(svg)
+        const fragment = window.SunsetMarkdownView?.sanitizeMermaidSvgToFragment
+          ? window.SunsetMarkdownView.sanitizeMermaidSvgToFragment(svg)
           : window.DOMPurify
             ? window.DOMPurify.sanitize(svg, {
                 USE_PROFILES: { html: true, svg: true, svgFilters: true },
+                ALLOW_DATA_ATTR: false,
+                RETURN_DOM_FRAGMENT: true,
                 ADD_TAGS: ['foreignObject'],
                 ADD_ATTR: ['dominant-baseline'],
                 HTML_INTEGRATION_POINTS: { foreignobject: true },
                 FORBID_TAGS: [
+                  'style',
                   'form',
                   'input',
                   'button',
@@ -333,13 +385,27 @@ export class CodeBlockNodeView {
                   'dialog',
                   'audio',
                   'video',
+                  'picture',
+                  'source',
                   'iframe',
                   'object',
                   'embed',
+                  'img',
+                  'image',
+                  'feImage',
+                  'use',
                 ],
+                FORBID_ATTR: ['style', 'srcset', 'background'],
               })
-            : svg;
-        this.mermaidPreview.innerHTML = cleanSvg;
+            : null;
+        if (!fragment || !fragment.childNodes.length) {
+          const errEl = document.createElement('div');
+          errEl.className = 'pm-mermaid-error';
+          errEl.textContent = '图表安全净化组件未加载';
+          this.mermaidPreview.replaceChildren(errEl);
+          return;
+        }
+        this.mermaidPreview.replaceChildren(fragment);
       } catch (err) {
         if (!this.dom.isConnected || seq !== this.mermaidSeq) return;
         const msg = err instanceof Error ? err.message : String(err);

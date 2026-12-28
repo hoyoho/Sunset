@@ -248,8 +248,10 @@ const nodes = {
 };
 
 function sanitizeHref(href) {
-  const value = String(href ?? '').trim();
-  if (!value) return '#';
+  const value = String(href ?? '')
+    .replace(/[\u0000-\u001F\u007F]+/g, '')
+    .trim();
+  if (!value || value.startsWith('//')) return '#';
   if (
     value.startsWith('#') ||
     value.startsWith('/') ||

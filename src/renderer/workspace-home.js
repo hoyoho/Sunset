@@ -83,7 +83,8 @@ window.SunsetWorkspaceHome = (() => {
   }
 
   function folder(host, node, caps, create) {
-    const canCreate = caps?.state?.canCreateDocument && caps.typeId !== 'session-archive';
+    const canCreate =
+      caps?.state?.canCreateDocument && caps?.capabilities?.createFile !== false;
     const page = element('section', 'workspace-home folder-prompt');
     page.append(element('strong', 'home-heading', node.name));
     page.append(element('p', '', node.children?.length ? '从左侧展开目录，选择要查看的文档。' :

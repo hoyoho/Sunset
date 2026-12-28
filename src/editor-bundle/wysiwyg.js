@@ -4,6 +4,7 @@ import { gapCursor } from 'prosemirror-gapcursor';
 import { redo, undo } from 'prosemirror-history';
 import { liftListItem, wrapInList } from 'prosemirror-schema-list';
 import { Fragment, Slice } from 'prosemirror-model';
+import { insertPoint } from 'prosemirror-transform';
 import { EditorState, Plugin, PluginKey, TextSelection } from 'prosemirror-state';
 import {
   addColumnAfter,
@@ -80,6 +81,11 @@ function findRegexMatchesInDoc(doc, regex) {
           from: posMap[start],
           to: posMap[end - 1] + 1,
           text: m[0],
+          blockText,
+          blockStart: start,
+          blockEnd: end,
+          groups: Array.from(m),
+          namedGroups: m.groups || null,
         });
         if (matches.length >= SEARCH_MAX_MATCHES) break;
       }
@@ -249,7 +255,12 @@ export function createWysiwygEditor({
         tr.insert(clamped, fragment);
       } else {
         const para = editorSchema.nodes.paragraph.create(null, fragment);
-        tr.insert(clamped, para);
+        const safePos = insertPoint(tr.doc, clamped, editorSchema.nodes.paragraph);
+        if (safePos !== null) {
+          tr.insert(safePos, para);
+        } else {
+          tr.replaceSelection(new Slice(fragment, 0, 0));
+        }
       }
     } else {
       tr.replaceSelection(new Slice(fragment, 0, 0));
@@ -389,6 +400,7 @@ export function createWysiwygEditor({
       const doc = parseMarkdownToDoc(markdown, { breaks: currentBreaks });
       const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
       tr.setSelection(TextSelection.atStart(tr.doc));
+      tr.setMeta('addToHistory', false);
       suppressChange = silent;
       view.dispatch(tr);
       suppressChange = false;
@@ -412,6 +424,7 @@ export function createWysiwygEditor({
       const doc = parseMarkdownToDoc(md, { breaks: currentBreaks });
       const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
       tr.setSelection(TextSelection.atStart(tr.doc));
+      tr.setMeta('addToHistory', false);
       suppressChange = true;
       view.dispatch(tr);
       suppressChange = false;
@@ -465,23 +478,60 @@ export function createWysiwygEditor({
       const s = searchPluginKey.getState(view.state);
       if (!s || s.matches.length === 0 || s.activeIndex < 0) return false;
       const match = s.matches[s.activeIndex];
-      const replacement = getReplacement(match.text);
+      const replacement = getReplacement(
+        match.text,
+        match.blockText,
+        match.blockStart,
+        match.blockEnd
+      );
       if (replacement === null || replacement === undefined) return false;
+      const nextAfterPos = match.from + replacement.length;
       const tr = view.state.tr.insertText(replacement, match.from, match.to);
       view.dispatch(tr);
-      return true;
+      const updated = searchPluginKey.getState(view.state);
+      let activeIndex = -1;
+      let total = 0;
+      if (updated && updated.matches.length > 0) {
+        total = updated.matches.length;
+        const nextIdx = updated.matches.findIndex((m) => m.from >= nextAfterPos);
+        activeIndex = nextIdx >= 0 ? nextIdx : 0;
+        view.dispatch(view.state.tr.setMeta(searchPluginKey, { activeIndex }));
+        scrollPosIntoView(updated.matches[activeIndex].from);
+      }
+      return { replaced: true, total, activeIndex };
     },
 
     replaceAll(regex, replaceText, { literal = true } = {}) {
       const matches = findRegexMatchesInDoc(view.state.doc, regex);
       if (matches.length === 0) return 0;
-      const flags = regex.flags.replace('g', '');
-      const single = new RegExp(`^(?:${regex.source})$`, flags);
+      const expand = (m) => {
+        if (literal) return replaceText;
+        const groups = m.groups || [m.text];
+        const named = m.namedGroups || {};
+        return replaceText.replace(
+          /\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g,
+          (tok, name, num) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return groups[0] ?? '';
+            if (tok === '$`') return (m.blockText || '').slice(0, m.blockStart || 0);
+            if (tok === "$'") return (m.blockText || '').slice(m.blockEnd || 0);
+            if (name !== undefined) return Object.hasOwn(named, name) ? (named[name] ?? '') : '';
+            if (num !== undefined) {
+              const idx = Number(num);
+              if (idx >= 1 && idx < groups.length) return groups[idx] ?? '';
+              if (num.length === 2) {
+                const first = Number(num[0]);
+                if (first >= 1 && first < groups.length) return (groups[first] ?? '') + num[1];
+              }
+            }
+            return tok;
+          }
+        );
+      };
       const tr = view.state.tr;
       for (let i = matches.length - 1; i >= 0; i -= 1) {
         const m = matches[i];
-        const nextText = literal ? replaceText : m.text.replace(single, replaceText);
-        tr.insertText(nextText, m.from, m.to);
+        tr.insertText(expand(m), m.from, m.to);
       }
       view.dispatch(tr);
       return matches.length;
@@ -627,7 +677,22 @@ export function createWysiwygEditor({
         editorSchema.nodes.paragraph.create(),
       );
       const taskList = editorSchema.nodes.task_list.create(null, taskItem);
-      view.dispatch(view.state.tr.replaceSelectionWith(taskList).scrollIntoView());
+      const { $from } = view.state.selection;
+      let tableDepth = -1;
+      for (let d = $from.depth; d > 0; d -= 1) {
+        if ($from.node(d).type === editorSchema.nodes.table) {
+          tableDepth = d;
+          break;
+        }
+      }
+      if (tableDepth > 0) {
+        const afterTable = $from.after(tableDepth);
+        const tr = view.state.tr.insert(afterTable, taskList);
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(afterTable + 2, tr.doc.content.size))));
+        view.dispatch(tr.scrollIntoView());
+      } else {
+        view.dispatch(view.state.tr.replaceSelectionWith(taskList).scrollIntoView());
+      }
       view.focus();
     },
     insertCodeBlock: () => {
@@ -640,7 +705,22 @@ export function createWysiwygEditor({
     },
     insertMathBlock: () => {
       const node = editorSchema.nodes.math_block.create({ content: 'E = mc^2' });
-      view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
+      const { $from } = view.state.selection;
+      let tableDepth = -1;
+      for (let d = $from.depth; d > 0; d -= 1) {
+        if ($from.node(d).type === editorSchema.nodes.table) {
+          tableDepth = d;
+          break;
+        }
+      }
+      if (tableDepth > 0) {
+        const afterTable = $from.after(tableDepth);
+        const tr = view.state.tr.insert(afterTable, node);
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(afterTable + 1, tr.doc.content.size))));
+        view.dispatch(tr.scrollIntoView());
+      } else {
+        view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
+      }
       view.focus();
     },
     insertTable: (rows = 3, cols = 3) => {
@@ -653,7 +733,22 @@ export function createWysiwygEditor({
         return editorSchema.nodes.table_row.create(null, cells);
       });
       const table = editorSchema.nodes.table.create(null, [headerRow, ...bodyRows]);
-      view.dispatch(view.state.tr.replaceSelectionWith(table).scrollIntoView());
+      const { $from } = view.state.selection;
+      let tableDepth = -1;
+      for (let d = $from.depth; d > 0; d -= 1) {
+        if ($from.node(d).type === editorSchema.nodes.table) {
+          tableDepth = d;
+          break;
+        }
+      }
+      if (tableDepth > 0) {
+        const afterTable = $from.after(tableDepth);
+        const tr = view.state.tr.insert(afterTable, table);
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(afterTable + 3, tr.doc.content.size))));
+        view.dispatch(tr.scrollIntoView());
+      } else {
+        view.dispatch(view.state.tr.replaceSelectionWith(table).scrollIntoView());
+      }
       view.focus();
     },
     addTableRow: () => {
@@ -692,6 +787,25 @@ export function createWysiwygEditor({
         const tr = view.state.tr.insert(afterTable, [hr, para]);
         tr.setSelection(
           TextSelection.near(tr.doc.resolve(Math.min(afterTable + hr.nodeSize + 1, tr.doc.content.size))),
+        );
+        view.dispatch(tr.scrollIntoView());
+        view.focus();
+        return;
+      }
+      if ($from.parent.type !== editorSchema.nodes.paragraph) {
+        const candidatePos =
+          $from.depth === 0 ? view.state.selection.to : $from.after();
+        const afterBlock =
+          insertPoint(
+            view.state.doc,
+            candidatePos,
+            editorSchema.nodes.horizontal_rule,
+          ) ?? candidatePos;
+        const tr = view.state.tr.insert(afterBlock, [hr, para]);
+        tr.setSelection(
+          TextSelection.near(
+            tr.doc.resolve(Math.min(afterBlock + hr.nodeSize + 1, tr.doc.content.size)),
+          ),
         );
         view.dispatch(tr.scrollIntoView());
         view.focus();

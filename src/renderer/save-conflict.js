@@ -16,6 +16,7 @@ window.SunsetSaveConflict = (() => {
   }
 
   function choose(result, draft) {
+    if (pending) finish('cancel');
     detail.textContent = '「' + result.fileName + '」已有外部修改。选择版本会应用到整个文件，建议先复制草稿。';
     const fragment = document.createDocumentFragment();
     for (const text of result.diff.split('\n')) {

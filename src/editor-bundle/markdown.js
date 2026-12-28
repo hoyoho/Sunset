@@ -24,7 +24,7 @@ function brTagPlugin(md) {
 }
 
 function mathInlinePlugin(md) {
-  md.inline.ruler.after('escape', 'math_inline', (state, silent) => {
+  md.inline.ruler.after('backticks', 'math_inline', (state, silent) => {
     const start = state.pos;
     if (state.src.charCodeAt(start) !== 0x24) return false;
     if (state.src.charCodeAt(start + 1) === 0x24) return false;
@@ -43,7 +43,9 @@ function mathInlinePlugin(md) {
       if (ch === 0x0a) return false;
       if (ch === 0x24) {
         const prev = state.src.charCodeAt(pos - 1);
-        if (prev !== 0x20 && prev !== 0x09) {
+        const next = state.src.charCodeAt(pos + 1);
+        const nextIsDigit = next >= 0x30 && next <= 0x39;
+        if (prev !== 0x20 && prev !== 0x09 && !nextIsDigit) {
           found = pos;
           break;
         }
@@ -139,22 +141,29 @@ function findMatchingClose(tokens, openIndex, openType, closeType) {
 }
 
 function getTaskItemState(tokens, liOpenIndex, liCloseIndex) {
-  for (let i = liOpenIndex + 1; i < liCloseIndex; i++) {
-    if (tokens[i].type === 'inline' && tokens[i].children && tokens[i].children.length > 0) {
-      const firstChild = tokens[i].children[0];
-      if (firstChild.type === 'text') {
-        const match = firstChild.content.match(/^\[([ xX])\]\s(.*)$/s);
-        if (match) {
-          return { isTask: true, checked: match[1].toLowerCase() === 'x', inlineTokenIndex: i };
-        }
-        const emptyMatch = firstChild.content.match(/^\[([ xX])\]$/);
-        if (emptyMatch) {
-          return { isTask: true, checked: emptyMatch[1].toLowerCase() === 'x', inlineTokenIndex: i };
-        }
+  // 仅当列表项首个直接子节点是 paragraph 时才识别任务项，避免误改 "- > [x] quote"
+  const firstChildIdx = liOpenIndex + 1;
+  if (firstChildIdx >= liCloseIndex || tokens[firstChildIdx].type !== 'paragraph_open') {
+    return { isTask: false, checked: false, inlineTokenIndex: -1 };
+  }
+  const inlineIdx = firstChildIdx + 1;
+  if (
+    inlineIdx < liCloseIndex &&
+    tokens[inlineIdx].type === 'inline' &&
+    tokens[inlineIdx].children &&
+    tokens[inlineIdx].children.length > 0
+  ) {
+    const firstChild = tokens[inlineIdx].children[0];
+    if (firstChild.type === 'text') {
+      const match = firstChild.content.match(/^\[([ xX])\]\s(.*)$/s);
+      if (match) {
+        return { isTask: true, checked: match[1].toLowerCase() === 'x', inlineTokenIndex: inlineIdx };
       }
-      return { isTask: false, checked: false, inlineTokenIndex: -1 };
+      const emptyMatch = firstChild.content.match(/^\[([ xX])\]$/);
+      if (emptyMatch && tokens[inlineIdx].children.length === 1) {
+        return { isTask: true, checked: emptyMatch[1].toLowerCase() === 'x', inlineTokenIndex: inlineIdx };
+      }
     }
-    if (tokens[i].type === 'list_item_open') break;
   }
   return { isTask: false, checked: false, inlineTokenIndex: -1 };
 }
@@ -260,7 +269,7 @@ function taskListPlugin(md) {
       }
 
       tokens.splice(i, ulClose - i + 1, ...replacement);
-      i += replacement.length - 1;
+      // 不跳过 replacement，确保拆分后块内部嵌套的子任务列表也能被外层循环正常遍历转换
     }
   });
 }
@@ -305,7 +314,12 @@ const parserTokens = {
   ordered_list: {
     block: 'ordered_list',
     getAttrs: (tok, tokens, i) => ({
-      order: Number(tok.attrGet('start')) || 1,
+      order: (() => {
+        const raw = tok.attrGet('start');
+        if (raw === null || raw === '') return 1;
+        const parsed = Number(raw);
+        return Number.isInteger(parsed) && parsed >= 0 ? parsed : 1;
+      })(),
       tight: listIsTight(tokens, i),
     }),
   },
@@ -400,9 +414,12 @@ function serializeImageNode(state, node) {
   const src = /[\s()<>]/.test(rawSrc)
     ? `<${rawSrc.replace(/[<>\\]/g, '\\$&')}>`
     : rawSrc;
-  const title = node.attrs.title
-    ? ` "${String(node.attrs.title).replace(/"/g, '\\"')}"`
-    : '';
+  const rawTitle = node.attrs.title ? String(node.attrs.title) : '';
+  const escapedTitle = rawTitle
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r\n|\r|\n/g, ' ');
+  const title = rawTitle ? ` "${escapedTitle}"` : '';
   state.text(`![${alt}](${src}${title})`, false);
 }
 
@@ -463,7 +480,14 @@ function createSerializer(breaks = false) {
       hard_break(state, node, parent, index) {
         for (let i = index + 1; i < parent.childCount; i++) {
           if (parent.child(i).type !== node.type) {
-            state.text(breaks ? '\n' : '\\\n', false);
+            const adjacentBreak =
+              (index > 0 && parent.child(index - 1).type === node.type) ||
+              (index + 1 < parent.childCount && parent.child(index + 1).type === node.type);
+            if (parent.type.name === 'heading' || (breaks && adjacentBreak)) {
+              state.text('<br>', false);
+            } else {
+              state.text(breaks ? '\n' : '\\\n', false);
+            }
             return;
           }
         }
@@ -479,9 +503,22 @@ function createSerializer(breaks = false) {
         state.write(node.attrs.checked ? '[x] ' : '[ ] ');
         state.renderContent(node);
       },
+      code_block(state, node) {
+        const rawParams = String(node.attrs.params || '').replace(/[\r\n`]/g, '').trim();
+        const text = node.textContent || '';
+        const fenceRuns = text.match(/`{3,}/g) || [];
+        const maxBackticks = fenceRuns.reduce((m, s) => Math.max(m, s.length), 2);
+        const fence = '`'.repeat(maxBackticks + 1);
+        state.write(`${fence}${rawParams}\n`);
+        state.text(text, false);
+        state.ensureNewLine();
+        state.write(fence);
+        state.closeBlock(node);
+      },
       math_block(state, node) {
+        const body = String(node.attrs.content || '').replace(/^\s*\$\$\s*$/gm, '\\$\\$');
         state.write('$$\n');
-        state.text(node.attrs.content || '', false);
+        state.text(body, false);
         state.ensureNewLine();
         state.write('$$');
         state.closeBlock(node);

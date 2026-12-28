@@ -155,6 +155,10 @@
   }
 
   function leave() {
+    if (outlineRefreshTimer) {
+      clearTimeout(outlineRefreshTimer);
+      outlineRefreshTimer = null;
+    }
     resetDraft();
     destroy();
     updateSourceDirty();
@@ -178,13 +182,21 @@
         window.sunset.writeMarkdown(root, snapshot.filePath, content, base, exact);
       let result = await write(deps.getCurrentSource());
       while (result.conflict) {
-        if (!stillCurrent() || editor.getValue() !== content) return false;
+        if (!stillCurrent()) return false;
+        if (editor.getValue() !== content) {
+          warnExternalChange('文档已被外部修改且与当前草稿存在冲突，请重新按 Ctrl+S 保存以处理差异。');
+          return false;
+        }
         warnExternalChange('有重叠修改，草稿尚未写入。再次保存可查看两份内容的差异。');
         const choice = await window.SunsetSaveConflict.choose(result, content);
         if (choice === 'cancel' || !stillCurrent() || editor.getValue() !== content) return false;
         if (choice === 'disk') {
           const latest = await window.sunset.readMarkdown(root, snapshot.filePath);
           if (!stillCurrent() || editor.getValue() !== content) return false;
+          const latestComments = Array.isArray(latest?.comments) ? latest.comments : [];
+          window.SunsetCommentsPanel?.setComments(snapshot.filePath, latestComments);
+          window.SunsetCommentsPanel?.renderComments();
+          window.SunsetCommentsPanel?.applyCommentMarkers();
           result = { reloaded: true, content: latest.content };
           break;
         }
@@ -198,7 +210,11 @@
         if (saved === content) deps.setCurrentSource(saved);
         editorDirty = true;
         updateSourceDirty();
-        deps.showToast('已保存上一次修改，当前仍有未保存内容');
+        deps.showToast(
+          saved !== content
+            ? '已合并外部修改并保存，当前草稿仍含后续输入，请再次按 Ctrl+S 同步'
+            : '已保存上一次修改，当前仍有未保存内容'
+        );
         return false;
       }
       if (saved !== content) editor.setValue(saved);
@@ -209,6 +225,9 @@
       updateSourceDirty();
       deps.renderOutline();
       window.SunsetSearchPanel?.refreshIfOpen();
+      if (result.reloaded) {
+        await deps.refreshVersionStatus?.();
+      }
       deps.showToast(result.reloaded ? '已载入磁盘版本' : result.merged ? '已合并外部修改并保存' : '已保存');
       return true;
     } catch (error) {

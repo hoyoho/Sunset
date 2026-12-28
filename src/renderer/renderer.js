@@ -242,9 +242,11 @@ function renderSource(source) {
 // 内容渲染完成的统一收尾：同步工具栏/搜索可用性，并重建搜索高亮。
 // 任何重建 markdownEl 内容的路径，结束时都要走这里，
 // 否则旧的 <mark> 会指向已经被替换掉的节点。
-function finishContentRender() {
+function finishContentRender({ deferSearchRefresh = false } = {}) {
   editorCtrl.updateEditControls();
-  window.SunsetSearchPanel?.refreshIfOpen();
+  if (!deferSearchRefresh) {
+    window.SunsetSearchPanel?.refreshIfOpen();
+  }
 }
 
 function renderMarkdown() {
@@ -334,37 +336,94 @@ function renderMarkdown() {
       markdownEl.append(block);
       mermaidBlocks.push({ container, code: mdToken.text || '' });
     } else {
-      const html = DOMPurify.sanitize(marked.parser([mdToken]));
+      const fragment = DOMPurify.sanitize(marked.parser([mdToken]), {
+        RETURN_DOM_FRAGMENT: true,
+        ALLOW_DATA_ATTR: false,
+        SANITIZE_NAMED_PROPS: true,
+        FORBID_TAGS: [
+          'style',
+          'form',
+          'button',
+          'textarea',
+          'select',
+          'option',
+          'dialog',
+          'iframe',
+          'object',
+          'embed',
+          'audio',
+          'video',
+          'picture',
+          'source',
+          'base',
+          'meta',
+          'link',
+          'svg',
+          'image',
+          'use',
+        ],
+        FORBID_ATTR: ['style', 'id', 'name', 'srcset', 'background'],
+      });
 
-      if (html.trim()) {
+      for (const el of fragment.querySelectorAll('[class]')) {
+        if (el.tagName === 'CODE') {
+          const langClasses = Array.from(el.classList).filter((c) =>
+            /^language-[A-Za-z0-9_+-]+$/.test(c)
+          );
+          if (langClasses.length > 0) {
+            el.className = langClasses.join(' ');
+          } else {
+            el.removeAttribute('class');
+          }
+        } else {
+          el.removeAttribute('class');
+        }
+      }
+
+      for (const input of fragment.querySelectorAll('input')) {
+        if (String(input.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
+          input.remove();
+        } else {
+          input.setAttribute('disabled', '');
+        }
+      }
+
+      const hasContent =
+        fragment &&
+        fragment.childNodes.length > 0 &&
+        (fragment.textContent.trim().length > 0 ||
+          Boolean(fragment.querySelector('img, hr, table, input, br')));
+
+      if (hasContent) {
+        for (const img of fragment.querySelectorAll('img')) {
+          const rawSrc = img.getAttribute('src') || '';
+          img.dataset.rawSrc = rawSrc;
+          const resolvedUrl = resolveActiveImageUrl(rawSrc);
+          if (resolvedUrl) {
+            img.setAttribute('src', resolvedUrl);
+          } else {
+            img.removeAttribute('src');
+          }
+        }
+        for (const table of fragment.querySelectorAll('table')) {
+          const headers = table.tHead?.rows[0]?.cells;
+          if (
+            headers?.length === 2 &&
+            headers[0].textContent.trim() === '字段' &&
+            headers[1].textContent.trim() === '内容'
+          ) {
+            table.classList.add('field-table');
+          }
+          const scroll = document.createElement('div');
+          scroll.className = 'markdown-table-scroll';
+          table.replaceWith(scroll);
+          scroll.append(table);
+        }
+
         const block = createMarkdownBlock(
           line,
           (body) => {
-            body.innerHTML = html;
-            for (const img of body.querySelectorAll('img')) {
-              const rawSrc = img.getAttribute('src') || '';
-              img.dataset.rawSrc = rawSrc;
-              const resolvedUrl = resolveActiveImageUrl(rawSrc);
-              if (resolvedUrl) {
-                img.setAttribute('src', resolvedUrl);
-              } else {
-                img.removeAttribute('src');
-              }
-            }
-            for (const table of body.querySelectorAll('table')) {
-              const headers = table.tHead?.rows[0]?.cells;
-              if (
-                headers?.length === 2 &&
-                headers[0].textContent.trim() === '字段' &&
-                headers[1].textContent.trim() === '内容'
-              ) {
-                table.classList.add('field-table');
-              }
-              const scroll = document.createElement('div');
-              scroll.className = 'markdown-table-scroll';
-              table.replaceWith(scroll);
-              scroll.append(table);
-            }
+            body.append(fragment);
           },
           endLine
         );
@@ -376,7 +435,7 @@ function renderMarkdown() {
   }
 
   window.SunsetCommentsPanel?.applyCommentMarkers();
-  finishContentRender();
+  finishContentRender({ deferSearchRefresh: Boolean(window.SunsetMarkdownView) });
   if (window.SunsetMarkdownView) {
     const highlightPromise = Promise.resolve(
       window.SunsetMarkdownView.highlightCodeBlocks?.(isCurrentRender)
@@ -811,7 +870,9 @@ for (const tab of sidebarTabEls) {
 }
 
 async function resolveSnapshotStatusAndCapabilities(snapshot) {
-  if (!snapshot || !selectedFolder || documentVersions.length === 0) {
+  const targetRoot = rootDirectory;
+  const targetFolderPath = selectedFolder?.path;
+  if (!snapshot || !targetRoot || !targetFolderPath || documentVersions.length === 0) {
     return { status: null, caps: null };
   }
 
@@ -821,8 +882,8 @@ async function resolveSnapshotStatusAndCapabilities(snapshot) {
   } else {
     try {
       const state = await window.sunset.getDocumentState(
-        rootDirectory,
-        selectedFolder.path
+        targetRoot,
+        targetFolderPath
       );
       status = state.status || 'baseline';
     } catch (error) {
@@ -831,11 +892,15 @@ async function resolveSnapshotStatusAndCapabilities(snapshot) {
     }
   }
 
+  if (rootDirectory !== targetRoot || selectedFolder?.path !== targetFolderPath) {
+    return { status: null, caps: null };
+  }
+
   let caps = null;
   try {
     caps = await window.sunset.getCapabilities(
-      rootDirectory,
-      selectedFolder.path,
+      targetRoot,
+      targetFolderPath,
       status
     );
   } catch (error) {
@@ -863,10 +928,14 @@ async function loadSnapshot(snapshot) {
     ]);
     if (!isCurrent()) return;
 
-    if (currentSnapshot?.filePath !== snapshot.filePath || currentDocStatus !== meta.status) {
+    const switchedDoc = currentSnapshot?.filePath !== snapshot.filePath;
+    if (switchedDoc || currentDocStatus !== meta.status) {
       commentOverride = null;
     }
     currentSnapshot = snapshot;
+    if (snapshotSelect && snapshot?.version) {
+      snapshotSelect.value = snapshot.version;
+    }
     currentSource =
       typeof result?.content === 'string' ? result.content : '';
     editorCtrl.resetDraft();
@@ -875,7 +944,7 @@ async function loadSnapshot(snapshot) {
     currentCapabilities = meta.caps;
     statusLoadGuard.invalidate();
     capabilitiesLoadGuard.invalidate();
-    if (currentDocStatus !== 'review') {
+    if (switchedDoc || currentDocStatus !== 'review') {
       window.SunsetCommentsPanel?.hidePopover();
     }
     const comments = Array.isArray(result?.comments) ? result.comments : [];
@@ -1097,9 +1166,10 @@ async function refreshAfterFilesystemChange() {
 
 async function handleWorkspaceChanged(payload) {
   if (!payload) return;
+  const targetRoot = rootDirectory;
 
   if (payload.kind === 'mcp') {
-    if (payload.rootDir === rootDirectory) {
+    if (payload.rootDir === targetRoot) {
       showToast(payload.error
         ? 'MCP 未启动，请在「设置 → MCP 服务」中检查：' + payload.error
         : '已为此工程分配 ' + payload.endpoint + '，请同步更新 AI 客户端配置');
@@ -1113,6 +1183,7 @@ async function handleWorkspaceChanged(payload) {
   }
 
   await treeView.refresh();
+  if (rootDirectory !== targetRoot) return;
   window.SunsetMemoryPanel?.refreshIfVisible();
 
   if (payload.kind === 'fs') {
@@ -1151,8 +1222,19 @@ async function handleWorkspaceChanged(payload) {
 
   if (payload.kind === 'iterate') {
     const snapshot = currentSnapshot;
-    const scan = await window.sunset.scanFolder(rootDirectory, selectedFolder.path);
-    if (snapshot && currentSnapshot === snapshot && scan.versions?.length) {
+    const folderPath = selectedFolder.path;
+    let scan;
+    try {
+      scan = await window.sunset.scanFolder(targetRoot, folderPath);
+    } catch {
+      return;
+    }
+    if (
+      rootDirectory === targetRoot &&
+      snapshot &&
+      currentSnapshot === snapshot &&
+      scan.versions?.length
+    ) {
       documentVersions = scan.versions;
       renderSnapshotOptions(documentVersions);
       snapshotSelect.value = snapshot.version;
@@ -1184,16 +1266,23 @@ async function handleWorkspaceChanged(payload) {
     ) {
       if (editorCtrl.isDirty()) {
         if (payload.kind === 'comments') {
+          const targetSnapshot = currentSnapshot;
           try {
             const result = await window.sunset.readMarkdown(
-              rootDirectory,
-              currentSnapshot.filePath
+              targetRoot,
+              targetSnapshot.filePath
             );
+            if (
+              rootDirectory !== targetRoot ||
+              currentSnapshot !== targetSnapshot
+            ) {
+              return;
+            }
             const comments = Array.isArray(result?.comments)
               ? result.comments
               : [];
             window.SunsetCommentsPanel?.setComments(
-              currentSnapshot.filePath,
+              targetSnapshot.filePath,
               comments
             );
             window.SunsetCommentsPanel?.renderComments();
@@ -1204,6 +1293,42 @@ async function handleWorkspaceChanged(payload) {
         } else {
           editorCtrl.warnExternalChange();
         }
+        return;
+      }
+      if (payload.kind === 'comments' || payload.kind === 'source') {
+        const targetSnapshot = currentSnapshot;
+        try {
+          const result = await window.sunset.readMarkdown(
+            targetRoot,
+            targetSnapshot.filePath
+          );
+          if (
+            rootDirectory !== targetRoot ||
+            currentSnapshot !== targetSnapshot
+          ) {
+            return;
+          }
+          const diskContent =
+            typeof result?.content === 'string' ? result.content : '';
+          const comments = Array.isArray(result?.comments)
+            ? result.comments
+            : [];
+          if (diskContent === currentSource) {
+            window.SunsetCommentsPanel?.setComments(
+              targetSnapshot.filePath,
+              comments
+            );
+            window.SunsetCommentsPanel?.renderComments();
+            window.SunsetCommentsPanel?.applyCommentMarkers();
+            await refreshVersionStatus();
+            return;
+          }
+        } catch {
+          // fall through to full reload
+        }
+      }
+      if (editorCtrl.isDirty()) {
+        editorCtrl.warnExternalChange();
         return;
       }
       await loadSnapshot(currentSnapshot);
@@ -1258,14 +1383,18 @@ snapshotSelect.addEventListener('change', () => {
         return;
       }
       const versions = result.versions || [];
+      documentVersions = versions;
+      renderSnapshotOptions(versions);
       const next = versions.find((item) => item.version === version);
       if (next) {
+        snapshotSelect.value = next.version;
         loadSnapshot(next);
       } else if (currentSnapshot) {
         snapshotSelect.value = currentSnapshot.version;
       }
     })
     .catch((error) => {
+      if (!isCurrent()) return;
       if (currentSnapshot) snapshotSelect.value = currentSnapshot.version;
       showToast(`切换快照失败：${errorText(error)}`);
     });
@@ -1277,6 +1406,7 @@ async function openDirectory(recentDir) {
   if (!dirPath) return;
   if (!(await editorCtrl.confirmLeaveEditing())) {
     // 取消切换时释放刚选中的目录，其他窗口仍可打开它。
+    window.sunset.cancelOpenDirectory?.();
     reportViewContext();
     return;
   }
@@ -1292,6 +1422,7 @@ async function showDirectory(dir) {
   editorCtrl.leave();
   window.SunsetCommentsPanel?.clearComments();
   window.SunsetCommentsPanel?.hidePopover();
+  window.SunsetMemoryPanel?.reset?.();
   resetPreview(true);
   updateDirectoryStatus();
   // 目录扫描可能很慢，先让主进程切换 MCP、记忆和文件监听的目标。
@@ -1313,6 +1444,7 @@ async function closeDirectory() {
   window.SunsetDiffView?.setActive(false);
   window.SunsetCommentsPanel?.clearComments();
   window.SunsetCommentsPanel?.hidePopover();
+  window.SunsetMemoryPanel?.reset?.();
 
   resetPreview();
   editorCtrl.updateEditControls();
@@ -1439,6 +1571,7 @@ async function iterateDocument() {
       (item) => item.version === result.version
     );
     if (version) {
+      window.SunsetDiffView?.setActive(false);
       snapshotSelect.value = version.version;
       await loadSnapshot(version);
     }
@@ -1475,10 +1608,16 @@ async function restoreViewContext(context) {
 
   treeView.expandPathTo(node.path);
   await selectFolderNode(node);
+  if (rootDirectory !== context.rootDir || selectedFolder?.path !== node.path) {
+    return true;
+  }
 
   if (context.version) {
     try {
       const scan = await window.sunset.scanFolder(rootDirectory, node.path);
+      if (rootDirectory !== context.rootDir || selectedFolder?.path !== node.path) {
+        return true;
+      }
       const version = (scan.versions || []).find(
         (item) => item.version === context.version
       );
@@ -1588,6 +1727,7 @@ editorCtrl.init({
   getSidebarView: () => sidebarView,
   resolveImageSrc: resolveActiveImageUrl,
   onInsertImageFile: insertDroppedOrPastedImageFile,
+  refreshVersionStatus,
   renderOutline,
   finishContentRender,
   showToast,
@@ -1771,6 +1911,7 @@ docInteractions.init({
   getCurrentSnapshot: () => currentSnapshot,
   getCurrentCapabilities: () => currentCapabilities,
   getEditorCtrl: () => editorCtrl,
+  canAddCommentNow,
   showToast,
   errorText,
 });

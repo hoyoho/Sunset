@@ -25,7 +25,9 @@
   }
 
   function setActive(flag) {
-    active = Boolean(flag) && isAvailable();
+    const next = Boolean(flag) && isAvailable();
+    if (!next && active) diffRequestToken += 1;
+    active = next;
     updateToggle();
   }
 
@@ -147,11 +149,25 @@
         prev.filePath,
         snapshot.filePath
       );
-      if (token !== diffRequestToken || !active) return;
+      if (
+        token !== diffRequestToken ||
+        !active ||
+        deps.getCurrentSnapshot() !== snapshot ||
+        deps.getRootDirectory() !== rootDir
+      ) {
+        return;
+      }
       renderDiffView(prev.version, snapshot.version, result);
       deps.finishContentRender();
     } catch (error) {
-      if (token !== diffRequestToken) return;
+      if (
+        token !== diffRequestToken ||
+        !active ||
+        deps.getCurrentSnapshot() !== snapshot ||
+        deps.getRootDirectory() !== rootDir
+      ) {
+        return;
+      }
       active = false;
       updateToggle();
       deps.showDocMessage('对比失败', deps.errorText(error));

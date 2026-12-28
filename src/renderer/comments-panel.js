@@ -31,6 +31,8 @@
 
   function clearComments() {
     commentsStore.clear();
+    saveSeqByKey.clear();
+    hidePopover();
   }
 
   function applyCommentMarkers() {
@@ -168,13 +170,18 @@
 
     const line = Number(block.dataset.line);
     const body = block.querySelector('.md-block-body') || block;
-    const quote = (body.textContent || '')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .slice(0, 60);
+    let quote = '';
+    if (body.querySelector('.mermaid-block')) {
+      quote = '（Mermaid 图表）';
+    } else {
+      quote = (body.textContent || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 60);
+    }
 
     editingCommentId = null;
-    pendingComment = { line, quote };
+    pendingComment = { line, quote, filePath: storeKey() };
     commentSubmitEl.textContent = '添加';
     popoverMetaEl.textContent = `第 ${line} 行 · ${quote || '（整行）'}`;
     commentInputEl.value = '';
@@ -192,7 +199,7 @@
     }
 
     editingCommentId = comment.id;
-    pendingComment = { line: comment.line, quote: comment.quote };
+    pendingComment = { line: comment.line, quote: comment.quote, filePath: storeKey() };
     commentSubmitEl.textContent = '保存';
     popoverMetaEl.textContent = `第 ${comment.line} 行 · ${comment.quote || '（整行）'}`;
     commentInputEl.value = comment.text || '';
@@ -218,6 +225,10 @@
     }
 
     if (!pendingComment) return;
+    if (pendingComment.filePath && pendingComment.filePath !== storeKey()) {
+      hidePopover();
+      return;
+    }
     const text = commentInputEl.value.trim();
     if (!text) {
       commentInputEl.focus();

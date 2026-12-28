@@ -28,7 +28,7 @@
         },
       ];
       const block = mermaidSvg.closest('.md-block');
-      if (block && !editorCtrl?.isEditing() && currentCapabilities?.state?.canAddComment) {
+      if (block && !editorCtrl?.isEditing() && deps?.canAddCommentNow?.()) {
         actions.push({
           label: '添加评论',
           onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
@@ -73,7 +73,7 @@
         }
       }
       const block = imgEl.closest('.md-block');
-      if (block && !editorCtrl?.isEditing() && currentCapabilities?.state?.canAddComment) {
+      if (block && !editorCtrl?.isEditing() && deps?.canAddCommentNow?.()) {
         actions.push({
           label: '添加评论',
           onClick: () => window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY),
@@ -122,13 +122,15 @@
 
     const block = targetEl?.closest('.md-block');
     if (!block) return;
-    event.preventDefault();
 
     if (currentCapabilities?.typeId === 'project-memory') {
+      event.preventDefault();
       window.SunsetRecords?.showMemoryBlockMenu(block, event);
       return;
     }
 
+    if (!deps?.canAddCommentNow?.()) return;
+    event.preventDefault();
     window.SunsetCommentsPanel?.openPopover(block, event.clientX, event.clientY);
   }
 
@@ -159,6 +161,10 @@
   }
 
   function handleDoubleClick(event) {
+    const editorCtrl = deps?.getEditorCtrl?.();
+    if (editorCtrl?.isEditing()) return;
+    if (!deps?.canAddCommentNow?.()) return;
+    if (getTargetElement(event)?.closest('svg, img')) return;
     const block = getTargetElement(event)?.closest('.md-block');
     if (!block) return;
     event.preventDefault();

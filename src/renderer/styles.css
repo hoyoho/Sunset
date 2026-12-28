@@ -1074,37 +1074,6 @@ mark.search-hit-current {
   background: var(--bg-code);
 }
 
-.source-editor-gutter {
-  flex: 0 0 auto;
-  padding: 22px 14px 22px 18px;
-  text-align: right;
-  color: var(--line-number);
-  font-family: 'Cascadia Code', Consolas, monospace;
-  font-size: 14px;
-  line-height: 1.75;
-  white-space: pre;
-  user-select: none;
-  background: var(--bg);
-  border-right: 1px solid var(--border);
-  overflow: hidden;
-}
-
-.source-editor {
-  flex: 1;
-  min-width: 0;
-  padding: 22px 26px;
-  border: 0;
-  resize: none;
-  background: transparent;
-  color: var(--text);
-  font-family: 'Cascadia Code', Consolas, monospace;
-  font-size: 14px;
-  line-height: 1.75;
-  white-space: pre;
-  overflow: auto;
-  outline: none;
-}
-
 .md-block {
   display: grid;
   grid-template-columns: 52px minmax(0, 1fr);
@@ -1320,6 +1289,16 @@ mark.search-hit-current {
   border: 1px solid var(--border);
   padding: 8px 12px;
   text-align: left;
+}
+
+.markdown th[align='center'],
+.markdown td[align='center'] {
+  text-align: center;
+}
+
+.markdown th[align='right'],
+.markdown td[align='right'] {
+  text-align: right;
 }
 
 .markdown th {
@@ -1752,7 +1731,7 @@ mark.search-hit-current {
   left: 50%;
   bottom: 24px;
   transform: translateX(-50%);
-  z-index: 40;
+  z-index: 1200;
   max-width: 70vw;
   padding: 10px 18px;
   background: var(--bg-elevated);
@@ -2012,6 +1991,9 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
 .folder-prompt { text-align: center; }
 
 .mermaid-block {
+  position: relative;
+  contain: layout style;
+  isolation: isolate;
   overflow-x: auto;
   padding: 8px 0;
   text-align: center;
@@ -2407,6 +2389,9 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
 }
 
 .pm-mermaid-preview {
+  position: relative;
+  contain: layout style;
+  isolation: isolate;
   overflow-x: auto;
   padding: 14px;
   text-align: center;

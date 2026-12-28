@@ -322,12 +322,30 @@ test('追溯分析：覆盖率、孤儿需求、断链与环引用防护', () =>
 
   const impact = analyzeTraceability(records, { entryId: 'sr-001' });
   assert.equal(impact.entry.id, 'SR-001');
-  assert.deepEqual(impact.upstream.map((x) => x.id), ['IR-001', 'AR-001']);
+  assert.deepEqual(impact.upstream.map((x) => x.id), ['IR-001']);
   assert.deepEqual(
     impact.downstream.map((x) => x.id).sort(),
     ['AR-001', 'AR-002', 'TC-001']
   );
   assert.throws(() => analyzeTraceability(records, { entryId: 'SR-404' }), /不存在/);
+
+  const brokenTraceReport = analyzeTraceability([
+    {
+      id: 'SR-010',
+      typeId: 'system-requirement',
+      category: '03_系统需求',
+      document: '鉴权',
+      version: '0.1',
+      title: '断链校验',
+      line: 1,
+      fields: { source: 'IR-010', trace: 'AR-404' },
+    },
+  ]);
+  assert.equal(brokenTraceReport.summary.brokenReferenceCount, 1);
+  assert.deepEqual(
+    brokenTraceReport.brokenReferences.map((x) => [x.sourceId, x.targetId]),
+    [['SR-010', 'AR-404']]
+  );
 
   const linearRecords = [
     {
@@ -452,6 +470,9 @@ test('Markdown 三方合并覆盖增删、相邻行、空文件、重复修改�
   assert.equal(mergeMarkdown(base, 'x\n' + base, base + 'y\n'), 'x\n' + base + 'y\n');
   assert.equal(mergeMarkdown(base, 'a\nc\n', 'a\nB\nc\n'), null);
   assert.equal(mergeMarkdown(base, 'a\nx\nb\nc\n', 'a\ny\nb\nc\n'), null);
+  // 边界插入 [1,1) + 替换/删除 [1,2) 必须判定为冲突
+  assert.equal(mergeMarkdown(base, 'a\nx\nb\nc\n', 'a\nc\n'), null);
+  assert.equal(mergeMarkdown(base, 'a\nx\nb\nc\n', 'a\nB\nc\n'), null);
   assert.equal(mergeMarkdown('', '本地', '磁盘'), null);
   assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'A\nb\nC\n'), 'A\nb\nC\n');
   assert.equal(mergeMarkdown(base, 'A\nb\nc\n', 'a\r\nb\r\nC\r\n'), 'A\r\nb\r\nC\r\n');
@@ -533,4 +554,127 @@ test('logger 初始化、结构化 JSON 写入与安全降级', async () => {
     logger.init(prevPath ? path.dirname(prevPath) : null);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('安全检视回归：Embedding SSRF IPv6/映射地址拦截与中文 source 路径提取', () => {
+  const { validateEmbeddingEndpoint } = require('../src/main/memory-semantic');
+  const { extractSourceFilePaths } = require('../src/main/memory-engine');
+
+  assert.throws(() => validateEmbeddingEndpoint('http://[fe80::1]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[::ffff:169.254.169.254]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[::ffff:0:169.254.169.254]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[::ffff:0.1.2.3]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[64:ff9b::a9fe:a9fe]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[fd00:0ec2:0000:0000:0000:0000:0000:0254]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://192.0.0.192/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://224.0.0.1/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[2002::1]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[2001::1]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[ff02::1]/v1/embeddings'), /禁止访问/);
+  assert.throws(() => validateEmbeddingEndpoint('http://[::]/v1/embeddings'), /禁止访问/);
+  assert.equal(
+    validateEmbeddingEndpoint('http://127.0.0.1:11434/v1/embeddings'),
+    'http://127.0.0.1:11434/v1/embeddings'
+  );
+
+  const refs = extractSourceFilePaths('04_架构设计/支付网关/支付网关_v0.1.md#L10-L20, src/main/index.js:42');
+  assert.equal(refs.length, 2);
+  assert.equal(refs[0].cleaned, '04_架构设计/支付网关/支付网关_v0.1.md');
+  assert.equal(refs[1].cleaned, 'src/main/index.js');
+});
+
+test('深度检视回归：结构化条目保留第二张表格与空白 ID 兜底、零宽正则替换与 MCP 环回绑定隔离', () => {
+  const search = require('../src/renderer/search');
+  const { isLocalOrigin, isLoopbackIp } = require('../src/main/mcp');
+
+  // 1. P0 #12: 条目字段表空行后的第二张多列表格不得被吞入 fields，更新条目后完整保留
+  const srConfig = getEntryConfig('system-requirement');
+  const seeded = structuredEntries.insertEntry('', { title: '性能需求', source: 'IR-001', description: '延迟约束', acceptance: 'P99<50ms' }, srConfig);
+  const mdWithTwoTables = [
+    seeded.content.trimEnd(),
+    '',
+    '| 指标 | P50 | P99 |',
+    '| --- | --- | --- |',
+    '| 延迟 | 10ms | 50ms |',
+    '',
+  ].join('\n');
+  const parsed = structuredEntries.parseEntries(mdWithTwoTables);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].fields.some((f) => f.label === '指标' || f.label === '延迟'), false);
+  const updated = structuredEntries.updateEntry(mdWithTwoTables, seeded.entry.id, { title: '性能需求V2' }, srConfig);
+  assert.match(updated.content, /\| 指标 \| P50 \| P99 \|/);
+  assert.match(updated.content, /\| 延迟 \| 10ms \| 50ms \|/);
+
+  // 2. P0 #12: 空白 ID 应走自动编号而非生成幽灵空 ID
+  const inserted = structuredEntries.insertEntry('', { [srConfig.idKey]: '   ', title: '自动编号条目', source: 'IR-001', description: '说明', acceptance: 'OK' }, srConfig);
+  assert.match(inserted.entry.id, /^SR-\d+$/);
+
+  // 3. M7: 零宽匹配正则 replaceAll 只替换非空命中
+  const re = search.buildRegExp('a*', { regex: true });
+  assert.equal(search.replaceAll('bab', re, 'X', { literal: true }), 'bXb');
+
+  // 4. P0 #9 & P1 #10: 严格 IPv4 环回校验与特定绑定 IP 隔离
+  assert.equal(isLoopbackIp('127.999.999.999'), false);
+  assert.equal(isLocalOrigin('http://[::1]:3927', [], 3927, '127.0.0.1'), false);
+  assert.equal(isLocalOrigin('http://127.0.0.2:3927', [], 3927, '127.0.0.1'), false);
+  assert.equal(isLocalOrigin('http://127.0.0.1:3927', [], 3927, '127.0.0.1'), true);
+  assert.equal(isLocalOrigin('http://192.168.1.50:3927', [], 3927, '192.168.1.50'), true);
+  assert.equal(isLocalOrigin('http://localhost:3927', [], 3927, '192.168.1.50'), false);
+
+  // 5. P0 #5: markdownCell 归一化孤立 \r、insertEntry 拒绝换行 ID、mergeMarkdown 结束边界冲突检测
+  const { markdownCell } = require('../src/main/markdown-utils');
+  assert.equal(markdownCell('第一行\r第二行'), '第一行<br>第二行');
+  assert.throws(
+    () =>
+      structuredEntries.insertEntry(
+        '',
+        { [srConfig.idKey]: 'SR-1\nSR-2', title: '非法ID', source: 'IR-1', description: 'd', acceptance: 'a' },
+        srConfig
+      ),
+    /换行符/
+  );
+  const { mergeMarkdown } = require('../src/main/diff');
+  assert.equal(mergeMarkdown('A\nB\nC', 'A\nB1\nC', 'A\nB\nX\nC'), null);
+
+  // 6. H5 / H6 / M2 / M6 回归：4 空格缩进不触发代码围栏、重复条目 ID 报错、隐藏名拦截、Embedding URL 拒绝对内嵌凭据
+  assert.throws(() => normalizeName('.drafts'), /不能以 \. 开头/);
+  const { validateEmbeddingEndpoint } = require('../src/main/memory-semantic');
+  assert.throws(
+    () => validateEmbeddingEndpoint('http://user:pass@127.0.0.1:11434/v1/embeddings'),
+    /内嵌认证/
+  );
+  const indentedFenceMd = [
+    '## 条目一',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    `| ${srConfig.idLabel} | SR-001 |`,
+    '| 来源 | IR-001 |',
+    '',
+    '    ```',
+    '',
+    '## 条目二',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    `| ${srConfig.idLabel} | SR-002 |`,
+    '| 来源 | IR-002 |',
+  ].join('\n');
+  assert.equal(structuredEntries.parseEntries(indentedFenceMd).length, 2);
+
+  const dupIdMd = [
+    '## 条目A',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    `| ${srConfig.idLabel} | SR-001 |`,
+    '| 来源 | IR-001 |',
+    '',
+    '## 条目B',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    `| ${srConfig.idLabel} | SR-001 |`,
+    '| 来源 | IR-002 |',
+  ].join('\n');
+  assert.throws(
+    () => structuredEntries.updateEntry(dupIdMd, 'SR-001', { title: '更新' }, srConfig),
+    (err) => err.code === 'DUPLICATE_ENTRY_ID'
+  );
 });
