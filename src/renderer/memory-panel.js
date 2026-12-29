@@ -50,11 +50,9 @@
       type: '',
       status: 'active',
       mode: 'list', // 'list' | 'audit'
-      checkpointsOpen: true,
       rolesAvailable: ['shared'],
       entries: [],
       total: 0,
-      checkpoints: [],
       audit: null,
       searchTimer: null,
       requestSeq: 0,
@@ -189,106 +187,9 @@
       body.append(el('div', 'memory-empty', text));
     }
 
-    function openEntryDocument(category, documentName) {
+    function openEntryDocument(category, documentName, target = null) {
       if (!category || !documentName) return;
-      deps.openMemoryDocument?.(category, documentName);
-    }
-
-    function renderCheckpointsSection() {
-      const section = el('div', 'memory-section');
-      const secHeader = el('button', 'memory-section-toggle');
-      secHeader.type = 'button';
-      const filteredCps = state.role
-        ? state.checkpoints.filter((cp) => cp.role === state.role)
-        : state.checkpoints;
-      secHeader.textContent = `${state.checkpointsOpen ? '▾' : '▸'} 工作现场 Checkpoint (${filteredCps.length})`;
-      secHeader.addEventListener('click', () => {
-        state.checkpointsOpen = !state.checkpointsOpen;
-        renderBody();
-      });
-      section.append(secHeader);
-
-      if (!state.checkpointsOpen) return section;
-
-      if (filteredCps.length === 0) {
-        section.append(el('div', 'memory-muted-note', '暂无活跃工作现场'));
-        return section;
-      }
-
-      const list = el('div', 'memory-checkpoint-list');
-      for (const cp of filteredCps) {
-        const card = el('div', 'memory-checkpoint-card');
-        const top = el('div', 'memory-card-top');
-        const left = el('div', 'memory-badges');
-        left.append(el('span', 'memory-badge role-badge', roleDisplay(cp.role)));
-        left.append(el('span', 'memory-badge task-badge', cp.taskKey || 'default'));
-
-        const clearBtn = el('button', 'memory-mini-btn danger', '清除');
-        clearBtn.type = 'button';
-        clearBtn.title = '清除该工作现场';
-        clearBtn.addEventListener('click', async (event) => {
-          event.stopPropagation();
-          const roleLabel = `${roleDisplay(cp.role)} / ${cp.taskKey || 'default'}`;
-          const confirmed = window.SunsetConfirmModal?.confirm
-            ? await window.SunsetConfirmModal.confirm({
-                title: '清除工作现场',
-                message: `确定要清除「${roleLabel}」的 Checkpoint 吗？`,
-                detail: cp.goal ? `目标：${cp.goal}` : '',
-              })
-            : window.confirm(`确定要清除「${roleLabel}」的 Checkpoint 吗？`);
-          if (!confirmed) return;
-          try {
-            await window.sunset.memorySaveCheckpoint({
-              role: cp.role,
-              taskKey: cp.taskKey,
-              clear: true,
-            });
-            deps.showToast?.(`已清除 ${roleLabel} 的工作现场`);
-            refresh();
-          } catch (error) {
-            deps.showToast?.(`清除失败：${deps.errorText?.(error) || error.message}`);
-          }
-        });
-
-        top.append(left, clearBtn);
-        card.append(top);
-
-        if (cp.goal) card.append(el('div', 'memory-cp-line', `目标：${cp.goal}`));
-        if (cp.completed) card.append(el('div', 'memory-cp-line', `已完成：${cp.completed}`));
-        if (cp.currentState) card.append(el('div', 'memory-cp-line', `状态：${cp.currentState}`));
-        if (cp.nextSteps) card.append(el('div', 'memory-cp-line', `下一步：${cp.nextSteps}`));
-        if (cp.blockers) card.append(el('div', 'memory-cp-line blocker', `阻塞：${cp.blockers}`));
-        if (cp.openFiles) card.append(el('div', 'memory-cp-line', `关注文件：${cp.openFiles}`));
-        if (cp.archiveRef) {
-          const archiveRow = el('div', 'memory-cp-archive-row');
-          const archiveBtn = el(
-            'button',
-            'memory-cp-archive-link',
-            `会话归档：${cp.archiveRef}`
-          );
-          archiveBtn.type = 'button';
-          archiveBtn.title = `点击打开：${cp.archiveRef}`;
-          archiveBtn.addEventListener('click', (event) => {
-            event.stopPropagation();
-            const normalized = String(cp.archiveRef)
-              .replace(/\\/g, '/')
-              .replace(/^\/+|\/+$/g, '');
-            const splitIdx = normalized.lastIndexOf('/');
-            if (splitIdx <= 0) return;
-            openEntryDocument(
-              normalized.slice(0, splitIdx),
-              normalized.slice(splitIdx + 1)
-            );
-          });
-          archiveRow.append(archiveBtn);
-          card.append(archiveRow);
-        }
-        if (cp.updatedAt) card.append(el('div', 'memory-card-foot', cp.updatedAt));
-        list.append(card);
-      }
-
-      section.append(list);
-      return section;
+      deps.openMemoryDocument?.(category, documentName, target);
     }
 
     function renderEntriesSection() {
@@ -312,9 +213,13 @@
           'div',
           `memory-entry-card${entry.status !== 'active' ? ' is-inactive' : ''}`
         );
-        card.title = `点击打开：${entry.category}/${entry.document}`;
+        card.title = `点击定位：${entry.category}/${entry.document} · ${entry.title}`;
         card.addEventListener('click', () => {
-          openEntryDocument(entry.category, entry.document);
+          openEntryDocument(entry.category, entry.document, {
+            id: entry.id,
+            title: entry.title,
+            line: entry.line,
+          });
         });
 
         const top = el('div', 'memory-card-top');
@@ -350,6 +255,9 @@
         pinBtn.title = entry.pinned ? '取消置顶' : '置顶为核心红线';
         pinBtn.addEventListener('click', async (event) => {
           event.stopPropagation();
+          if (pinBtn.disabled) return;
+          const targetRoot = deps.getRootDirectory?.();
+          pinBtn.disabled = true;
           try {
             await window.sunset.memorySave({
               category: entry.category,
@@ -358,10 +266,13 @@
               expectHash: entry.hash,
               pinned: !entry.pinned,
             });
+            if (deps.getRootDirectory?.() !== targetRoot) return;
             deps.showToast?.(entry.pinned ? '已取消置顶' : '已置顶为常驻红线');
             refresh();
           } catch (error) {
             deps.showToast?.(`更新失败：${deps.errorText?.(error) || error.message}`);
+          } finally {
+            pinBtn.disabled = false;
           }
         });
         actions.append(pinBtn);
@@ -448,7 +359,12 @@
               `[${roleDisplay(side.role)}] ${side.title}`
             );
             link.type = 'button';
-            link.addEventListener('click', () => openEntryDocument(side.category, side.document));
+            link.addEventListener('click', () =>
+              openEntryDocument(side.category, side.document, {
+                id: side.id,
+                title: side.title,
+              })
+            );
             card.append(link);
           }
           dupSec.append(card);
@@ -469,7 +385,12 @@
             `[${roleDisplay(item.role)}] ${item.title}（缺失：${item.missingPaths.join(', ')}）`
           );
           link.type = 'button';
-          link.addEventListener('click', () => openEntryDocument(item.category, item.document));
+          link.addEventListener('click', () =>
+            openEntryDocument(item.category, item.document, {
+              id: item.id,
+              title: item.title,
+            })
+          );
           srcSec.append(link);
         }
       }
@@ -488,7 +409,12 @@
             `[${roleDisplay(item.role)}] ${item.title}（缺 ${item.missing.join('/')}）`
           );
           link.type = 'button';
-          link.addEventListener('click', () => openEntryDocument(item.category, item.document));
+          link.addEventListener('click', () =>
+            openEntryDocument(item.category, item.document, {
+              id: item.id,
+              title: item.title,
+            })
+          );
           incSec.append(link);
         }
       }
@@ -508,7 +434,12 @@
             `[${roleDisplay(item.role)}] ${item.title}（${reasonLabel}）`
           );
           link.type = 'button';
-          link.addEventListener('click', () => openEntryDocument(item.category, item.document));
+          link.addEventListener('click', () =>
+            openEntryDocument(item.category, item.document, {
+              id: item.id,
+              title: item.title,
+            })
+          );
           staleSec.append(link);
         }
       }
@@ -545,7 +476,6 @@
       }
 
       body.textContent = '';
-      body.append(renderCheckpointsSection());
       body.append(renderEntriesSection());
     }
 
@@ -553,7 +483,6 @@
       const rootDir = deps.getRootDirectory?.();
       if (!rootDir || !window.sunset?.memorySearch) {
         state.entries = [];
-        state.checkpoints = [];
         state.audit = null;
         renderBody();
         return;
@@ -572,13 +501,9 @@
         if (state.type) {
           searchArgs.type = state.type;
         }
-        const cpArgs = state.role
-          ? { all: true, role: state.role, limit: 30 }
-          : { all: true, limit: 30 };
 
-        const [searchRes, cpRes, auditRes] = await Promise.all([
+        const [searchRes, auditRes] = await Promise.all([
           window.sunset.memorySearch(searchArgs),
-          window.sunset.memoryCheckpoints(cpArgs),
           state.mode === 'audit'
             ? window.sunset.memoryAudit(state.role ? { role: state.role } : {})
             : Promise.resolve(state.audit),
@@ -594,7 +519,6 @@
         }
         state.entries = searchRes.entries || [];
         state.total = searchRes.total || 0;
-        state.checkpoints = cpRes.checkpoints || [];
         if (state.mode === 'audit') {
           state.audit = auditRes || null;
         } else {
@@ -686,7 +610,6 @@
         state.rolesAvailable = ['shared'];
         state.entries = [];
         state.total = 0;
-        state.checkpoints = [];
         state.audit = null;
         if (searchInput) searchInput.value = '';
         if (auditBtn) auditBtn.textContent = '体检';

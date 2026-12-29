@@ -26,6 +26,7 @@ const database = require('./database');
 const {
   closeDatabase,
   closeAllDatabases,
+  setAllowedRootCheck,
   setEmbeddingSettings,
 } = database;
 const {
@@ -120,8 +121,11 @@ function isAllowedFileSubresource(filePath, allowedRoots) {
     if (isOutsideRoot(rel)) continue;
     if (isMetaPath(resolvedRoot, resolved)) continue;
     try {
-      // 先逐段 lstat 检查，拒绝工作区内任何符号链接/联接，避免在 Windows 上经 realpathSync 触发对 UNC 目标的 SMB/NTLMv2 建连
+      // 先逐段 lstat 检查，拒绝工作区内任何符号链接/联接与 Windows NTFS 数据流（:），避免穿透 .sunset 或触发 SMB 建连
       const segments = rel.split(path.sep).filter(Boolean);
+      if (process.platform === 'win32' && segments.some((seg) => seg.includes(':'))) {
+        continue;
+      }
       let cursor = resolvedRoot;
       let hasSymlink = false;
       for (const seg of segments) {
@@ -196,6 +200,8 @@ function ownerOf(dir) {
   }
   return null;
 }
+
+setAllowedRootCheck((dir) => Boolean(ownerOf(dir)));
 
 function saveViewContext(context) {
   // 关闭工程或窗口时，优先恢复仍在工作的窗口。空白新窗口不会抹掉打开记录。
@@ -702,6 +708,22 @@ function attachWorkspace(win, initialContext, launchDirectory) {
     documents.readMarkdown(assertTrustedRoot(rootDir), filePath)
   );
 
+  ipc.handle('fs:read-log-window', (_event, rootDir, filePath, options) =>
+    documents.readLogWindow(assertTrustedRoot(rootDir), filePath, options)
+  );
+
+  ipc.handle('fs:read-log-line', (_event, rootDir, filePath, lineNumber, options) =>
+    documents.readLogLine(assertTrustedRoot(rootDir), filePath, lineNumber, options)
+  );
+
+  ipc.handle('fs:search-log-file', (event, rootDir, filePath, options) => {
+    const opts = options && typeof options === 'object' ? { ...options } : {};
+    if (event?.sender?.id !== undefined) {
+      opts.scopeId = String(event.sender.id);
+    }
+    return documents.searchLogFile(assertTrustedRoot(rootDir), filePath, opts);
+  });
+
   ipc.handle('fs:diff-markdown', (_event, rootDir, fromFilePath, toFilePath) =>
     documents.diffMarkdown(assertTrustedRoot(rootDir), fromFilePath, toFilePath)
   );
@@ -799,14 +821,6 @@ function attachWorkspace(win, initialContext, launchDirectory) {
 
   ipc.handle('memory:save', (_event, args) =>
     documents.workspace.saveMemory(args)
-  );
-
-  ipc.handle('memory:checkpoints', (_event, args) =>
-    documents.workspace.getCheckpoint(args)
-  );
-
-  ipc.handle('memory:save-checkpoint', (_event, args) =>
-    documents.workspace.saveCheckpoint(args)
   );
 
   ipc.handle('memory:audit', (_event, args) =>

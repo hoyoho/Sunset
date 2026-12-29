@@ -1,6 +1,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const files = require('./files');
+const { invalidateSessionFileMeta } = require('./workspace-session');
 const database = require('./database');
 const {
   getCapabilities,
@@ -92,6 +93,15 @@ function createDocumentService(getRootDir, options = {}) {
 
     readMarkdown: (rootDir, filePath) =>
       files.readMarkdown(rootOf(rootDir), filePath),
+
+    readLogWindow: (rootDir, filePath, options) =>
+      files.readLogWindow(rootOf(rootDir), filePath, options),
+
+    readLogLine: (rootDir, filePath, lineNumber, options) =>
+      files.readLogLine(rootOf(rootDir), filePath, lineNumber, options),
+
+    searchLogFile: (rootDir, filePath, options) =>
+      files.searchLogFile(rootOf(rootDir), filePath, options),
 
     diffMarkdown: async (rootDir, fromFilePath, toFilePath) => {
       const root = rootOf(rootDir);
@@ -273,11 +283,15 @@ function createDocumentService(getRootDir, options = {}) {
       if (baseContent !== undefined && typeof baseContent !== 'string') {
         throw new Error('缺少编辑前的文档内容，请重新打开文档');
       }
-      return files.writeMarkdownContent(root, filePath, content, {
+      const res = await files.writeMarkdownContent(root, filePath, content, {
         baseContent,
         requireExactBase,
         requireNoComments: caps.editMode === 'structured',
       });
+      if (!res?.conflict) {
+        invalidateSessionFileMeta(filePath);
+      }
+      return res;
     },
 
     listMemoryEntriesByFile: async (rootDir, filePath) => {

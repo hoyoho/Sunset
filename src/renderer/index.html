@@ -269,7 +269,10 @@
             <select class="snapshot-select" id="snapshot-select"></select>
             <button class="source-dirty" id="source-dirty" type="button" hidden>未保存</button>
             <span class="status-label" id="doc-status" hidden></span>
+            <span class="log-viewer-meta" id="log-viewer-meta" hidden></span>
             <div class="toolbar-actions">
+              <button class="toolbar-toggle" id="log-jump-top" type="button" hidden>顶部</button>
+              <button class="toolbar-toggle" id="log-jump-bottom" type="button" hidden>底部</button>
               <button class="toolbar-toggle status-next" id="status-next" type="button" hidden></button>
               <button
                 class="toolbar-toggle disabled"
@@ -704,6 +707,7 @@
     <script src="search.js"></script>
     <script src="zoom.js"></script>
     <script src="markdown-view.js"></script>
+    <script src="log-viewer.js"></script>
     <script src="search-panel.js"></script>
     <script src="mcp-modal.js"></script>
     <script src="embedding-modal.js"></script>

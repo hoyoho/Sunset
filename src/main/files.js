@@ -21,6 +21,12 @@ const {
   saveComments,
   writeMarkdownContent,
 } = require('./storage/markdown');
+const {
+  readLogWindow,
+  readLogLine,
+  searchLogFile,
+  invalidateLogIndex,
+} = require('./storage/log-reader');
 const { resolveMarkdownPath } = require('./storage/paths');
 const database = require('./database');
 
@@ -37,6 +43,10 @@ module.exports = {
   assertWritableLatest,
   readMarkdown,
   readMarkdownText,
+  readLogWindow,
+  readLogLine,
+  searchLogFile,
+  invalidateLogIndex,
   saveComments,
   countComments: database.countComments,
   countCommentsForFiles: database.countCommentsForFiles,

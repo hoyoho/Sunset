@@ -27,6 +27,9 @@
   let searchTotal = 0;
   let searchIndex = -1;
   let searchMatchKind = 'preview';
+  let searchTruncated = false;
+  let logSearchSeq = 0;
+  let logSearchPending = false;
   let searchDebounceTimer = null;
   const searchOptions = {
     caseSensitive: false,
@@ -69,7 +72,7 @@
 
     const total = searchTotal;
     const current = searchIndex >= 0 ? searchIndex + 1 : 0;
-    searchStatusEl.textContent = `${current}/${total}`;
+    searchStatusEl.textContent = `${current}/${total}${searchTruncated ? '+' : ''}`;
     searchStatusEl.classList.toggle('error', total === 0);
   }
 
@@ -78,6 +81,7 @@
     if (editor && typeof editor.clearSearch === 'function') {
       editor.clearSearch();
     }
+    window.SunsetLogViewer?.clearSearch?.();
 
     const markdownEl = deps?.markdownEl;
     if (!markdownEl) return;
@@ -178,10 +182,93 @@
       const result = editor.focusMatch(searchIndex, { scroll });
       searchTotal = result.total;
       searchIndex = result.index;
+    } else if (searchMatchKind === 'log' && window.SunsetLogViewer?.isActive?.()) {
+      const match = searchMatches[searchIndex];
+      if (match) {
+        window.SunsetLogViewer.jumpToMatch(match, searchIndex, { scroll });
+      }
     }
 
     updateSearchStatus();
     updateSearchReplaceAvailability();
+  }
+
+  async function runLogSearch(query, regex, { keepIndex, previousIndex, scroll, seq }) {
+    const target = window.SunsetLogViewer?.getFileTarget?.();
+    if (!target || !window.sunset?.searchLogFile) return;
+
+    logSearchPending = true;
+    updateSearchStatus('搜索中…');
+    updateSearchReplaceAvailability();
+
+    try {
+      const res = await window.sunset.searchLogFile(target.rootDir, target.filePath, {
+        query,
+        caseSensitive: searchOptions.caseSensitive,
+        wholeWord: searchOptions.wholeWord,
+        regex: searchOptions.regex,
+        maxMatches: SEARCH_MAX_MATCHES,
+        searchSeq: seq,
+      });
+      if (
+        !searchOpen ||
+        seq !== logSearchSeq ||
+        !window.SunsetLogViewer?.isActiveFor?.(target.filePath)
+      ) {
+        if (seq === logSearchSeq) logSearchPending = false;
+        return;
+      }
+
+      if (res?.aborted) {
+        if (seq === logSearchSeq) {
+          logSearchPending = false;
+          updateSearchStatus();
+          updateSearchReplaceAvailability();
+        }
+        return;
+      }
+
+      logSearchPending = false;
+      searchMatches = Array.isArray(res?.matches) ? res.matches : [];
+      searchTotal = searchMatches.length;
+      searchTruncated = Boolean(res?.truncated);
+
+      if (searchTotal === 0) {
+        searchIndex = -1;
+        window.SunsetLogViewer.clearSearch();
+        updateSearchStatus();
+        updateSearchReplaceAvailability();
+        return;
+      }
+
+      const nextIndex =
+        keepIndex && previousIndex >= 0
+          ? Math.min(previousIndex, searchTotal - 1)
+          : 0;
+      window.SunsetLogViewer.setSearchState({
+        regex,
+        matches: searchMatches,
+        activeIndex: nextIndex,
+      });
+      focusSearchMatch(nextIndex, { scroll });
+    } catch (error) {
+      if (!searchOpen || seq !== logSearchSeq) return;
+      logSearchPending = false;
+      searchMatches = [];
+      searchTotal = 0;
+      searchIndex = -1;
+      searchTruncated = false;
+      window.SunsetLogViewer?.clearSearch?.();
+      const errText = String(error?.message || '');
+      const msg =
+        error?.code === 'INVALID_REGEX' || /正则无效/.test(errText)
+          ? '正则无效'
+          : /正则复杂度过高/.test(errText)
+            ? '正则复杂'
+            : '搜索失败';
+      updateSearchStatus(msg, true);
+      updateSearchReplaceAvailability();
+    }
   }
 
   function runSearch(options = {}) {
@@ -193,6 +280,11 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+
+    logSearchSeq += 1;
+    const currentSeq = logSearchSeq;
+    logSearchPending = false;
+    searchTruncated = false;
 
     clearHighlights();
 
@@ -207,7 +299,9 @@
         ? 'source'
         : editor?.kind === 'wysiwyg'
           ? 'wysiwyg'
-          : 'preview';
+          : window.SunsetLogViewer?.isActive?.() && typeof window.sunset?.searchLogFile === 'function'
+            ? 'log'
+            : 'preview';
     updateAvailability();
 
     if (!query) {
@@ -231,6 +325,16 @@
       searchIndex = -1;
       updateSearchStatus();
       updateSearchReplaceAvailability();
+      return;
+    }
+
+    if (searchMatchKind === 'log') {
+      runLogSearch(query, regex, {
+        keepIndex,
+        previousIndex,
+        scroll,
+        seq: currentSeq,
+      });
       return;
     }
 
@@ -296,6 +400,8 @@
       return;
     }
 
+    if (logSearchPending) return;
+
     if (searchDebounceTimer || searchTotal === 0) {
       const keep = preserveNextScheduledIndex;
       preserveNextScheduledIndex = false;
@@ -359,11 +465,14 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    logSearchSeq += 1;
+    logSearchPending = false;
     searchOpen = false;
     searchReplaceExpanded = false;
     searchMatches = [];
     searchTotal = 0;
     searchIndex = -1;
+    searchTruncated = false;
     searchMatchKind = 'preview';
   }
 

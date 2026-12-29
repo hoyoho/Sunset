@@ -8,6 +8,10 @@
         const token = ++seq;
         return () => token === seq;
       },
+      token() {
+        const token = seq;
+        return () => token === seq;
+      },
       invalidate() {
         seq += 1;
       },

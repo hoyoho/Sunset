@@ -13,6 +13,12 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('fs:scan-folder', rootDir, folderPath),
   readMarkdown: (rootDir, filePath) =>
     ipcRenderer.invoke('fs:read-markdown', rootDir, filePath),
+  readLogWindow: (rootDir, filePath, options) =>
+    ipcRenderer.invoke('fs:read-log-window', rootDir, filePath, options),
+  readLogLine: (rootDir, filePath, lineNumber, options) =>
+    ipcRenderer.invoke('fs:read-log-line', rootDir, filePath, lineNumber, options),
+  searchLogFile: (rootDir, filePath, options) =>
+    ipcRenderer.invoke('fs:search-log-file', rootDir, filePath, options),
   diffMarkdown: (rootDir, fromFilePath, toFilePath) =>
     ipcRenderer.invoke('fs:diff-markdown', rootDir, fromFilePath, toFilePath),
   createMarkdown: (rootDir, folderPath, baseName) =>
@@ -52,9 +58,6 @@ contextBridge.exposeInMainWorld('sunset', {
     ipcRenderer.invoke('memory:delete', rootDir, filePath, entryId),
   memorySearch: (args) => ipcRenderer.invoke('memory:search', args),
   memorySave: (args) => ipcRenderer.invoke('memory:save', args),
-  memoryCheckpoints: (args) => ipcRenderer.invoke('memory:checkpoints', args),
-  memorySaveCheckpoint: (args) =>
-    ipcRenderer.invoke('memory:save-checkpoint', args),
   memoryAudit: (args) => ipcRenderer.invoke('memory:audit', args),
   recordAdd: (rootDir, filePath, typeId, fields) =>
     ipcRenderer.invoke('record:add', rootDir, filePath, typeId, fields),

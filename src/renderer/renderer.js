@@ -146,7 +146,7 @@ async function insertDroppedOrPastedImageFile(file) {
 }
 
 function rememberReadingPosition() {
-  if (!currentSnapshot?.filePath || showSource) return;
+  if (!currentSnapshot?.filePath || showSource || window.SunsetLogViewer?.isActive?.()) return;
   const key = currentSnapshot.filePath;
   readingPositions.delete(key);
   readingPositions.set(key, docScrollEl.scrollTop);
@@ -253,6 +253,7 @@ function renderMarkdown() {
   const isCurrentRender = renderGuard.next();
 
   if (!currentSnapshot) {
+    window.SunsetLogViewer?.destroy?.();
     editorCtrl.destroy();
     window.SunsetSearchPanel?.close();
     finishContentRender();
@@ -260,6 +261,7 @@ function renderMarkdown() {
   }
 
   if (window.SunsetDiffView?.isActive()) {
+    window.SunsetLogViewer?.destroy?.();
     editorCtrl.destroy();
     window.SunsetDiffView.render();
     return;
@@ -275,6 +277,7 @@ function renderMarkdown() {
   }
 
   if (desiredEditorKind) {
+    window.SunsetLogViewer?.destroy?.();
     const active = editorCtrl.getActiveEditor();
     if (active && active.kind === desiredEditorKind) {
       editorCtrl.updateEditControls();
@@ -285,6 +288,13 @@ function renderMarkdown() {
     return;
   }
 
+  if (window.SunsetLogViewer?.isActiveFor?.(currentSnapshot.filePath)) {
+    editorCtrl.leave();
+    finishContentRender({ deferSearchRefresh: true });
+    return;
+  }
+
+  window.SunsetLogViewer?.destroy?.();
   editorCtrl.leave();
   docScrollEl.classList.remove('is-message');
   markdownEl.classList.remove(
@@ -456,6 +466,7 @@ function renderMarkdown() {
 }
 
 function showDocMessage(title, hint) {
+  window.SunsetLogViewer?.destroy?.();
   editorCtrl.leave();
   window.SunsetSearchPanel?.close();
   markdownEl.classList.remove(
@@ -714,9 +725,17 @@ statusNextEl.addEventListener('click', async () => {
   }
 });
 
+function isRawLogSnapshot(snapshot, caps) {
+  if (!snapshot) return false;
+  if (/\.jsonl$/i.test(snapshot.filePath || '')) return true;
+  if (/\.md$/i.test(snapshot.filePath || '')) return false;
+  return caps?.typeId === 'session-archive';
+}
+
 function isRawLogDocument() {
   if (!currentSnapshot) return false;
   if (/\.jsonl$/i.test(currentSnapshot.filePath || '')) return true;
+  if (/\.md$/i.test(currentSnapshot.filePath || '')) return false;
   return currentCapabilities?.typeId === 'session-archive';
 }
 
@@ -814,6 +833,7 @@ function renderOutline() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'outline-item';
+    button.dataset.line = String(item.line);
     button.textContent = item.text;
     button.title = item.text;
     button.style.setProperty(
@@ -922,16 +942,47 @@ async function loadSnapshot(snapshot) {
   rememberReadingPosition();
   const isCurrent = snapshotLoadGuard.next();
   try {
-    const [result, meta] = await Promise.all([
-      window.sunset.readMarkdown(rootDirectory, snapshot.filePath),
-      resolveSnapshotStatusAndCapabilities(snapshot),
-    ]);
+    const meta = await resolveSnapshotStatusAndCapabilities(snapshot);
     if (!isCurrent()) return;
+
+    const useLogViewer =
+      isRawLogSnapshot(snapshot, meta.caps) &&
+      Boolean(window.SunsetLogViewer) &&
+      typeof window.sunset.readLogWindow === 'function';
 
     const switchedDoc = currentSnapshot?.filePath !== snapshot.filePath;
     if (switchedDoc || currentDocStatus !== meta.status) {
       commentOverride = null;
     }
+
+    if (useLogViewer) {
+      currentSnapshot = snapshot;
+      if (snapshotSelect && snapshot?.version) {
+        snapshotSelect.value = snapshot.version;
+      }
+      currentSource = '';
+      editorCtrl.resetDraft();
+      editorCtrl.destroy();
+      currentDocStatus = meta.status || null;
+      currentCapabilities = meta.caps;
+      statusLoadGuard.invalidate();
+      capabilitiesLoadGuard.invalidate();
+      window.SunsetCommentsPanel?.hidePopover();
+      window.SunsetCommentsPanel?.setComments(snapshot.filePath, []);
+      applyCapabilitiesUi({ syncEditor: false });
+      const opened = await window.SunsetLogViewer.open(rootDirectory, snapshot.filePath, {
+        fromEnd: false,
+      });
+      if (!isCurrent()) return;
+      if (!opened && !window.SunsetLogViewer.isActiveFor(snapshot.filePath)) return;
+      renderOutline();
+      reportViewContext();
+      return;
+    }
+
+    window.SunsetLogViewer?.destroy?.();
+    const result = await window.sunset.readMarkdown(rootDirectory, snapshot.filePath);
+    if (!isCurrent()) return;
     currentSnapshot = snapshot;
     if (snapshotSelect && snapshot?.version) {
       snapshotSelect.value = snapshot.version;
@@ -958,6 +1009,7 @@ async function loadSnapshot(snapshot) {
     reportViewContext();
   } catch (error) {
     if (!isCurrent()) return;
+    window.SunsetLogViewer?.destroy?.();
     currentSnapshot = null;
     currentSource = '';
     window.SunsetCommentsPanel?.hidePopover();
@@ -975,6 +1027,7 @@ async function loadFolder(node) {
   rememberReadingPosition();
 
   // 调用方（selectFolderNode）已经确认过未保存的修改，这里只做清理
+  window.SunsetLogViewer?.destroy?.();
   editorCtrl.leave();
   window.SunsetDiffView?.setActive(false);
 
@@ -1043,6 +1096,7 @@ function resetPreview(loading = false) {
   document.body.classList.remove('focus-mode', 'sidebar-closed');
   folderLoadGuard.invalidate();
   snapshotLoadGuard.invalidate();
+  window.SunsetLogViewer?.destroy?.();
   window.SunsetDiffView?.setActive(false);
   currentSnapshot = null;
   currentSource = '';
@@ -1134,6 +1188,12 @@ async function refreshAfterFilesystemChange() {
   // 同一版本正文未变时保留快照，避免打断状态确认或销毁编辑器的撤销历史。
   const snapshot = currentSnapshot;
   if (snapshot && target.version === snapshot.version && target.filePath === snapshot.filePath) {
+    if (window.SunsetLogViewer?.isActiveFor?.(target.filePath)) {
+      await window.SunsetLogViewer.refreshOnExternalChange();
+      if (!isCurrent() || currentSnapshot !== snapshot || rootDirectory !== targetRoot) return;
+      await refreshVersionStatus();
+      return;
+    }
     try {
       const latest = await window.sunset.readMarkdown(targetRoot, target.filePath);
       if (
@@ -1174,11 +1234,6 @@ async function handleWorkspaceChanged(payload) {
         ? 'MCP 未启动，请在「设置 → MCP 服务」中检查：' + payload.error
         : '已为此工程分配 ' + payload.endpoint + '，请同步更新 AI 客户端配置');
     }
-    return;
-  }
-
-  if (payload.kind === 'checkpoint') {
-    window.SunsetMemoryPanel?.refreshIfVisible();
     return;
   }
 
@@ -1264,6 +1319,11 @@ async function handleWorkspaceChanged(payload) {
       currentSnapshot &&
       (!payload.version || currentSnapshot.version === payload.version)
     ) {
+      if (window.SunsetLogViewer?.isActiveFor?.(currentSnapshot.filePath)) {
+        await window.SunsetLogViewer.refreshOnExternalChange();
+        await refreshVersionStatus();
+        return;
+      }
       if (editorCtrl.isDirty()) {
         if (payload.kind === 'comments') {
           const targetSnapshot = currentSnapshot;
@@ -1750,9 +1810,21 @@ if (window.SunsetMarkdownView) {
           editorCtrl.isDirty() ? undefined : currentSource
         );
       }
+      window.SunsetLogViewer?.recalibrateLayout?.();
       editorCtrl.updateEditControls();
     },
     renderMarkdown,
+    errorText,
+  });
+}
+
+if (window.SunsetLogViewer) {
+  window.SunsetLogViewer.init({
+    markdownEl,
+    docScrollEl,
+    createMarkdownBlock,
+    finishContentRender,
+    showToast,
     errorText,
   });
 }
@@ -1837,11 +1909,34 @@ if (window.SunsetRecords) {
 }
 
 if (window.SunsetMemoryPanel && memoryPanelEl) {
+  const memoryJumpGuard = window.SunsetRequestGuard.create();
+
+  const focusMemoryEntry = (target) => {
+    if (!target || typeof target !== 'object') return;
+    const source = editorCtrl.getLiveSource() || currentSource;
+    const targetLine =
+      window.sunsetMarkdown?.findMemoryEntryLine?.(source, target) ??
+      (Number.isInteger(Number(target.line)) && Number(target.line) >= 1
+        ? Number(target.line)
+        : null);
+    if (!targetLine) return;
+    window.SunsetCommentsPanel?.focusLine(targetLine);
+    const outlineBtn = outlineEl?.querySelector(
+      `.outline-item[data-line="${targetLine}"]`
+    );
+    if (outlineBtn) {
+      outlineEl.querySelector('[aria-current]')?.removeAttribute('aria-current');
+      outlineBtn.setAttribute('aria-current', 'location');
+    }
+  };
+
   window.SunsetMemoryPanel.init({
     panelEl: memoryPanelEl,
     getRootDirectory: () => rootDirectory,
-    openMemoryDocument: async (category, documentName) => {
+    openMemoryDocument: async (category, documentName, target = null) => {
       if (!rootDirectory) return;
+      const isCurrent = memoryJumpGuard.next();
+      const targetRoot = rootDirectory;
       const normalized = `${category}/${documentName}`.replace(/\\/g, '/');
       const findByRel = (nodes) => {
         for (const node of nodes || []) {
@@ -1855,13 +1950,47 @@ if (window.SunsetMemoryPanel && memoryPanelEl) {
       let match = findByRel(treeView.getNodes());
       if (!match) {
         await treeView.refresh();
+        if (!isCurrent() || rootDirectory !== targetRoot) return;
         match = findByRel(treeView.getNodes());
       }
-      if (match) {
-        treeView.expandPathTo(match.path);
-        await selectFolderNode(match);
-      } else {
+      if (!match) {
         showToast('未找到对应的文档');
+        return;
+      }
+
+      // 同一文档已打开且未处于对比视图时，直接平滑滚动并高亮目标条目，避免重载编辑器
+      if (
+        selectedFolder &&
+        selectedFolder.path === match.path &&
+        currentSnapshot &&
+        !window.SunsetDiffView?.isActive()
+      ) {
+        treeView.expandPathTo(match.path);
+        focusMemoryEntry(target);
+        return;
+      }
+
+      treeView.expandPathTo(match.path);
+      await selectFolderNode(match);
+      if (
+        !isCurrent() ||
+        rootDirectory !== targetRoot ||
+        selectedFolder?.path !== match.path ||
+        !currentSnapshot
+      ) {
+        return;
+      }
+      if (target) {
+        requestAnimationFrame(() => {
+          if (
+            isCurrent() &&
+            rootDirectory === targetRoot &&
+            selectedFolder?.path === match.path &&
+            currentSnapshot
+          ) {
+            focusMemoryEntry(target);
+          }
+        });
       }
     },
     showToast,
