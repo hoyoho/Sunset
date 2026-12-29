@@ -26,9 +26,25 @@ const {
   auditMemoryEntries,
 } = require('./memory-engine');
 const { computeSemanticSimilarities } = require('./memory-semantic');
+const {
+  reconcileMemoryIndex,
+  searchMemoryFts,
+  findPathTriggeredMemories,
+  incrementMemoryDirty,
+  getMemoryDirtyStats,
+} = require('./fts-index');
+const { executeConsolidationPlan } = require('./memory-consolidation');
 const { getTypeForFolderPath } = require('./document-types');
 const { enqueueWrite, assertNotTimedOut } = require('./storage/write-queue');
 const { normalizeName } = require('./storage/names');
+const {
+  extractSessionIdFromArchiveRef,
+  resolveCheckpointSessionId,
+  saveSessionCheckpoint,
+  getSessionCheckpoint,
+  listSessionCheckpoints,
+  deleteSessionCheckpoint,
+} = require('./storage/session-checkpoints');
 const logger = require('./logger');
 
 function createWorkspaceMemoryOps(ctx) {
@@ -95,18 +111,77 @@ function createWorkspaceMemoryOps(ctx) {
   }
 
   async function loadAllMemoryEntries() {
+    const root = getRoot();
     const documents = await memoryDocuments();
-    const statsMap = await database.getMemoryStatsMap(getRoot());
+    const statsMap = await database.getMemoryStatsMap(root);
     const entries = [];
+    const fileSnapshots = [];
     for (const target of documents) {
       const result = await getEntries(target.category, target.document, {
         includeContent: true,
       });
+      const enrichedForDoc = [];
       for (const entry of result.entries) {
-        entries.push(enrichMemoryEntry(entry, target, statsMap));
+        const enriched = enrichMemoryEntry(entry, target, statsMap);
+        entries.push(enriched);
+        enrichedForDoc.push(enriched);
+      }
+      try {
+        const docFolder = folderOf(target.category, target.document);
+        const scan = await files.scanFolder(root, docFolder);
+        const latest = scan.versions?.[scan.versions.length - 1];
+        if (latest?.filePath) {
+          const st = await fs.stat(latest.filePath);
+          fileSnapshots.push({
+            filePath: latest.filePath,
+            category: target.category,
+            document: target.document,
+            mtimeMs: Math.floor(st.mtimeMs),
+            size: st.size,
+            entries: enrichedForDoc,
+          });
+        }
+      } catch {
+        // ignore stat race
       }
     }
-    return { documents, entries };
+    return { documents, entries, fileSnapshots };
+  }
+
+  async function listAvailableSpecifications(limit = 25) {
+    const root = getRoot();
+    const specs = [];
+    try {
+      for await (const { category, document } of projectDocuments(root, 'specification')) {
+        specs.push({ category, document });
+        if (specs.length >= limit) break;
+      }
+    } catch {
+      // ignore if specification folder missing
+    }
+    return specs;
+  }
+
+  async function syncAndSearchFts(root, fileSnapshots, query) {
+    if (!query || !query.trim()) return null;
+    const isActive = () => {
+      try {
+        return getRoot() === root;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      await reconcileMemoryIndex(root, database, fileSnapshots, {
+        enqueueWrite,
+        isActive,
+      });
+      if (!isActive()) return null;
+      return await searchMemoryFts(root, database, query);
+    } catch (error) {
+      logger.warn('memory', 'FTS5 索引或检索失败，已降级为词法检索', { error });
+      return null;
+    }
   }
 
   async function findMemoryEntryTarget(entryId, preferredRoleKey = '') {
@@ -151,7 +226,7 @@ function createWorkspaceMemoryOps(ctx) {
     } catch {
       // ignore if memory folder missing
     }
-    const checkpoints = await database.listMemoryCheckpoints(root, { limit: 50 });
+    const checkpoints = await listSessionCheckpoints(root, { limit: 50 });
     for (const cp of checkpoints) roles.add(cp.role);
     return Array.from(roles).sort((a, b) => {
       if (a === SHARED_ROLE_KEY) return -1;
@@ -170,6 +245,7 @@ function createWorkspaceMemoryOps(ctx) {
         includeOtherRoles = true,
         type,
         scope = '',
+        filePaths,
         status = 'active',
         pinnedOnly = false,
         hybrid = true,
@@ -181,28 +257,44 @@ function createWorkspaceMemoryOps(ctx) {
       if (roles !== undefined && !Array.isArray(roles)) {
         throw new Error('roles 必须是字符串数组');
       }
-      const root = getRoot();
-      const { documents, entries } = await loadAllMemoryEntries();
-      getRoot();
-      let semantic = { provider: 'lexical-only', scores: null };
-      if (hybrid !== false && query.trim()) {
-        semantic = await computeSemanticSimilarities({
-          rootDir: root,
-          database,
-          entries,
-          query,
-          scope: typeof scope === 'string' ? scope : '',
-          signal: ctx?.signal,
-          isActive: () => {
-            try {
-              getRoot();
-              return true;
-            } catch {
-              return false;
-            }
-          },
-        });
+      if (filePaths !== undefined && !Array.isArray(filePaths)) {
+        throw new Error('filePaths 必须是字符串数组');
       }
+      const normalizedFilePaths = Array.isArray(filePaths)
+        ? filePaths
+            .filter((item) => typeof item === 'string' && item.trim())
+            .slice(0, 20)
+        : [];
+      const root = getRoot();
+      const { documents, entries, fileSnapshots } = await loadAllMemoryEntries();
+      getRoot();
+      const [semantic, ftsScores] = await Promise.all([
+        hybrid !== false && query.trim()
+          ? computeSemanticSimilarities({
+              rootDir: root,
+              database,
+              entries,
+              query,
+              scope: typeof scope === 'string' ? scope : '',
+              signal: ctx?.signal,
+              isActive: () => {
+                try {
+                  getRoot();
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            })
+          : Promise.resolve({ provider: 'lexical-only', scores: null }),
+        query.trim()
+          ? syncAndSearchFts(root, fileSnapshots, query)
+          : Promise.resolve(null),
+      ]);
+      const pathMatches =
+        normalizedFilePaths.length > 0
+          ? findPathTriggeredMemories(entries, normalizedFilePaths, { rootDir: root })
+          : null;
       getRoot();
       const result = searchMemoryEntries(entries, {
         query,
@@ -215,6 +307,8 @@ function createWorkspaceMemoryOps(ctx) {
         pinnedOnly: pinnedOnly === true,
         limit,
         semanticScores: semantic.scores,
+        ftsScores,
+        pathMatches,
       });
       if (recordHits !== false && query.trim() && result.hitIds.length > 0) {
         getRoot();
@@ -462,6 +556,7 @@ function createWorkspaceMemoryOps(ctx) {
         {
           checkSimilar: allowSimilar !== true,
           excludeIds: supersedeList,
+          fromSaveMemory: true,
         }
       );
 
@@ -487,15 +582,20 @@ function createWorkspaceMemoryOps(ctx) {
             continue;
           }
           try {
-            await patchEntry(oldTarget.category, oldTarget.document, {
-              operation: 'update',
-              entryId: oldId,
-              fields: {
-                status: 'superseded',
-                supersededBy: result.entry.id,
-                updatedAt: stamp(),
+            await patchEntry(
+              oldTarget.category,
+              oldTarget.document,
+              {
+                operation: 'update',
+                entryId: oldId,
+                fields: {
+                  status: 'superseded',
+                  supersededBy: result.entry.id,
+                  updatedAt: stamp(),
+                },
               },
-            });
+              { fromSaveMemory: true }
+            );
             supersededResults.push({
               entryId: oldId,
               category: oldTarget.category,
@@ -547,6 +647,19 @@ function createWorkspaceMemoryOps(ctx) {
 
       const saved = finalStatus === 'inserted' || finalStatus === 'updated';
 
+      if (saved && args.skipDirtyBump !== true) {
+        try {
+          await incrementMemoryDirty(
+            pinnedRoot,
+            database,
+            extractRoleFromCategory(target.category),
+            1
+          );
+        } catch (error) {
+          logger.warn('memory', '更新记忆脏写计数失败', { error });
+        }
+      }
+
       return {
         ...target,
         role: extractRoleFromCategory(target.category),
@@ -568,8 +681,11 @@ function createWorkspaceMemoryOps(ctx) {
       const {
         role,
         roles,
+        sessionId,
+        includeCheckpoint = true,
         task = '',
         scope = '',
+        filePaths,
         includeOtherRoles = true,
         includePeerCheckpoints = false,
         includeSuperseded = false,
@@ -578,46 +694,87 @@ function createWorkspaceMemoryOps(ctx) {
 
       if (typeof task !== 'string') throw new Error('task 必须是字符串');
       if (typeof scope !== 'string') throw new Error('scope 必须是字符串');
+      if (sessionId !== undefined && typeof sessionId !== 'string') {
+        throw new Error('sessionId 必须是字符串');
+      }
       if (roles !== undefined && !Array.isArray(roles)) {
         throw new Error('roles 必须是字符串数组');
       }
+      if (filePaths !== undefined && !Array.isArray(filePaths)) {
+        throw new Error('filePaths 必须是字符串数组');
+      }
+      const normalizedFilePaths = Array.isArray(filePaths)
+        ? filePaths
+            .filter((item) => typeof item === 'string' && item.trim())
+            .slice(0, 20)
+        : [];
 
       const root = getRoot();
-      const { entries } = await loadAllMemoryEntries();
+      const { entries, fileSnapshots } = await loadAllMemoryEntries();
       getRoot();
       const targetRoleKey =
         role !== undefined && String(role).trim()
           ? normalizeRole(role).key
           : SHARED_ROLE_KEY;
-      const [ownCheckpoints, recentCheckpoints] = await Promise.all([
-        database.listMemoryCheckpoints(root, { role: targetRoleKey, limit: 20 }),
-        database.listMemoryCheckpoints(root, { limit: 100 }),
+      const hasSessionScope =
+        sessionId !== undefined && sessionId !== null && String(sessionId).trim().length > 0;
+      const [ownCheckpoints, recentCheckpoints, availableSpecs, dirtyStats] = await Promise.all([
+        includeCheckpoint === false
+          ? Promise.resolve([])
+          : listSessionCheckpoints(root, {
+              ...(hasSessionScope ? { sessionId } : {}),
+              role: targetRoleKey,
+              limit: 20,
+            }),
+        includeCheckpoint === false
+          ? Promise.resolve([])
+          : listSessionCheckpoints(root, {
+              ...(hasSessionScope ? { sessionId } : {}),
+              limit: 100,
+            }),
+        listAvailableSpecifications(25),
+        getMemoryDirtyStats(root, database).catch(() => ({
+          totalDirty: 0,
+          byRole: {},
+          lastConsolidatedAt: '',
+          threshold: 8,
+          consolidationRecommended: false,
+        })),
       ]);
       getRoot();
       const cpByKey = new Map();
       for (const cp of [...ownCheckpoints, ...recentCheckpoints]) {
-        cpByKey.set(`${cp.role}\0${cp.taskKey}`, cp);
+        const key = `${cp.sessionId}\0${cp.role}\0${cp.taskKey}`;
+        if (!cpByKey.has(key)) cpByKey.set(key, cp);
       }
       const checkpoints = Array.from(cpByKey.values());
-      let semantic = { provider: 'lexical-only', scores: null };
-      if (task.trim() || scope.trim()) {
-        semantic = await computeSemanticSimilarities({
-          rootDir: root,
-          database,
-          entries,
-          query: task,
-          scope,
-          signal: ctx?.signal,
-          isActive: () => {
-            try {
-              getRoot();
-              return true;
-            } catch {
-              return false;
-            }
-          },
-        });
-      }
+      const [semantic, ftsScores] = await Promise.all([
+        task.trim() || scope.trim()
+          ? computeSemanticSimilarities({
+              rootDir: root,
+              database,
+              entries,
+              query: task,
+              scope,
+              signal: ctx?.signal,
+              isActive: () => {
+                try {
+                  getRoot();
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            })
+          : Promise.resolve({ provider: 'lexical-only', scores: null }),
+        task.trim()
+          ? syncAndSearchFts(root, fileSnapshots, task)
+          : Promise.resolve(null),
+      ]);
+      const pathMatches =
+        normalizedFilePaths.length > 0
+          ? findPathTriggeredMemories(entries, normalizedFilePaths, { rootDir: root })
+          : null;
       getRoot();
       const brief = buildContextBrief(entries, checkpoints, {
         role,
@@ -629,6 +786,8 @@ function createWorkspaceMemoryOps(ctx) {
         includeSuperseded: includeSuperseded === true,
         budgetChars,
         semanticScores: semantic.scores,
+        ftsScores,
+        pathMatches,
       });
 
       if (brief.hitIds.length > 0) {
@@ -645,6 +804,15 @@ function createWorkspaceMemoryOps(ctx) {
       const { hitIds, ...payload } = brief;
       return {
         ...payload,
+        ...(availableSpecs.length > 0 ? { availableSpecs } : {}),
+        consolidation: {
+          dirtyWrites: dirtyStats.totalDirty,
+          threshold: dirtyStats.threshold,
+          recommended: dirtyStats.consolidationRecommended,
+          ...(dirtyStats.lastConsolidatedAt
+            ? { lastConsolidatedAt: dirtyStats.lastConsolidatedAt }
+            : {}),
+        },
         retrievalMode: semantic.provider,
         rolesAvailable,
         categories: MEMORY_CATEGORIES.map(({ id, label }) => ({ id, label })),
@@ -653,6 +821,7 @@ function createWorkspaceMemoryOps(ctx) {
 
     async saveCheckpoint(args = {}) {
       const ALLOWED_KEYS = new Set([
+        'sessionId',
         'role',
         'taskKey',
         'goal',
@@ -669,11 +838,12 @@ function createWorkspaceMemoryOps(ctx) {
       );
       if (unknownKeys.length > 0) {
         throw new Error(
-          `save_checkpoint 包含未知参数：${unknownKeys.join('、')}；合法字段为：role, taskKey, goal, completed, currentState, nextSteps, blockers, openFiles, archiveRef, clear`
+          `save_checkpoint 包含未知参数：${unknownKeys.join('、')}；合法字段为：sessionId, role, taskKey, goal, completed, currentState, nextSteps, blockers, openFiles, archiveRef, clear`
         );
       }
 
       const {
+        sessionId,
         role,
         taskKey = 'default',
         goal,
@@ -691,15 +861,29 @@ function createWorkspaceMemoryOps(ctx) {
       if (typeof taskKey !== 'string' || !taskKey.trim()) {
         throw new Error('taskKey 必须是非空字符串');
       }
-      const normalizedTaskKey = taskKey.trim();
+      if (sessionId !== undefined && typeof sessionId !== 'string') {
+        throw new Error('sessionId 必须是字符串');
+      }
+      if (archiveRef !== undefined && typeof archiveRef !== 'string') {
+        throw new Error('archiveRef 必须是字符串');
+      }
+      const normalizedTaskKey = taskKey.replace(/\r\n?|\n/g, ' ').trim();
 
       if (clear === true) {
-        if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
-        const res = await database.deleteMemoryCheckpoint(pinnedRoot, {
-          role: roleInfo.key,
-          taskKey: normalizedTaskKey,
+        const clearSessionId =
+          sessionId && sessionId.trim()
+            ? sessionId.trim()
+            : extractSessionIdFromArchiveRef(archiveRef);
+        const res = await enqueueWrite(pinnedRoot, async () => {
+          assertNotTimedOut();
+          if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
+          return deleteSessionCheckpoint(pinnedRoot, {
+            ...(clearSessionId ? { sessionId: clearSessionId } : {}),
+            role: roleInfo.key,
+            taskKey: normalizedTaskKey,
+          });
         });
-        notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: normalizedTaskKey });
+        notify({ kind: 'fs' });
         return { status: res.deleted ? 'cleared' : 'not_found', ...res };
       }
 
@@ -726,38 +910,50 @@ function createWorkspaceMemoryOps(ctx) {
           'save_checkpoint 至少需要提供一个内容字段（goal / completed / currentState / nextSteps / blockers / openFiles / archiveRef）；如需清除请传 clear=true'
         );
       }
-      if (providedValues.every((val) => !val.trim())) {
+
+      const resolvedSessionId = resolveCheckpointSessionId(sessionId, archiveRef);
+      const saved = await enqueueWrite(pinnedRoot, async () => {
+        assertNotTimedOut();
         if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
-        const existing = await database.getMemoryCheckpoint(pinnedRoot, {
+        if (providedValues.every((val) => !val.trim())) {
+          const existing = await getSessionCheckpoint(pinnedRoot, {
+            sessionId: resolvedSessionId,
+            role: roleInfo.key,
+            taskKey: normalizedTaskKey,
+          });
+          if (!existing) {
+            throw new Error(
+              '新建 checkpoint 时内容字段不能全部为空；如需清除请传 clear=true'
+            );
+          }
+        }
+        return saveSessionCheckpoint(pinnedRoot, {
+          sessionId: resolvedSessionId,
           role: roleInfo.key,
           taskKey: normalizedTaskKey,
+          goal,
+          completed,
+          currentState,
+          nextSteps,
+          blockers,
+          openFiles,
+          archiveRef,
         });
-        if (!existing) {
-          throw new Error(
-            '新建 checkpoint 时内容字段不能全部为空；如需清除请传 clear=true'
-          );
-        }
-      }
-
-      if (pinnedRoot !== getRoot()) throw new Error('工作区已切换，操作已取消');
-      const checkpoint = await database.saveMemoryCheckpoint(pinnedRoot, {
-        role: roleInfo.key,
-        taskKey: normalizedTaskKey,
-        goal,
-        completed,
-        currentState,
-        nextSteps,
-        blockers,
-        openFiles,
-        archiveRef,
       });
 
-      notify({ kind: 'checkpoint', role: roleInfo.key, taskKey: normalizedTaskKey });
-      return { status: 'saved', checkpoint };
+      notify({ kind: 'fs' });
+      return {
+        status: 'saved',
+        sessionId: saved.sessionId,
+        category: saved.category,
+        document: saved.document,
+        checkpoint: saved.checkpoint,
+      };
     },
 
     async getCheckpoint(args = {}) {
       const {
+        sessionId,
         role,
         taskKey,
         all = false,
@@ -765,12 +961,18 @@ function createWorkspaceMemoryOps(ctx) {
         limit = 20,
       } = args;
 
+      if (sessionId !== undefined && typeof sessionId !== 'string') {
+        throw new Error('sessionId 必须是字符串');
+      }
+      const hasSession = Boolean(sessionId && sessionId.trim());
+
       if (all === true) {
         const roleFilter =
           role !== undefined && String(role).trim()
             ? normalizeRole(role).key
             : undefined;
-        const checkpoints = await database.listMemoryCheckpoints(getRoot(), {
+        const checkpoints = await listSessionCheckpoints(getRoot(), {
+          ...(hasSession ? { sessionId } : {}),
           role: roleFilter,
           limit,
         });
@@ -778,7 +980,8 @@ function createWorkspaceMemoryOps(ctx) {
       }
 
       const roleInfo = normalizeRole(role);
-      const checkpoint = await database.getMemoryCheckpoint(getRoot(), {
+      const checkpoint = await getSessionCheckpoint(getRoot(), {
+        ...(hasSession ? { sessionId } : {}),
         role: roleInfo.key,
         taskKey,
       });
@@ -788,7 +991,8 @@ function createWorkspaceMemoryOps(ctx) {
       }
 
       const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
-      const allCheckpoints = await database.listMemoryCheckpoints(getRoot(), {
+      const allCheckpoints = await listSessionCheckpoints(getRoot(), {
+        ...(hasSession ? { sessionId } : {}),
         limit: Math.min(100, safeLimit + 10),
       });
       const peerCheckpoints = allCheckpoints
@@ -800,12 +1004,19 @@ function createWorkspaceMemoryOps(ctx) {
     async auditMemory(args = {}) {
       const { role, staleDays = 30, duplicateThreshold = 0.65, codeRoot = '' } = args;
       const root = getRoot();
-      const { entries } = await loadAllMemoryEntries();
-      const validIds = entries.map((entry) => entry.id);
+      let { entries, fileSnapshots } = await loadAllMemoryEntries();
       if (root === getRoot()) {
-        await enqueueWrite(root, () => {
+        await enqueueWrite(root, async () => {
           if (root !== getRoot()) return;
-          return database.pruneMemoryStats(root, validIds);
+          // 写队列内重新读取当前有效条目，避免误删并发新建条目的命中统计
+          const fresh = await loadAllMemoryEntries();
+          if (root !== getRoot()) return;
+          entries = fresh.entries;
+          fileSnapshots = fresh.fileSnapshots;
+          return database.pruneMemoryStats(
+            root,
+            fresh.entries.map((entry) => entry.id)
+          );
         }).catch((error) => {
           logger.warn('memory', '清理孤儿记忆统计失败', { error });
         });
@@ -817,11 +1028,82 @@ function createWorkspaceMemoryOps(ctx) {
         rootDir: root,
         codeRoot: typeof codeRoot === 'string' ? codeRoot : '',
       });
-      const rolesAvailable = await listAvailableMemoryRoles();
+      const MAX_DOC_BYTES = 16 * 1024;
+      const MAX_DOC_LINES = 300;
+      const oversizedDocuments = [];
+      for (const snap of fileSnapshots) {
+        if (snap.size <= 4096) continue;
+        try {
+          const raw = await fs.readFile(snap.filePath, 'utf8');
+          const lineCount = raw ? raw.split(/\r\n?|\n/).length : 0;
+          if (snap.size > MAX_DOC_BYTES || lineCount > MAX_DOC_LINES) {
+            oversizedDocuments.push({
+              category: snap.category,
+              document: snap.document,
+              bytes: snap.size,
+              lines: lineCount,
+              entryCount: snap.entries.length,
+              hint: '建议调用 consolidate_memory 合并重复条目或归档过期记录，控制单文档在 300 行 / 16KB 以内',
+            });
+          }
+        } catch {
+          // ignore race
+        }
+      }
+      const [rolesAvailable, dirtyStats] = await Promise.all([
+        listAvailableMemoryRoles(),
+        getMemoryDirtyStats(root, database).catch(() => ({
+          totalDirty: 0,
+          byRole: {},
+          lastConsolidatedAt: '',
+          threshold: 8,
+          consolidationRecommended: false,
+        })),
+      ]);
       return {
         rolesAvailable,
+        consolidation: {
+          dirtyWrites: dirtyStats.totalDirty,
+          byRole: dirtyStats.byRole,
+          threshold: dirtyStats.threshold,
+          recommended: dirtyStats.consolidationRecommended,
+          ...(dirtyStats.lastConsolidatedAt
+            ? { lastConsolidatedAt: dirtyStats.lastConsolidatedAt }
+            : {}),
+        },
+        ...(oversizedDocuments.length > 0 ? { oversizedDocuments } : {}),
         ...report,
       };
+    },
+
+    async consolidateMemory(args = {}) {
+      const root = getRoot();
+      const {
+        operations,
+        role = '',
+        dryRun = false,
+        force = false,
+        allowPinned = false,
+      } = args;
+      const { entries } = await loadAllMemoryEntries();
+      const result = await executeConsolidationPlan({
+        rootDir: root,
+        database,
+        entries,
+        operations,
+        role,
+        dryRun: dryRun === true,
+        force: force === true,
+        allowPinned: allowPinned === true,
+        assertNotTimedOut,
+        patchEntry,
+        saveMemory: (saveArgs) => this.saveMemory(saveArgs),
+        findMemoryEntryTarget,
+      });
+      if (result.consolidated) {
+        notify({ kind: 'memory-consolidation', role: String(role || '') });
+      }
+      return result;
     },
   };
 }

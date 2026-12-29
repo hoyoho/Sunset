@@ -101,11 +101,13 @@ test('MCP HTTP 协议、工具列表与工具调用', async (t) => {
   });
   assert.equal(list.status, 200);
   const names = list.json.result.tools.map((tool) => tool.name);
-  assert.equal(names.length, 29);
+  assert.equal(names.length, 31);
   assert.ok(names.includes('get_info'));
   assert.ok(names.includes('get_file_view'));
   assert.ok(names.includes('patch_entry'));
   assert.ok(names.includes('manage_comments'));
+  assert.ok(names.includes('search_sessions'));
+  assert.ok(names.includes('consolidate_memory'));
   for (const toolName of ['save_memory', 'search_memory']) {
     const schemaTool = list.json.result.tools.find((tool) => tool.name === toolName);
     assert.deepEqual(schemaTool.inputSchema.properties.type.enum, [
@@ -1322,4 +1324,30 @@ test('MCP patch_source 原子批量 edits 模式与全量回滚', async (t) => {
   // 两者都缺失 -> MISSING_ARGUMENT
   const empty = await call('patch_source', target, true);
   assert.equal(empty.code, 'MISSING_ARGUMENT');
+});
+
+test('二轮深挖回归：MCP tools/call 拦截原型污染键（__proto__/constructor/prototype）', async (t) => {
+  const ctx = await createContext(0);
+  t.after(() => ctx.cleanup());
+
+  const pollutedArgs = JSON.parse(
+    '{"category":"04_架构设计","name":"测试","__proto__":{"polluted":true}}'
+  );
+  const protoRes = await ctx.service.dispatch({
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'create_file', arguments: pollutedArgs },
+  });
+  assert.equal(protoRes.error?.code, -32602);
+  assert.match(protoRes.error?.message || '', /非法参数名：__proto__/);
+
+  const ctorRes = await ctx.service.dispatch({
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'create_file',
+      arguments: { category: '04_架构设计', name: '测试', constructor: {} },
+    },
+  });
+  assert.equal(ctorRes.error?.code, -32602);
 });

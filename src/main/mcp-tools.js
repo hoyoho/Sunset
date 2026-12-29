@@ -200,6 +200,15 @@ function createToolDefinitions(workspace) {
             type: 'string',
             description: '当前 Agent 角色名（如 SE/ARCH/DEV/TEST/QA），省略默认 shared（公共层）',
           },
+          sessionId: {
+            type: 'string',
+            description: '可选，限定仅拉取该会话（13_会话历史/<sessionId>/checkpoint/checkpoint.md）的工作现场，避免跨会话串台',
+          },
+          includeCheckpoint: {
+            type: 'boolean',
+            default: true,
+            description: '是否附带 checkpoint 摘要（全新会话冷启动传 false 仅拉取长期记忆，默认 true）',
+          },
           task: {
             type: 'string',
             description: '当前任务描述或关键词，用于检索相关踩坑、决策与事实',
@@ -207,6 +216,11 @@ function createToolDefinitions(workspace) {
           scope: {
             type: 'string',
             description: '当前涉及的模块/目录作用域（如 kernel/dsi、src/main/mcp）',
+          },
+          filePaths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选，当前正在查看或修改的文件路径列表，用于触发关联源码证据（source）与作用域（scope）记忆',
           },
           roles: {
             type: 'array',
@@ -264,6 +278,11 @@ function createToolDefinitions(workspace) {
             description: '按大类过滤：constraint / pitfall / decision / fact / workflow（或中文别名）',
           },
           scope: { type: 'string', description: '按作用域加权匹配（如 src/main/mcp）' },
+          filePaths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选，当前正在读写的文件路径列表，按 source 证据与 scope 作用域做路径触发加权召回',
+          },
           status: {
             type: 'string',
             enum: ['active', 'superseded', 'archived', 'all'],
@@ -351,10 +370,14 @@ function createToolDefinitions(workspace) {
     {
       name: 'save_checkpoint',
       description:
-        '保存或按字段增量更新当前角色的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），用于上下文压缩恢复与跨会话续做，不污染长期记忆文档。按 (role, taskKey) 独立存储：未传字段保持原值，传 "" 可清空单个旧字段，传 clear=true 删除整条 checkpoint；不接受全空新建。需要跨任务沉淀长期规则或避坑经验请用 save_memory。',
+        '保存或按字段增量更新会话的短期工作现场（目标、已完成、当前状态、下一步、阻塞点、关注文件），落盘为可读 Markdown 文件 `13_会话历史/<sessionId>/checkpoint/checkpoint.md`（与 `transcript`、`transcript_full` 并列），不污染长期记忆文档。按 (sessionId, role, taskKey) 独立存储：未传字段保持原值，传 "" 可清空单个旧字段，传 clear=true 删除整条 checkpoint；不接受全空新建。需要跨任务沉淀长期规则或避坑经验请用 save_memory。',
       inputSchema: {
         type: 'object',
         properties: {
+          sessionId: {
+            type: 'string',
+            description: '会话 ID（落盘到 13_会话历史/<sessionId>/checkpoint/checkpoint.md；省略时自动从 archiveRef 提取，否则写入 _default）',
+          },
           role: { type: 'string', description: '角色名（省略默认 shared）' },
           taskKey: { type: 'string', default: 'default', description: '任务标识，默认 default' },
           goal: { type: 'string', description: '当前任务目标' },
@@ -375,10 +398,14 @@ function createToolDefinitions(workspace) {
     {
       name: 'get_checkpoint',
       description:
-        '快速读取指定角色的工作现场 checkpoint（传 includePeers=true 可查看协作者进度，传 all=true 列出全部）。仅用于定向查看或核对工作现场；冷启动或上下文压缩恢复需要同时拉取长期记忆约束与踩坑时，请直接用 get_context_brief。',
+        '读取存储在 `13_会话历史/<sessionId>/checkpoint/checkpoint.md` 中的工作现场 checkpoint（传 sessionId 仅查指定会话，传 includePeers=true 查看同会话/跨角色进度，传 all=true 列出全部）。冷启动或上下文压缩恢复需要同时拉取长期记忆约束与踩坑时，请直接用 get_context_brief。',
       inputSchema: {
         type: 'object',
         properties: {
+          sessionId: {
+            type: 'string',
+            description: '可选，仅读取指定会话（13_会话历史/<sessionId>/checkpoint/checkpoint.md）；省略时跨会话返回最近更新的匹配项',
+          },
           role: { type: 'string', description: '角色名（省略默认 shared）' },
           taskKey: { type: 'string', description: '可选，指定任务 key；省略返回该角色最近更新的一条' },
           includePeers: { type: 'boolean', default: false, description: '是否同时返回其他角色的 checkpoint' },
@@ -404,10 +431,114 @@ function createToolDefinitions(workspace) {
           role: { type: 'string', description: '可选，仅体检指定角色目录；省略体检全部角色' },
           staleDays: { type: 'integer', minimum: 0, default: 30, description: '超过多少天未命中判定为 stale，默认 30' },
           duplicateThreshold: { type: 'number', minimum: 0.3, maximum: 1, default: 0.65, description: '疑似重复标题相似度阈值，默认 0.65' },
-          codeRoot: { type: 'string', description: '可选，位于当前工程目录内的代码子目录；传入后用于校验相对路径 source 证据文件是否仍存在（出于安全边界限制，忽略工程目录外路径）' },
+          codeRoot: { type: 'string', description: '可选，本地代码或资料根目录（可位于 Sunset 文档库外部，拒绝磁盘根目录/系统目录/网络路径）；用于解析相对路径 source 证据文件，本地绝对路径则直接按磁盘实际存在性校验' },
         },
       },
       handler: (args) => workspace.auditMemory(args),
+    },
+    {
+      name: 'consolidate_memory',
+      description:
+        '带防抹空护栏（Anti-Wipeout Guardrail）的批量记忆整理工具：配合 audit_memory 结果执行 merge（多条合并为 1 条并自动 supersede 旧条目）、supersede（标记已被取代）、archive（归档作废）或 update（精炼正文/标签）。内置护栏会自动拦截清空全库/清空单角色/清空全部 constraint+decision/误删置顶条目/单批净减超 50% 的异常计划；支持 dryRun=true 先做护栏预检，整理完成后自动清零脏写计数。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          operations: {
+            type: 'array',
+            minItems: 1,
+            description: '批量整理操作数组（1~50 条），每项为 archive / supersede / update / merge',
+            items: {
+              type: 'object',
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: ['archive', 'supersede', 'update', 'merge'],
+                  description: '操作类型：archive 归档 / supersede 标为已取代 / update 原地精炼 / merge 合并多条为一条新记忆',
+                },
+                entryId: {
+                  type: 'string',
+                  description: 'archive / supersede / update 的目标条目 ID',
+                },
+                supersededBy: {
+                  type: 'string',
+                  description: 'action=supersede 时必填，指向取代它的 active 条目 ID',
+                },
+                expectHash: {
+                  type: 'string',
+                  description: '可选乐观锁 hash，校验通过才允许修改',
+                },
+                fields: {
+                  type: 'object',
+                  description: 'action=update 时要更新的字段（title/content/type/scope/source/tags/pinned）',
+                  additionalProperties: true,
+                },
+                targetIds: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'action=merge 时必填（至少 2 个待合并的旧条目 ID）',
+                },
+                merged: {
+                  type: 'object',
+                  description: 'action=merge 时必填，合并后的新记忆（含 title/content 及可选 role/type/scope/source/tags/pinned）',
+                  additionalProperties: true,
+                },
+              },
+              required: ['action'],
+            },
+          },
+          role: {
+            type: 'string',
+            description: '可选，本次整理所属角色；省略则整理完成后重置全部角色脏写计数',
+          },
+          dryRun: {
+            type: 'boolean',
+            default: false,
+            description: '为 true 时仅执行护栏校验与变更预览，不写盘',
+          },
+          allowPinned: {
+            type: 'boolean',
+            default: false,
+            description: '是否允许归档/替换 pinned=true 置顶条目，默认 false',
+          },
+          force: {
+            type: 'boolean',
+            default: false,
+            description: '确认无误后覆盖 50% 批量削减或单角色清空护栏（仍禁止清空全部活跃记忆），默认 false',
+          },
+        },
+        required: ['operations'],
+      },
+      handler: (args) => workspace.consolidateMemory(args),
+    },
+    {
+      name: 'search_sessions',
+      description:
+        '跨历史会话检索或列出近期会话摘要（基于 SQLite FTS5 分块索引与代码标识符展开，覆盖 13_会话历史）。省略 query 时按最近修改时间列出历史会话摘要；传入 query 时返回命中的会话、精确行号区间（firstLine..lastLine）、片段摘要及可直接调用的 read_source 参数提示。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: '检索关键词、代码符号或短语；省略或传空字符串时列出近期历史会话',
+          },
+          sessionId: {
+            type: 'string',
+            description: '可选，限定只在指定会话 ID 内检索',
+          },
+          excludeSessionId: {
+            type: 'string',
+            description: '可选，排除指定会话 ID（例如排除当前正在进行的会话）',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 50,
+            default: 10,
+            description: '最多返回会话条数，默认 10，最大 50',
+          },
+        },
+      },
+      handler: (args) => workspace.searchSessions(args),
     },
     {
       name: 'get_entries',

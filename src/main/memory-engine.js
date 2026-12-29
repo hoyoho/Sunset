@@ -252,32 +252,69 @@ function scopeMatches(entryScope, queryScope) {
   return { matched: false, exact: false, global: false };
 }
 
+const QUERY_STOPWORDS = new Set([
+  // 纯中文语法虚词/高频功能词（仅收不会作为独立工程专有名词的虚词）
+  '必须', '所有', '使用', '可以', '应该', '需要', '如果', '以及', '通过', '用于',
+  '这个', '一个', '没有', '已经', '或者', '但是', '因为', '所以', '进行', '避免',
+  '不要', '不得', '怎么', '如何', '帮我', '请问', '一下', '即可', '之后', '然后',
+  '同时', '直接', '一条', '这种', '那样', '什么', '是否', '时候', '地方', '情况',
+  // 常见英文虚词
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were',
+  'not', 'but', 'have', 'has', 'can', 'will', 'should', 'must', 'all', 'use',
+]);
+
+const CJK_STOPWORD_SPLIT_RE = new RegExp(
+  Array.from(QUERY_STOPWORDS)
+    .filter((w) => /^[\u4e00-\u9fff]{2,}$/.test(w))
+    .join('|'),
+  'g'
+);
+
 function tokenizeQuery(query) {
   const text = String(query ?? '').trim().toLowerCase();
   if (!text) return [];
-  const tokens = new Set();
+  const rawTokens = new Set();
+  const cleanTokens = new Set();
 
   // ASCII words / identifiers (also split snake_case / kebab-case / slash paths)
   const asciiMatches = text.match(/[a-z0-9][a-z0-9._/-]*/g) || [];
   for (const word of asciiMatches) {
-    if (word.length >= 2) tokens.add(word);
-    for (const part of word.split(/[._/-]+/)) {
-      if (part.length >= 2) tokens.add(part);
+    if (word.length >= 2) {
+      rawTokens.add(word);
+      if (!QUERY_STOPWORDS.has(word)) cleanTokens.add(word);
     }
-  }
-
-  // CJK segments: keep full segment + 2-char bigrams for phrases >= 3 chars
-  const cjkMatches = text.match(/[\u4e00-\u9fff]+/g) || [];
-  for (const seg of cjkMatches) {
-    tokens.add(seg);
-    if (seg.length >= 3) {
-      for (let i = 0; i < seg.length - 1; i += 1) {
-        tokens.add(seg.slice(i, i + 2));
+    for (const part of word.split(/[._/-]+/)) {
+      if (part.length >= 2) {
+        rawTokens.add(part);
+        if (!QUERY_STOPWORDS.has(part)) cleanTokens.add(part);
       }
     }
   }
 
-  return Array.from(tokens);
+  // CJK segments: 先按纯虚词切分避免产生“须使/键必”类跨虚词伪二元组；无剩余时回退原片段
+  const cjkMatches = text.match(/[\u4e00-\u9fff]+/g) || [];
+  for (const seg of cjkMatches) {
+    rawTokens.add(seg);
+    if (seg.length >= 3) {
+      for (let i = 0; i < seg.length - 1; i += 1) {
+        rawTokens.add(seg.slice(i, i + 2));
+      }
+    }
+    const cleanedParts = seg
+      .replace(CJK_STOPWORD_SPLIT_RE, ' ')
+      .split(/\s+/)
+      .filter((p) => p.length >= 2);
+    for (const part of cleanedParts) {
+      cleanTokens.add(part);
+      if (part.length >= 3) {
+        for (let i = 0; i < part.length - 1; i += 1) {
+          cleanTokens.add(part.slice(i, i + 2));
+        }
+      }
+    }
+  }
+
+  return cleanTokens.size > 0 ? Array.from(cleanTokens) : Array.from(rawTokens);
 }
 
 function enrichMemoryEntry(rawEntry, target, statsMap) {
@@ -423,6 +460,8 @@ function searchMemoryEntries(entries, options = {}) {
     limit = 20,
     semanticScores = null,
     semanticThreshold = 0.16,
+    ftsScores = null,
+    pathMatches = null,
   } = options;
 
   const roleKey = role !== undefined && String(role).trim()
@@ -465,23 +504,35 @@ function searchMemoryEntries(entries, options = {}) {
     const res = scoreMemoryEntry(entry, { query, tokens, roleKey, scope });
     const semanticSim = semanticScores ? Number(semanticScores.get(entry.id) || 0) : 0;
     const semanticHit = hasQuery && semanticSim >= semanticThreshold;
+    const ftsScore = ftsScores ? Number(ftsScores.get(entry.id) || 0) : 0;
+    const ftsHit = hasQuery && ftsScore > 0;
+    const pathMatch = pathMatches ? pathMatches.get(entry.id) || null : null;
+    const pathHit = Boolean(pathMatch && pathMatch.boost > 0);
 
-    if (!res.matched && !semanticHit) continue;
+    if (!res.matched && !semanticHit && !ftsHit && !pathHit) continue;
 
     const baseRes = res.matched
       ? res
       : scoreMemoryEntry(entry, { query: '', tokens: [], roleKey, scope });
 
-    if (res.matched && res.lexicalScore > 0) {
-      lexicalScoreMap.set(entry.id, res.lexicalScore);
+    const effectiveLexicalScore =
+      (res.matched ? res.lexicalScore : 0) + (ftsHit ? ftsScore * 24 : 0);
+    if (effectiveLexicalScore > 0) {
+      lexicalScoreMap.set(entry.id, effectiveLexicalScore);
     }
 
     candidates.push({
       entry,
-      lexicalMatched: res.matched && res.lexicalScore > 0,
+      lexicalMatched: (res.matched && res.lexicalScore > 0) || ftsHit,
+      ftsMatched: ftsHit,
+      ftsScore,
+      pathMatch,
       semanticMatched: semanticHit,
       semanticSim,
-      baseScore: res.matched ? res.score : baseRes.score,
+      baseScore:
+        (res.matched ? res.score : baseRes.score) +
+        (ftsHit ? ftsScore * 24 : 0) +
+        (pathHit ? pathMatch.boost : 0),
     });
   }
 
@@ -492,7 +543,11 @@ function searchMemoryEntries(entries, options = {}) {
     ? Math.max(semanticThreshold, 0.5)
     : Math.max(semanticThreshold, 0.25);
   const filteredCandidates = candidates.filter(
-    (item) => !hasQuery || item.lexicalMatched || item.semanticSim >= pureSemanticCutoff
+    (item) =>
+      !hasQuery ||
+      item.lexicalMatched ||
+      Boolean(item.pathMatch) ||
+      item.semanticSim >= pureSemanticCutoff
   );
 
   let filteredSemanticScores = null;
@@ -514,18 +569,30 @@ function searchMemoryEntries(entries, options = {}) {
     const semanticBoost = item.semanticMatched ? item.semanticSim * 28 : 0;
     const finalScore = Number((item.baseScore + bonus + semanticBoost).toFixed(2));
     const matchMode = !hasQuery
-      ? 'list'
-      : item.lexicalMatched && item.semanticMatched
-        ? 'hybrid'
-        : item.lexicalMatched
-          ? 'lexical'
-          : 'semantic';
+      ? item.pathMatch
+        ? 'path'
+        : 'list'
+      : item.pathMatch && !item.lexicalMatched && !item.semanticMatched
+        ? 'path'
+        : item.lexicalMatched && item.semanticMatched
+          ? 'hybrid'
+          : item.lexicalMatched
+            ? item.ftsMatched
+              ? 'fts'
+              : 'lexical'
+            : 'semantic';
 
     return {
       ...item.entry,
       score: finalScore,
       matchMode,
       ...(item.semanticSim > 0 ? { semanticScore: Number(item.semanticSim.toFixed(3)) } : {}),
+      ...(item.pathMatch
+        ? {
+            matchedByPath: item.pathMatch.matchedPaths,
+            pathMatchReason: item.pathMatch.reason,
+          }
+        : {}),
     };
   });
 
@@ -582,6 +649,8 @@ function buildContextBrief(entries, checkpoints, options = {}) {
     budgetChars = 4000,
     semanticScores = null,
     semanticThreshold = 0.16,
+    ftsScores = null,
+    pathMatches = null,
   } = options;
 
   const normalizedBudget = Math.max(800, Math.min(Number(budgetChars) || 4000, 30000));
@@ -637,16 +706,27 @@ function buildContextBrief(entries, checkpoints, options = {}) {
     const res = scoreMemoryEntry(entry, { query: task, tokens, roleKey, scope });
     const semanticSim = semanticScores ? Number(semanticScores.get(entry.id) || 0) : 0;
     const semanticMatched = hasSemanticIntent && semanticSim >= semanticThreshold;
+    const ftsScore = ftsScores ? Number(ftsScores.get(entry.id) || 0) : 0;
+    const ftsMatched = hasTask && ftsScore > 0;
+    const pathMatch = pathMatches ? pathMatches.get(entry.id) || null : null;
+    const pathMatched = Boolean(pathMatch && pathMatch.boost > 0);
     const baseRes = res.matched
       ? res
       : scoreMemoryEntry(entry, { query: '', tokens: [], roleKey, scope });
     const score = Number(
-      ((res.matched ? res.score : baseRes.score) + (semanticMatched ? semanticSim * 28 : 0)).toFixed(2)
+      (
+        (res.matched ? res.score : baseRes.score) +
+        (semanticMatched ? semanticSim * 28 : 0) +
+        (ftsMatched ? ftsScore * 24 : 0) +
+        (pathMatched ? pathMatch.boost : 0)
+      ).toFixed(2)
     );
     return {
       entry,
-      queryMatched: hasTask ? (res.matched || semanticMatched) : (hasScope && semanticMatched),
-      scopeMatched: baseRes.scopeMatched,
+      queryMatched: hasTask
+        ? res.matched || semanticMatched || ftsMatched || pathMatched
+        : (hasScope && semanticMatched) || pathMatched,
+      scopeMatched: baseRes.scopeMatched || pathMatched,
       score,
     };
   });
@@ -758,33 +838,128 @@ function extractSourceFilePaths(sourceText) {
   const raw = String(sourceText ?? '').trim();
   if (!raw) return [];
   const parts = raw
-    .split(/[,，;\n]+/)
+    .split(/[,，;；、\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
   const paths = [];
   for (const part of parts) {
-    // 跳过 URL、commit/PR 引用、工程编号（SR-001/BUG-012/TC-001/AR-001/ISSUE-001）
-    if (/^(https?:\/\/|commit:|pr#|#)/i.test(part)) continue;
-    if (/^(SR|AR|TC|BUG|CHANGE|ISSUE|MEM)-\w+$/i.test(part)) continue;
-    // 去掉 #L10-L20 或 :123 行号后缀
-    const cleaned = part
+    let unwrapped = part.trim().replace(/[。！!？?]+$/, '').trim();
+    // 兼容 Markdown 链接 [text](path)（支持路径内含括号，如 Program Files (x86)）与外层括号 (path)
+    const mdLink = unwrapped.match(/^\[[^\]]*\]\((.+)\)$/);
+    if (mdLink) {
+      unwrapped = mdLink[1].trim();
+    } else if (/^\(.+\)$/.test(unwrapped) && !unwrapped.slice(1, -1).includes(')')) {
+      unwrapped = unwrapped.slice(1, -1).trim();
+    }
+    const wasQuoted = /^[`'"<]/.test(unwrapped) || /[`'">]$/.test(unwrapped);
+    unwrapped = unwrapped.replace(/^[`'"<]+|[`'">]+$/g, '').trim();
+    if (!unwrapped) continue;
+    // 跳过任意 URI scheme（http/https/file/git/ssh 等）、commit/PR 引用、工程编号
+    if (/^([a-z][a-z0-9+.-]*:\/\/|commit:|pr#|#)/i.test(unwrapped)) continue;
+    if (/^(SR|AR|TC|BUG|CHANGE|ISSUE|MEM)-\w+$/i.test(unwrapped)) continue;
+    // 去掉 #L10-L20、:123、:10-20、:123:45 行号后缀，再清理包裹引号/反引号（兼容 `src/foo.js`:42）
+    const cleaned = unwrapped
       .replace(/#L?\d+(?:-L?\d+)?$/i, '')
-      .replace(/:\d+(?::\d+)?$/, '')
+      .replace(/:\d+(?:-\d+|:\d+)?$/, '')
+      .replace(/^[`'"<]+|[`'">]+$/g, '')
+      .replace(/[。！!？?]+$/, '')
       .trim();
-    if (!cleaned || /\s/.test(cleaned)) continue;
-    // 只把明确的绝对路径或带路径分隔符/常见源码后缀的视为文件证据
-    const looksLikePath =
-      cleaned.startsWith('/') ||
+    if (!cleaned) continue;
+    // 跳过明显日期（2026/12/29）与非文件短斜杠标签（CPU/GPU、CPU/GPU/NPU、http/https、read/write、前端/后端）
+    if (/^\d{4}\/\d{1,2}(?:\/\d{1,2})?$/.test(cleaned)) continue;
+    const isExplicitAbsPath =
+      /^[A-Za-z]:[\\/]/.test(cleaned) || cleaned.startsWith('/');
+    const hasExplicitRelPrefix =
       cleaned.startsWith('./') ||
       cleaned.startsWith('../') ||
-      /^[A-Za-z]:[\\/]/.test(cleaned) ||
+      cleaned.startsWith('.\\') ||
+      cleaned.startsWith('..\\');
+    const hasFileExt = /\.[A-Za-z0-9]{1,10}$/.test(cleaned);
+    if (!isExplicitAbsPath && !hasExplicitRelPrefix && !hasFileExt && cleaned.includes('/')) {
+      const segs = cleaned.split('/').filter(Boolean);
+      const isShortSlashLabel =
+        segs.length >= 2 &&
+        segs.length <= 3 &&
+        (segs.every((s) => /^[\u4e00-\u9fff]{1,6}$/.test(s)) ||
+          segs.every((s) => /^[A-Za-z0-9_+-]{1,10}$/.test(s) && !s.includes('.')) &&
+            /^(?:[A-Z0-9_+-]+(?:\/[A-Z0-9_+-]+){1,2}|(?:http|https|ws|wss|tcp|udp|read|write|get|post|put|delete|true|false|yes|no|on|off|in|out|up|down|left|right|dev|prod|test|debug|release)(?:\/[a-z0-9_+-]+){1,2})$/.test(cleaned));
+      if (isShortSlashLabel) continue;
+    }
+
+    if (/\s/.test(cleaned)) {
+      const hasProsePunct = /[，。！？；：]/.test(cleaned);
+      const hasMultiPathGlue =
+        /\s(?:and|or|see|vs|to|from)\s/i.test(cleaned) ||
+        (isExplicitAbsPath && /[A-Za-z]:[\\/]/.test(cleaned.slice(3)));
+      const looksLikeSpacedFilePath =
+        !hasProsePunct &&
+        !hasMultiPathGlue &&
+        (isExplicitAbsPath ||
+          (wasQuoted && (cleaned.includes('/') || cleaned.includes('\\'))));
+      if (!looksLikeSpacedFilePath) continue;
+    }
+    // 只把明确的绝对路径、带路径分隔符、常见源码后缀或常见无后缀工程文件名视为文件证据
+    const looksLikePath =
+      isExplicitAbsPath ||
+      hasExplicitRelPrefix ||
       cleaned.includes('/') ||
-      /\.(js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|rs|go|py|sh|md|json|jsonc|yaml|yml|toml|sql|css|html|spec|dts|dtsi)$/i.test(cleaned);
+      cleaned.includes('\\') ||
+      /^(?:Makefile|Dockerfile|Justfile|Procfile|LICENSE|README|CMakeLists\.txt)$/i.test(cleaned) ||
+      /\.(js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|hh|hxx|cu|cuh|rs|go|py|sh|md|svg|pdf|txt|ini|conf|xml|proto|cmake|mk|json|jsonc|yaml|yml|toml|sql|css|html|spec|dts|dtsi)$/i.test(cleaned);
     if (looksLikePath) {
       paths.push({ raw: part, cleaned });
     }
   }
   return paths;
+}
+
+function tryRealpathSync(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return targetPath;
+  }
+}
+
+function isRestrictedCodeRoot(resolvedPath) {
+  const parsed = path.parse(resolvedPath);
+  if (
+    parsed.root &&
+    resolvedPath.toLowerCase() === parsed.root.toLowerCase()
+  ) {
+    return true;
+  }
+  const normalizedPosix = resolvedPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const blockedPosixRoots = [
+    '/etc',
+    '/private/etc',
+    '/proc',
+    '/sys',
+    '/dev',
+    '/system',
+    '/usr',
+    '/bin',
+    '/sbin',
+  ];
+  if (
+    normalizedPosix === '' ||
+    blockedPosixRoots.some(
+      (prefix) => normalizedPosix === prefix || normalizedPosix.startsWith(`${prefix}/`)
+    )
+  ) {
+    return true;
+  }
+  const winDir = String(process.env.WINDIR || 'C:\\Windows')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  if (
+    winDir &&
+    (normalizedPosix === winDir || normalizedPosix.startsWith(`${winDir}/`))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const CORRECTION_TITLE_PREFIX_PATTERN =
@@ -1148,53 +1323,95 @@ function auditMemoryEntries(entries, options = {}) {
 
   // 4. Code/doc evidence source staleness check
   const sourceMissing = [];
+  const auditWarnings = [];
   const normalizedRoot = String(rootDir || '').trim() && !/^(\\\\|\/\/)/.test(String(rootDir || '').trim())
     ? path.resolve(String(rootDir).trim())
     : '';
   const rawCodeRoot = String(codeRoot || '').trim();
   let ignoredCodeRoot = '';
-  const safeCodeRoot =
-    rawCodeRoot && !/^(\\\\|\/\/)/.test(rawCodeRoot)
-      ? (() => {
-          const resolved = path.isAbsolute(rawCodeRoot)
-            ? path.resolve(rawCodeRoot)
-            : path.resolve(normalizedRoot || process.cwd(), rawCodeRoot);
-          if (normalizedRoot && isOutsideRoot(path.relative(normalizedRoot, resolved))) {
-            ignoredCodeRoot = rawCodeRoot;
-            return '';
-          }
-          return resolved;
-        })()
-      : (() => {
-          if (rawCodeRoot) ignoredCodeRoot = rawCodeRoot;
-          return '';
-        })();
+  const safeCodeRoot = (() => {
+    if (!rawCodeRoot) return '';
+    if (
+      /^(\\\\|\/\/)/.test(rawCodeRoot) ||
+      /^[A-Za-z]:(?![\\/])/.test(rawCodeRoot) ||
+      rawCodeRoot.includes('\0')
+    ) {
+      ignoredCodeRoot = rawCodeRoot;
+      auditWarnings.push(
+        `codeRoot "${rawCodeRoot}" 为网络共享、盘符相对或非法路径，已忽略（当前 Sunset 文档库：${normalizedRoot || '未指定'}）`
+      );
+      return '';
+    }
+    const resolved = path.isAbsolute(rawCodeRoot)
+      ? path.resolve(rawCodeRoot)
+      : path.resolve(normalizedRoot || process.cwd(), rawCodeRoot);
+    const realResolved = tryRealpathSync(resolved);
+    if (isRestrictedCodeRoot(resolved) || isRestrictedCodeRoot(realResolved)) {
+      ignoredCodeRoot = rawCodeRoot;
+      auditWarnings.push(
+        `codeRoot "${rawCodeRoot}" 指向磁盘根目录或系统目录，出于安全策略已忽略（当前 Sunset 文档库：${normalizedRoot || '未指定'}）`
+      );
+      return '';
+    }
+    let stat = null;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      stat = null;
+    }
+    if (!stat || !stat.isDirectory()) {
+      ignoredCodeRoot = rawCodeRoot;
+      auditWarnings.push(
+        `codeRoot "${rawCodeRoot}" 不存在或不是目录，已忽略（当前 Sunset 文档库：${normalizedRoot || '未指定'}）`
+      );
+      return '';
+    }
+    return resolved;
+  })();
+
   const checkRoots = Array.from(new Set([safeCodeRoot, normalizedRoot].filter(Boolean)));
-  const isInsideAnyRoot = (candidate) =>
-    checkRoots.some((base) => !isOutsideRoot(path.relative(base, candidate)));
+  const checkRootSpecs = checkRoots.map((base) => ({
+    lexical: base,
+    real: tryRealpathSync(base),
+  }));
+  const isInsideSpec = (candidate, spec) => {
+    if (isOutsideRoot(path.relative(spec.lexical, candidate))) return false;
+    const realCandidate = tryRealpathSync(candidate);
+    return !isOutsideRoot(path.relative(spec.real, realCandidate));
+  };
+
   for (const entry of activeEntries) {
     if (!entry.source) continue;
     const refs = extractSourceFilePaths(entry.source);
     if (refs.length === 0) continue;
     const missingPaths = [];
     for (const ref of refs) {
-      if (/^(\\\\|\/\/)/.test(ref.cleaned)) {
+      if (/^(\\\\|\/\/)/.test(ref.cleaned) || /^[A-Za-z]:(?![\\/])/.test(ref.cleaned)) {
+        // 避免对 UNC 网络共享路径或 Windows 盘符相对路径触发探测
         missingPaths.push(ref.raw);
         continue;
       }
       if (path.isAbsolute(ref.cleaned)) {
         const resolved = path.resolve(ref.cleaned);
-        if (checkRoots.length > 0 && !isInsideAnyRoot(resolved)) {
-          missingPaths.push(ref.raw);
-          continue;
+        if (fs.existsSync(resolved)) continue;
+        // Windows 下模型常写仓库根相对路径如 /src/main/foo.js：驱动器根不存在时回退按 checkRootSpecs 校验
+        if (
+          process.platform === 'win32' &&
+          ref.cleaned.startsWith('/') &&
+          checkRootSpecs.length > 0
+        ) {
+          const stripped = ref.cleaned.replace(/^\/+/, '');
+          const existsInRoot = checkRootSpecs.some((spec) => {
+            const candidate = path.resolve(spec.lexical, stripped);
+            return isInsideSpec(candidate, spec) && fs.existsSync(candidate);
+          });
+          if (existsInRoot) continue;
         }
-        if (checkRoots.length > 0 && !fs.existsSync(resolved)) {
-          missingPaths.push(ref.raw);
-        }
-      } else if (checkRoots.length > 0) {
-        const existsAnywhere = checkRoots.some((base) => {
-          const candidate = path.resolve(base, ref.cleaned);
-          return !isOutsideRoot(path.relative(base, candidate)) && fs.existsSync(candidate);
+        missingPaths.push(ref.raw);
+      } else if (checkRootSpecs.length > 0) {
+        const existsAnywhere = checkRootSpecs.some((spec) => {
+          const candidate = path.resolve(spec.lexical, ref.cleaned);
+          return isInsideSpec(candidate, spec) && fs.existsSync(candidate);
         });
         if (!existsAnywhere) missingPaths.push(ref.raw);
       }
@@ -1226,6 +1443,8 @@ function auditMemoryEntries(entries, options = {}) {
     }));
 
   return {
+    ...(normalizedRoot ? { workspaceRoot: normalizedRoot } : {}),
+    checkedRoots: checkRoots,
     summary: {
       total: filtered.length,
       pinned: pinnedCount,
@@ -1242,14 +1461,8 @@ function auditMemoryEntries(entries, options = {}) {
     incompleteMetadata: incompleteMetadata.slice(0, 30),
     sourceMissing: sourceMissing.slice(0, 30),
     supersededEntries: supersededEntries.slice(0, 30),
-    ...(ignoredCodeRoot
-      ? {
-          ignoredCodeRoot,
-          warnings: [
-            `codeRoot "${ignoredCodeRoot}" 不在当前工程目录内，出于安全策略已忽略，仅按工程目录校验 source 路径`,
-          ],
-        }
-      : {}),
+    ...(ignoredCodeRoot ? { ignoredCodeRoot } : {}),
+    ...(auditWarnings.length > 0 ? { warnings: auditWarnings } : {}),
   };
 }
 
@@ -1269,6 +1482,7 @@ module.exports = {
   normalizeRole,
   extractRoleFromCategory,
   normalizeScope,
+  scopeMatches,
   tokenizeQuery,
   enrichMemoryEntry,
   searchMemoryEntries,

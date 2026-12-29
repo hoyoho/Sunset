@@ -28,7 +28,13 @@ const {
   similarEntries,
 } = require('./structured-entries');
 const { getEntryConfig } = require('./entry-configs');
-const { enrichMemoryEntry, findSimilarMemories } = require('./memory-engine');
+const {
+  enrichMemoryEntry,
+  findSimilarMemories,
+  extractRoleFromCategory,
+} = require('./memory-engine');
+const database = require('./database');
+const { incrementMemoryDirty } = require('./fts-index');
 const {
   enqueueWrite,
   pauseWriteTimeout,
@@ -44,7 +50,10 @@ const {
 } = require('./access-policy');
 const { createWorkspaceMemoryOps } = require('./workspace-memory');
 const { createWorkspaceReviewOps } = require('./workspace-review');
-const { createWorkspaceSessionOps } = require('./workspace-session');
+const {
+  createWorkspaceSessionOps,
+  invalidateSessionFileMeta,
+} = require('./workspace-session');
 const { createWorkspaceAssetOps } = require('./workspace-assets');
 
 function statusLabel(status) {
@@ -849,6 +858,7 @@ function createWorkspaceService(getRootDir, options = {}) {
           { code: 'CONFLICT' }
         );
       }
+      invalidateSessionFileMeta(target.filePath);
       const writtenContent = writeRes?.merged ? writeRes.content : result.content;
 
       if (Array.isArray(data.comments) && data.comments.length > 0) {
@@ -878,6 +888,23 @@ function createWorkspaceService(getRootDir, options = {}) {
         version: target.version,
         operation,
       });
+
+      if (
+        caps.typeId === 'project-memory' &&
+        options?.fromSaveMemory !== true &&
+        options?.skipDirtyBump !== true
+      ) {
+        try {
+          await incrementMemoryDirty(
+            root,
+            database,
+            extractRoleFromCategory(categoryKey(category)),
+            1
+          );
+        } catch {
+          // non-fatal dirty counter bump
+        }
+      }
 
       const located =
         operation === 'delete'
@@ -970,6 +997,7 @@ function createWorkspaceService(getRootDir, options = {}) {
           { code: 'CONFLICT' }
         );
       }
+      invalidateSessionFileMeta(target.filePath);
 
       notify({
         kind: 'source',
@@ -1057,6 +1085,7 @@ function createWorkspaceService(getRootDir, options = {}) {
 
       assertNotTimedOut();
       await files.writeMarkdownContent(root, target.filePath, content);
+      invalidateSessionFileMeta(target.filePath);
 
       notify({
         kind: 'source',
@@ -1112,6 +1141,7 @@ function createWorkspaceService(getRootDir, options = {}) {
           await validateEmptyCategory();
           assertNotTimedOut();
           await files.deleteDirectory(root, folder);
+          invalidateSessionFileMeta(folder);
           notify({
             kind: 'delete',
             category: categoryName,
@@ -1185,6 +1215,7 @@ function createWorkspaceService(getRootDir, options = {}) {
         await validateDocumentFolder();
         assertNotTimedOut();
         await files.deleteDirectory(root, folder);
+        invalidateSessionFileMeta(folder);
         notify({
           kind: 'delete',
           category: categoryName,
@@ -1299,6 +1330,7 @@ function createWorkspaceService(getRootDir, options = {}) {
     'getContextBrief',
     'auditMemory',
     'getCheckpoint',
+    'searchSessions',
   ]) {
     const original = service[name];
     service[name] = (...args) =>
@@ -1309,6 +1341,7 @@ function createWorkspaceService(getRootDir, options = {}) {
     'createFile',
     'createDirectory',
     'saveMemory',
+    'consolidateMemory',
     'saveCheckpoint',
     'archiveSession',
     'saveAsset',

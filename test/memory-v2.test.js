@@ -555,6 +555,132 @@ test('证据来源 source 锚定与 audit_memory 失效路径检测', async (t) 
   assert.ok(audit.sourceMissing[0].missingPaths[0].includes('deleted-driver.c'));
 });
 
+test('audit_memory 如实校验本地绝对路径与独立 codeRoot 相对路径（在就在，不在才报缺失）', async (t) => {
+  const ctx = await createContext();
+  const externalRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-ext-code-'));
+  const otherDriveLike = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-other-notes-'));
+  t.after(() => {
+    ctx.cleanup();
+    fs.rmSync(externalRepo, { recursive: true, force: true });
+    fs.rmSync(otherDriveLike, { recursive: true, force: true });
+  });
+
+  const cjkCpp = path.join(externalRepo, '外部资料', 'cann', 'reduce_sum_apt.cpp');
+  const cjkSvg = path.join(externalRepo, '总结文档', '调优', 'Profile读图', 'figures', 'profile-time-fields.svg');
+  const otherNote = path.join(otherDriveLike, '自有资料', '笔记', 'Profile使用笔记.md');
+  const missingAbs = path.join(externalRepo, '总结文档', '已删除.md');
+  fs.mkdirSync(path.dirname(cjkCpp), { recursive: true });
+  fs.mkdirSync(path.dirname(cjkSvg), { recursive: true });
+  fs.mkdirSync(path.dirname(otherNote), { recursive: true });
+  fs.writeFileSync(cjkCpp, '// ok\n', 'utf8');
+  fs.writeFileSync(cjkSvg, '<svg></svg>', 'utf8');
+  fs.writeFileSync(otherNote, '# note\n', 'utf8');
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'ascend',
+    source: `\`${cjkCpp}\`, ${cjkSvg}, ${otherNote}`,
+    title: '中文外部资料与跨库笔记证据',
+    content: '存在即通过，无论是否在 Sunset 文档库内。',
+    tags: 'ascend,profile',
+  });
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'fact',
+    scope: 'ascend',
+    source: '外部资料/cann/reduce_sum_apt.cpp',
+    title: '相对 codeRoot 的源码证据',
+    content: '传入 codeRoot 后应正确解析相对路径。',
+    tags: 'ascend,rel',
+  });
+
+  await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'pitfall',
+    scope: 'ascend',
+    source: missingAbs,
+    title: '真实缺失的文件',
+    content: '磁盘不存在时应如实报入 sourceMissing。',
+    tags: 'ascend,missing',
+  });
+
+  // 不传 codeRoot：存在的绝对路径全部通过；仅真实缺失文件与未提供 codeRoot 的相对路径报缺失
+  const { data: withoutCodeRoot } = await ctx.call('audit_memory', {});
+  assert.equal(withoutCodeRoot.workspaceRoot, path.resolve(ctx.root));
+  assert.equal(withoutCodeRoot.summary.sourceMissingCount, 2);
+  assert.equal(
+    withoutCodeRoot.sourceMissing.some((item) => item.title === '中文外部资料与跨库笔记证据'),
+    false
+  );
+
+  // 传入独立 codeRoot：相对路径也解析通过，仅剩下真正不存在的 已删除.md
+  const { data: withCodeRoot } = await ctx.call('audit_memory', {
+    codeRoot: externalRepo,
+  });
+  assert.equal(withCodeRoot.ignoredCodeRoot, undefined);
+  assert.ok(withCodeRoot.checkedRoots.includes(path.resolve(externalRepo)));
+  assert.equal(withCodeRoot.summary.sourceMissingCount, 1);
+  assert.equal(withCodeRoot.sourceMissing[0].title, '真实缺失的文件');
+
+  // 拒绝磁盘根目录、盘符相对路径、UNC 与非目录路径作为 codeRoot
+  const fsRoot = path.parse(externalRepo).root;
+  for (const invalidRoot of [fsRoot, 'C:', '\\\\server\\share', cjkCpp]) {
+    const { data: badCodeRoot } = await ctx.call('audit_memory', {
+      codeRoot: invalidRoot,
+    });
+    assert.equal(badCodeRoot.ignoredCodeRoot, invalidRoot);
+    assert.ok(Array.isArray(badCodeRoot.warnings) && badCodeRoot.warnings.length > 0);
+  }
+
+  // extractSourceFilePaths 边界回归：Markdown 链接（含括号）、:10-20、句尾句号、中文分隔符、Makefile 与非路径过滤
+  const { extractSourceFilePaths } = require('../src/main/memory-engine');
+  const parsedRefs = extractSourceFilePaths(
+    '[文档](src/main/index.js)、`src/a.js`:10-20；[sdk](C:\\Program Files (x86)\\foo.md)。, `docs/My Notes/spec.md`, Makefile, 2026/12/29, CPU/GPU/NPU, 前端/后端, http/https, read/write, file:///D:/tmp.md'
+  );
+  assert.deepEqual(
+    parsedRefs.map((r) => r.cleaned),
+    ['src/main/index.js', 'src/a.js', 'C:\\Program Files (x86)\\foo.md', 'docs/My Notes/spec.md', 'Makefile']
+  );
+
+  // consolidate_memory 护栏回归：merged.pinned 传字符串 "false" 不得绕过 PINNED_PROTECTED
+  const { data: pinnedSaved } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'guard',
+    title: '核心置顶规范 A',
+    content: '不可取消置顶的关键架构约束 A。',
+    tags: 'guard,pin',
+    pinned: true,
+  });
+  const { data: normalSaved } = await ctx.call('save_memory', {
+    role: 'DEV',
+    type: 'decision',
+    scope: 'guard',
+    title: '普通规范 B',
+    content: '配套普通约束 B。',
+    tags: 'guard,normal',
+  });
+  const { data: blockedMerge } = await ctx.call('consolidate_memory', {
+    operations: [
+      {
+        action: 'merge',
+        targetIds: [pinnedSaved.entry.id, normalSaved.entry.id],
+        merged: {
+          title: '合并后规范',
+          content: '试图用字符串 false 绕过置顶保护。',
+          pinned: 'false',
+        },
+      },
+    ],
+    dryRun: true,
+    allowPinned: false,
+  });
+  assert.equal(blockedMerge.status, 'blocked_by_guardrail');
+  assert.ok(blockedMerge.violations.some((v) => v.code === 'PINNED_PROTECTED'));
+});
+
 test('本地语义概念向量 + RRF 混合检索：零字面重叠同义词召回与自定义词表', async (t) => {
   const ctx = await createContext();
   t.after(() => ctx.cleanup());
@@ -905,4 +1031,204 @@ test('审阅回归：checkpoint 参数校验、save_memory tags 数组与 supers
     (entry) => entry.id === replacementMem.entry.id
   );
   assert.equal(afterTarget.hitCount, baselineHits + 1);
+});
+
+test('会话级文件化 Checkpoint：落盘至 13_会话历史/<sessionId>/checkpoint/checkpoint.md 并按会话严格隔离', async (t) => {
+  const ctx = await createContext();
+  t.after(() => ctx.cleanup());
+
+  // 1. 先归档两条会话 transcript，并分别写入各自同名 taskKey 的 checkpoint
+  await ctx.workspace.archiveSession({
+    sessionId: 'sess-alpha',
+    document: 'transcript',
+    mode: 'replace',
+    format: 'jsonl',
+    content: JSON.stringify({ step_index: 0, role: 'user', content: 'alpha task' }),
+  });
+  await ctx.workspace.archiveSession({
+    sessionId: 'sess-alpha',
+    document: 'transcript_full',
+    mode: 'replace',
+    format: 'jsonl',
+    content: JSON.stringify({ step_index: 0, role: 'user', content: 'alpha task' }),
+  });
+
+  const { data: savedA } = await ctx.call('save_checkpoint', {
+    sessionId: 'sess-alpha',
+    role: 'DEV',
+    taskKey: 'auto-compaction',
+    goal: '修复登录鉴权超时',
+    completed: '- 已定位刷新锁竞争\n- 已补充单测',
+    currentState: '等待回归测试',
+    nextSteps: '1. 运行 E2E\n2. 合并提交',
+    openFiles: 'src/auth/token.ts',
+    archiveRef: '13_会话历史/sess-alpha/transcript',
+  });
+  assert.equal(savedA.status, 'saved');
+  assert.equal(savedA.sessionId, 'sess-alpha');
+  assert.equal(savedA.category, '13_会话历史/sess-alpha');
+  assert.equal(savedA.document, 'checkpoint');
+
+  const { data: savedB } = await ctx.call('save_checkpoint', {
+    sessionId: 'sess-beta',
+    role: 'DEV',
+    taskKey: 'auto-compaction',
+    goal: '重构压测脚本',
+    currentState: '已拆分并发参数',
+  });
+  assert.equal(savedB.status, 'saved');
+  assert.equal(savedB.sessionId, 'sess-beta');
+
+  // 2. 验证物理文件与 transcript / transcript_full 并列，且可通过 read_source 与文件树读取
+  const cpFileA = path.join(ctx.root, '13_会话历史', 'sess-alpha', 'checkpoint', 'checkpoint.md');
+  const cpFileB = path.join(ctx.root, '13_会话历史', 'sess-beta', 'checkpoint', 'checkpoint.md');
+  assert.equal(fs.existsSync(cpFileA), true);
+  assert.equal(fs.existsSync(cpFileB), true);
+
+  const view = await ctx.workspace.getFileView();
+  const historyNode = view.tree.find((n) => n.name === '13_会话历史');
+  const alphaNode = historyNode.children.find((n) => n.name === 'sess-alpha');
+  assert.deepEqual(
+    alphaNode.children.map((c) => c.name).sort(),
+    ['checkpoint', 'transcript', 'transcript_full']
+  );
+
+  const readCp = await ctx.workspace.readSource('13_会话历史/sess-alpha', 'checkpoint');
+  assert.match(readCp.content, /修复登录鉴权超时/);
+  assert.match(readCp.content, /### 已完成/);
+  assert.match(readCp.content, /已定位刷新锁竞争/);
+
+  // 3. 验证按 sessionId 严格隔离：同 role + taskKey 互不覆盖，get_checkpoint / get_context_brief 互不串台
+  const { data: gotA } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-alpha',
+    role: 'DEV',
+  });
+  const { data: gotB } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-beta',
+    role: 'DEV',
+  });
+  assert.equal(gotA.checkpoint.goal, '修复登录鉴权超时');
+  assert.equal(gotA.checkpoint.completed, '- 已定位刷新锁竞争\n- 已补充单测');
+  assert.equal(gotB.checkpoint.goal, '重构压测脚本');
+
+  const { data: briefA } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    sessionId: 'sess-alpha',
+  });
+  assert.equal(briefA.checkpoint.goal, '修复登录鉴权超时');
+
+  const { data: briefFresh } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    sessionId: 'sess-brand-new',
+  });
+  assert.equal(briefFresh.checkpoint, null);
+
+  const { data: briefNoCp } = await ctx.call('get_context_brief', {
+    role: 'DEV',
+    includeCheckpoint: false,
+  });
+  assert.equal(briefNoCp.checkpoint, null);
+
+  // 4. clear=true 仅清除指定会话并自动回收空 checkpoint 目录，不影响同会话 transcript 与其他会话 checkpoint
+  const { data: clearedA } = await ctx.call('save_checkpoint', {
+    sessionId: 'sess-alpha',
+    role: 'DEV',
+    taskKey: 'auto-compaction',
+    clear: true,
+  });
+  assert.equal(clearedA.status, 'cleared');
+  assert.equal(fs.existsSync(cpFileA), false);
+  assert.equal(
+    fs.existsSync(path.join(ctx.root, '13_会话历史', 'sess-alpha', 'transcript', 'transcript.jsonl')),
+    true
+  );
+  assert.equal(fs.existsSync(cpFileB), true);
+
+  // 5. 复审回归：正文含 # / ## / ### 目标 / 未闭合代码围栏、taskKey 含换行、Windows 保留名、同秒排序与 clear+archiveRef 精准删除
+  await ctx.call('save_checkpoint', {
+    sessionId: 'sess-roundtrip',
+    role: 'DEV',
+    taskKey: 't1\nextra',
+    goal: '# 主目标\n说明',
+    completed: '## 阶段一\n- done\n```js\nconst unclosed = 1;',
+    currentState: '### 目标\n不是新章节',
+    nextSteps: '继续执行',
+    archiveRef: '13_会话历史/sess-roundtrip/transcript',
+  });
+  const { data: rtList } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-roundtrip',
+    all: true,
+  });
+  assert.equal(rtList.total, 1);
+  assert.equal(rtList.checkpoints[0].taskKey, 't1 extra');
+  assert.equal(rtList.checkpoints[0].goal, '# 主目标\n说明');
+  assert.equal(rtList.checkpoints[0].currentState, '### 目标\n不是新章节');
+  assert.equal(rtList.checkpoints[0].nextSteps, '继续执行');
+  assert.equal(rtList.checkpoints[0].archiveRef, '13_会话历史/sess-roundtrip/transcript');
+
+  // 同秒内连写 t1、t2，最新写入的 t2 必须排第一
+  await ctx.call('save_checkpoint', {
+    sessionId: 'sess-tie',
+    role: 'DEV',
+    taskKey: 'first',
+    goal: 'G1',
+  });
+  await ctx.call('save_checkpoint', {
+    sessionId: 'sess-tie',
+    role: 'DEV',
+    taskKey: 'second',
+    goal: 'G2',
+  });
+  const { data: tieLatest } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-tie',
+    role: 'DEV',
+  });
+  assert.equal(tieLatest.checkpoint.taskKey, 'second');
+
+  // Windows 保留名 sessionId 被拒绝；非字符串 sessionId 被拒绝
+  const badReserved = await ctx.service.dispatch({
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'save_checkpoint', arguments: { sessionId: 'CON', goal: 'x' } },
+  });
+  assert.equal(badReserved.result.isError, true);
+
+  const badTypeGet = await ctx.service.dispatch({
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'get_checkpoint', arguments: { sessionId: 123 } },
+  });
+  assert.equal(badTypeGet.result.isError, true);
+
+  // clear=true 仅传 archiveRef 时必须只删除该会话，不得误删其他会话
+  await ctx.call('save_checkpoint', {
+    sessionId: 'sess-keep',
+    role: 'DEV',
+    taskKey: 'shared-task',
+    goal: '保留我',
+  });
+  await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 'shared-task',
+    archiveRef: '13_会话历史/sess-drop/transcript',
+    goal: '删除我',
+  });
+  await ctx.call('save_checkpoint', {
+    role: 'DEV',
+    taskKey: 'shared-task',
+    archiveRef: '13_会话历史/sess-drop/transcript',
+    clear: true,
+  });
+  const { data: keepAfter } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-keep',
+    role: 'DEV',
+    taskKey: 'shared-task',
+  });
+  const { data: dropAfter } = await ctx.call('get_checkpoint', {
+    sessionId: 'sess-drop',
+    role: 'DEV',
+    taskKey: 'shared-task',
+  });
+  assert.equal(keepAfter.checkpoint.goal, '保留我');
+  assert.equal(dropAfter.checkpoint, null);
 });

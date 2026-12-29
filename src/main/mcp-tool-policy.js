@@ -71,6 +71,7 @@ const MEMORY_MCP_TOOLS = [
   'save_checkpoint',
   'get_checkpoint',
   'audit_memory',
+  'consolidate_memory',
   'create_file',
   'create_directory',
   'read_source',
@@ -115,6 +116,7 @@ const SESSION_ARCHIVE_MCP_TOOLS = [
   ...SPECIFICATION_MCP_TOOLS,
   'get_status',
   'archive_session',
+  'search_sessions',
 ];
 
 module.exports = {
