@@ -118,8 +118,11 @@ const nodes = {
       {
         tag: 'ol',
         getAttrs(dom) {
+          const raw = dom.getAttribute('start');
+          if (raw === null || raw.trim() === '') return { order: 1 };
+          const parsed = Number(raw);
           return {
-            order: dom.hasAttribute('start') ? Number(dom.getAttribute('start')) : 1,
+            order: Number.isInteger(parsed) && parsed >= 0 ? parsed : 1,
           };
         },
       },

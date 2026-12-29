@@ -287,7 +287,7 @@ function handleShiftTab(state, dispatch, view) {
 
 export function createKeymapPlugins({ onSave } = {}) {
   const enterCommand = chainCommands(
-    splitListItem(editorSchema.nodes.task_item),
+    splitListItem(editorSchema.nodes.task_item, { checked: false }),
     splitListItem(editorSchema.nodes.list_item),
     baseKeymap['Enter'],
   );

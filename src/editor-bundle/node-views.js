@@ -1,11 +1,44 @@
 import { defaultKeymap, indentWithTab } from '@codemirror/commands';
-import { Compartment, EditorState as CMState } from '@codemirror/state';
-import { EditorView as CMView, keymap as cmKeymap, lineNumbers } from '@codemirror/view';
+import { Compartment, EditorState as CMState, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, EditorView as CMView, keymap as cmKeymap, lineNumbers } from '@codemirror/view';
 import katex from 'katex';
 import { redo as pmRedo, undo as pmUndo } from 'prosemirror-history';
 import { Selection, TextSelection } from 'prosemirror-state';
 import { loadLanguageSupport, sunsetSyntaxHighlighting } from './highlight.js';
 import { editorSchema } from './schema.js';
+
+const setCodeSearchHighlightsEffect = StateEffect.define();
+
+const codeSearchHighlightField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    decos = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setCodeSearchHighlightsEffect)) {
+        const ranges = effect.value || [];
+        if (ranges.length === 0) return Decoration.none;
+        const docLen = tr.state.doc.length;
+        const marks = [];
+        for (const r of ranges) {
+          const from = Math.max(0, Math.min(r.start, docLen));
+          const to = Math.max(from, Math.min(r.end, docLen));
+          if (to > from) {
+            marks.push(
+              Decoration.mark({
+                class: r.isCurrent ? 'search-hit search-hit-current' : 'search-hit',
+              }).range(from, to),
+            );
+          }
+        }
+        return Decoration.set(marks, true);
+      }
+    }
+    return decos;
+  },
+  provide: (field) => CMView.decorations.from(field),
+});
 
 let mermaidCounter = 0;
 
@@ -155,6 +188,7 @@ export class CodeBlockNodeView {
         extensions: [
           lineNumbers(),
           sunsetSyntaxHighlighting,
+          codeSearchHighlightField,
           this.langCompartment.of([]),
           this.wrapCompartment.of(wrapExt),
           cmKeymap.of([
@@ -188,6 +222,12 @@ export class CodeBlockNodeView {
   setWrapCode(enabled) {
     this.cm.dispatch({
       effects: this.wrapCompartment.reconfigure(enabled ? CMView.lineWrapping : []),
+    });
+  }
+
+  setSearchHighlights(ranges) {
+    this.cm.dispatch({
+      effects: setCodeSearchHighlightsEffect.of(ranges || []),
     });
   }
 

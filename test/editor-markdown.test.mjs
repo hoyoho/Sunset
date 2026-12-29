@@ -774,3 +774,77 @@ test('WYSIWYG 混排列表内嵌套任务列表与标题内换行往返不损坏
     assert.equal(fired, false, `含尾部文本的段落不应触发整段替换: ${raw.trim()}`);
   }
 });
+
+test('二轮深挖回归：CJK 强调不注入伪空格、字面 $ 与 <br> 转义、代码块尾空行、表格管道与链接往返', () => {
+  // 1. CJK + ** + 中文引号往返不得注入多余 ASCII 空格
+  const cjkInput = '这是**「重要」**内容，以及~~「旧版」~~文本。\n';
+  const cjkOut = serializeDocToMarkdown(parseMarkdownToDoc(cjkInput));
+  assert.equal(cjkOut.trim(), '这是**「重要」**内容，以及~~「旧版」~~文本。');
+
+  // 2. 字面量 \$x + y\$ 与 \<br\> 往返后仍为纯文本节点（不变成公式或硬换行）
+  const literalInput = '价格是 \\$100 和 \\$200，以及字面量 \\<br\\> 标签。\n';
+  const literalDoc1 = parseMarkdownToDoc(literalInput);
+  const literalOut = serializeDocToMarkdown(literalDoc1);
+  const literalDoc2 = parseMarkdownToDoc(literalOut);
+  assert.equal(literalDoc2.textContent, literalDoc1.textContent);
+  let hasMathOrBreak = false;
+  literalDoc2.descendants((node) => {
+    if (node.type.name === 'math_inline' || node.type.name === 'hard_break') {
+      hasMathOrBreak = true;
+    }
+  });
+  assert.equal(hasMathOrBreak, false);
+
+  // 3. code_block 与 math_block 保留尾部空行
+  const codeWithTrailingBlank = '```js\nconst a = 1;\n\n```\n';
+  const codeDoc1 = parseMarkdownToDoc(codeWithTrailingBlank);
+  const codeOut = serializeDocToMarkdown(codeDoc1);
+  const codeDoc2 = parseMarkdownToDoc(codeOut);
+  assert.equal(codeDoc2.firstChild.textContent, codeDoc1.firstChild.textContent);
+  assert.equal(codeDoc2.firstChild.textContent.endsWith('\n'), true);
+
+  // 4. 表格单元格内公式与代码中的管道符往返不拆列
+  const tablePipeInput = [
+    '| 表达式 | 代码 |',
+    '| --- | --- |',
+    '| $\\|x\\|$ | `a\\|b` |',
+    '',
+  ].join('\n');
+  const tblDoc1 = parseMarkdownToDoc(tablePipeInput);
+  const tblOut = serializeDocToMarkdown(tblDoc1);
+  const tblDoc2 = parseMarkdownToDoc(tblOut);
+  assert.equal(tblDoc2.firstChild.type.name, 'table');
+  const rowCells = tblDoc2.firstChild.child(1);
+  assert.equal(rowCells.childCount, 2);
+  assert.match(rowCells.child(1).textContent, /a\|b/);
+
+  // 5. 含空格与括号的链接 href 以及含引号的 title 往返完整
+  const linkInput = '[文档](<https://example.com/a b(1).md> "带\\"引号\\"标题")\n';
+  const linkDoc1 = parseMarkdownToDoc(linkInput);
+  const linkOut = serializeDocToMarkdown(linkDoc1);
+  const linkDoc2 = parseMarkdownToDoc(linkOut);
+  let linkMark = null;
+  linkDoc2.descendants((node) => {
+    for (const m of node.marks) {
+      if (m.type.name === 'link') linkMark = m;
+    }
+  });
+  assert.ok(linkMark);
+  assert.equal(linkMark.attrs.href, 'https://example.com/a%20b(1).md');
+  assert.equal(linkMark.attrs.title, '带"引号"标题');
+
+  // 6. 行首 Markdown 标记转义（\# / \- / \+ / 1\. / \>）往返必须保持为段落，不得退化为标题/列表/引用
+  for (const escapedBlockStart of [
+    '\\# not a heading\n',
+    '\\- not a list\n',
+    '\\+ not a list\n',
+    '1\\. not ordered\n',
+    '\\> not quote\n',
+  ]) {
+    const d1 = parseMarkdownToDoc(escapedBlockStart);
+    const out = serializeDocToMarkdown(d1);
+    const d2 = parseMarkdownToDoc(out);
+    assert.equal(d2.firstChild.type.name, 'paragraph', `行首转义回归: ${escapedBlockStart.trim()} -> ${out.trim()}`);
+    assert.equal(d2.firstChild.textContent, d1.firstChild.textContent);
+  }
+});

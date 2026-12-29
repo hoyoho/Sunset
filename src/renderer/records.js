@@ -14,6 +14,7 @@
   let pendingMemory = null;
   let recordInputs = new Map();
   let submitting = false;
+  let dialogSeq = 0;
 
   function hideMenu() {
     treeContextMenuEl.hidden = true;
@@ -233,14 +234,16 @@
           detail: '删除后不可恢复。',
           okLabel: '删除',
         });
-        if (!confirmed) return;
+        if (!confirmed || deps.getRootDirectory() !== root) return;
         if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) return;
+        if (deps.getRootDirectory() !== root) return;
         try {
           await window.sunset.memoryDelete(
             root,
             snapshot.filePath,
             entry.id
           );
+          if (deps.getRootDirectory() !== root) return;
           deps.showToast('已删除记忆条目');
           await reloadNode(node);
         } catch (error) {
@@ -263,6 +266,7 @@
   }
 
   function closeDialog() {
+    dialogSeq += 1;
     window.SunsetDialogs.close(recordModalEl);
     recordFormEl.replaceChildren();
     recordInputs = new Map();
@@ -353,14 +357,18 @@
 
     const schema = forms[action.form];
     if (!schema) return;
+    const seq = ++dialogSeq;
 
     let resolved;
     try {
       resolved = await targetOf(node);
     } catch (error) {
-      deps.showToast(`读取目录失败：${deps.errorText(error)}`);
+      if (seq === dialogSeq && deps.getRootDirectory() === root) {
+        deps.showToast(`读取目录失败：${deps.errorText(error)}`);
+      }
       return;
     }
+    if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
 
     if (!resolved) {
       deps.showToast('该目录下没有记录文档，请先创建文档');
@@ -373,9 +381,11 @@
     } catch {
       caps = null;
     }
+    if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
 
     pendingMode = 'record';
     pendingRecord = {
+      root,
       node: resolved.node,
       schema,
       target: resolved.target,
@@ -396,6 +406,7 @@
       deps.showToast('请先打开目录');
       return;
     }
+    const seq = ++dialogSeq;
 
     let caps = null;
     try {
@@ -403,6 +414,7 @@
     } catch {
       caps = null;
     }
+    if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
 
     const schema = caps?.forms?.['memory-entry'];
     if (!schema) return;
@@ -411,9 +423,12 @@
     try {
       resolved = await targetOf(node);
     } catch (error) {
-      deps.showToast(`读取目录失败：${deps.errorText(error)}`);
+      if (seq === dialogSeq && deps.getRootDirectory() === root) {
+        deps.showToast(`读取目录失败：${deps.errorText(error)}`);
+      }
       return;
     }
+    if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
 
     if (!resolved) {
       deps.showToast('该目录下没有记忆文档，请先创建文档');
@@ -423,6 +438,7 @@
     pendingMode = 'memory';
     pendingRecord = null;
     pendingMemory = {
+      root,
       node: resolved.node,
       schema,
       target: resolved.target,
@@ -450,8 +466,9 @@
   async function submitRecord() {
     if (submitting || !pendingRecord) return;
 
-    const root = deps.getRootDirectory();
-    const { node, schema, target, typeId, label } = pendingRecord;
+    const seq = dialogSeq;
+    const { root, node, schema, target, typeId, label } = pendingRecord;
+    if (!root || deps.getRootDirectory() !== root) return;
     const values = collectValues(schema);
     if (!values) return;
 
@@ -463,7 +480,10 @@
       if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) {
         return;
       }
+      if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
+
       const state = await window.sunset.getDocumentState(root, node.path);
+      if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
       if ((state.status || 'baseline') !== 'editable') {
         throw new Error('当前状态不可编辑，请先切换为编辑状态');
       }
@@ -474,8 +494,9 @@
         typeId,
         values
       );
+      if (deps.getRootDirectory() !== root) return;
 
-      closeDialog();
+      if (seq === dialogSeq) closeDialog();
       deps.showToast(
         entry?.id
           ? `已${label} ${entry.id}`
@@ -483,18 +504,25 @@
       );
       await reloadNode(node);
     } catch (error) {
-      showError(deps.errorText(error));
+      if (seq === dialogSeq && !recordModalEl.hidden) {
+        showError(deps.errorText(error));
+      } else if (deps.getRootDirectory() === root) {
+        deps.showToast(`新增记录失败：${deps.errorText(error)}`);
+      }
     } finally {
-      submitting = false;
-      recordSubmitEl.disabled = false;
+      if (seq === dialogSeq) {
+        submitting = false;
+        recordSubmitEl.disabled = false;
+      }
     }
   }
 
   async function submitMemory() {
     if (submitting || !pendingMemory) return;
 
-    const root = deps.getRootDirectory();
-    const { node, schema, target } = pendingMemory;
+    const seq = dialogSeq;
+    const { root, node, schema, target } = pendingMemory;
+    if (!root || deps.getRootDirectory() !== root) return;
     const values = collectValues(schema);
     if (!values) return;
 
@@ -506,16 +534,25 @@
       if (deps.confirmLeaveEditing && !(await deps.confirmLeaveEditing())) {
         return;
       }
-      await window.sunset.memoryAdd(root, target.filePath, values);
+      if (seq !== dialogSeq || deps.getRootDirectory() !== root) return;
 
-      closeDialog();
+      await window.sunset.memoryAdd(root, target.filePath, values);
+      if (deps.getRootDirectory() !== root) return;
+
+      if (seq === dialogSeq) closeDialog();
       deps.showToast('已增加记忆条目');
       await reloadNode(node);
     } catch (error) {
-      showError(deps.errorText(error));
+      if (seq === dialogSeq && !recordModalEl.hidden) {
+        showError(deps.errorText(error));
+      } else if (deps.getRootDirectory() === root) {
+        deps.showToast(`新增记忆失败：${deps.errorText(error)}`);
+      }
     } finally {
-      submitting = false;
-      recordSubmitEl.disabled = false;
+      if (seq === dialogSeq) {
+        submitting = false;
+        recordSubmitEl.disabled = false;
+      }
     }
   }
 

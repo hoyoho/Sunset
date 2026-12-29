@@ -2,11 +2,11 @@ const CJK_CHAR_RE =
   /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u{20000}-\u{2FA1F}]/u;
 const UNICODE_PUNCT_RE = /[\p{P}\p{S}]/u;
 
-function isCjkChar(ch) {
+export function isCjkChar(ch) {
   return Boolean(ch && CJK_CHAR_RE.test(ch));
 }
 
-function isPunctChar(ch) {
+export function isPunctChar(ch) {
   return Boolean(ch && UNICODE_PUNCT_RE.test(ch));
 }
 
@@ -20,13 +20,13 @@ function countLeadingChar(str, index, code) {
   return len;
 }
 
-function firstCharAfter(str, index) {
+export function firstCharAfter(str, index) {
   if (index >= str.length) return '';
   const cp = str.codePointAt(index);
   return cp === undefined ? '' : String.fromCodePoint(cp);
 }
 
-function lastCharBefore(str, index) {
+export function lastCharBefore(str, index) {
   if (index <= 0) return '';
   const unit = str.charCodeAt(index - 1);
   if (unit >= 0xdc00 && unit <= 0xdfff && index >= 2) {

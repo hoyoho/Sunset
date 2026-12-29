@@ -73,14 +73,19 @@
     }
   }
 
+  let loadingMcp = false;
+  let saveSeq = 0;
+
   async function open() {
     const seq = ++openSeq;
+    loadingMcp = true;
     mcpErrorEl.hidden = true;
     mcpErrorEl.textContent = '';
     mcpStatusEl.textContent = '正在读取服务状态…';
     mcpIpEl.replaceChildren();
     mcpPortEl.value = '';
     mcpEnabledEl.checked = false;
+    mcpSaveEl.disabled = true;
     persistedToken = '';
     persistedSettings = null;
     currentToken = '';
@@ -123,11 +128,15 @@
         enabled: status.enabled !== false,
       };
       currentToken = persistedToken;
+      loadingMcp = false;
+      mcpSaveEl.disabled = savingMcp;
       updateMcpEnabledText();
       syncTokenField();
       renderStatus(status);
     } catch (error) {
       if (seq !== openSeq || mcpModalEl.hidden) return;
+      loadingMcp = false;
+      mcpSaveEl.disabled = savingMcp;
       mcpStatusEl.textContent = '读取服务状态失败';
       showMcpError(deps.errorText(error));
     }
@@ -138,8 +147,9 @@
   }
 
   async function save(options = {}) {
-    if (savingMcp) return;
+    if (savingMcp || loadingMcp) return;
     const seq = openSeq;
+    const mySaveSeq = ++saveSeq;
 
     const usePersisted = options.usePersistedTarget && persistedSettings;
     const ip = usePersisted ? persistedSettings.ip : mcpIpEl.value.trim();
@@ -228,9 +238,13 @@
       if (seq !== openSeq || mcpModalEl.hidden) return;
       showMcpError(deps.errorText(error));
     } finally {
-      savingMcp = false;
-      mcpSaveEl.disabled = false;
-      syncTokenField();
+      if (mySaveSeq === saveSeq) {
+        savingMcp = false;
+      }
+      if (!mcpModalEl.hidden && !loadingMcp) {
+        mcpSaveEl.disabled = savingMcp;
+        syncTokenField();
+      }
     }
   }
 

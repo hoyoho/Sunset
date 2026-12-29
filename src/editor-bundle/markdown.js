@@ -2,10 +2,62 @@ import MarkdownIt from 'markdown-it';
 import {
   MarkdownParser,
   MarkdownSerializer,
+  MarkdownSerializerState,
   defaultMarkdownSerializer,
 } from 'prosemirror-markdown';
 import { editorSchema } from './schema.js';
-import { cjkFriendlyEmphasisPlugin } from './cjk-emphasis.js';
+import {
+  cjkFriendlyEmphasisPlugin,
+  isCjkChar,
+  isPunctChar,
+  firstCharAfter,
+  lastCharBefore,
+} from './cjk-emphasis.js';
+
+if (
+  MarkdownSerializerState?.prototype?.endInline &&
+  !MarkdownSerializerState.prototype.__sunsetCjkEndInlinePatched
+) {
+  const origEndInline = MarkdownSerializerState.prototype.endInline;
+  MarkdownSerializerState.prototype.__sunsetCjkEndInlinePatched = true;
+  MarkdownSerializerState.prototype.endInline = function endInlineCjk() {
+    const inline = this.inlineContext;
+    if (inline && Array.isArray(inline.markup) && inline.markup.length > 0) {
+      const text = inline.text;
+      const markup = inline.markup;
+      for (let i = 0; i < markup.length; ) {
+        const startIdx = i;
+        const first = markup[i++];
+        if (!first.expel) continue;
+        let from = first.from;
+        let to = first.to;
+        const open = first.open;
+        while (
+          i < markup.length &&
+          markup[i].from === to &&
+          markup[i].expel &&
+          markup[i].open === open
+        ) {
+          to = markup[i++].to;
+        }
+        const runText = text.slice(from, to);
+        if (!/^[*~]+$/.test(runText)) continue;
+        const chBefore = from > 0 ? lastCharBefore(text, from) : ' ';
+        const chAfter = to < text.length ? firstCharAfter(text, to) : ' ';
+        const spaceBefore = !chBefore || /\s/.test(chBefore);
+        const spaceAfter = !chAfter || /\s/.test(chAfter);
+        const cjkOpenSafe = open && !spaceAfter && isPunctChar(chAfter) && isCjkChar(chBefore);
+        const cjkCloseSafe = !open && !spaceBefore && isPunctChar(chBefore) && isCjkChar(chAfter);
+        if (cjkOpenSafe || cjkCloseSafe) {
+          for (let k = startIdx; k < i; k += 1) {
+            markup[k].expel = false;
+          }
+        }
+      }
+    }
+    return origEndInline.call(this);
+  };
+}
 
 function brTagPlugin(md) {
   md.inline.ruler.before('html_inline', 'br_tag', (state, silent) => {
@@ -398,8 +450,52 @@ const markdownParserWithBreaks = new MarkdownParser(
   },
 );
 
+function formatMarkdownHref(rawHref) {
+  const href = String(rawHref || '');
+  return /[\s()<>]/.test(href)
+    ? `<${href.replace(/[<>\\]/g, '\\$&')}>`
+    : href;
+}
+
+function formatMarkdownTitle(rawTitle) {
+  if (!rawTitle) return '';
+  const escapedTitle = String(rawTitle)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r\n|\r|\n/g, ' ');
+  return ` "${escapedTitle}"`;
+}
+
+function isPlainAutolink(mark, parent, index) {
+  if (mark.attrs.title || !/^\w+:/.test(String(mark.attrs.href || ''))) return false;
+  if (/[\s<>]/.test(String(mark.attrs.href || ''))) return false;
+  const content = parent.child(index);
+  if (
+    !content.isText ||
+    content.text !== mark.attrs.href ||
+    content.marks[content.marks.length - 1] !== mark
+  ) {
+    return false;
+  }
+  return index === parent.childCount - 1 || !mark.isInSet(parent.child(index + 1).marks);
+}
+
 const sharedMarks = {
   ...defaultMarkdownSerializer.marks,
+  link: {
+    open(state, mark, parent, index) {
+      state.inAutolink = isPlainAutolink(mark, parent, index);
+      return state.inAutolink ? '<' : '[';
+    },
+    close(state, mark) {
+      const inAutolink = state.inAutolink;
+      state.inAutolink = undefined;
+      return inAutolink
+        ? '>'
+        : `](${formatMarkdownHref(mark.attrs.href)}${formatMarkdownTitle(mark.attrs.title)})`;
+    },
+    mixable: true,
+  },
   strike: {
     open: '~~',
     close: '~~',
@@ -408,30 +504,38 @@ const sharedMarks = {
   },
 };
 
+function serializeTextNode(state, node) {
+  if (state.inAutolink) {
+    state.text(node.text, false);
+    return;
+  }
+  const startOfLine = Boolean(state.inlineContext?.start && !state.inlineContext?.text);
+  const escaped = state
+    .esc(node.text, startOfLine)
+    .replace(/\$/g, '\\$')
+    .replace(/<(?=(?:br)\s*\/?>)/gi, '\\<');
+  state.text(escaped, false);
+}
+
 function serializeImageNode(state, node) {
   const alt = state.esc(node.attrs.alt || '');
-  const rawSrc = String(node.attrs.src || '');
-  const src = /[\s()<>]/.test(rawSrc)
-    ? `<${rawSrc.replace(/[<>\\]/g, '\\$&')}>`
-    : rawSrc;
-  const rawTitle = node.attrs.title ? String(node.attrs.title) : '';
-  const escapedTitle = rawTitle
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r\n|\r|\n/g, ' ');
-  const title = rawTitle ? ` "${escapedTitle}"` : '';
+  const src = formatMarkdownHref(node.attrs.src || '');
+  const title = formatMarkdownTitle(node.attrs.title);
   state.text(`![${alt}](${src}${title})`, false);
 }
 
 function serializeMathInlineNode(state, node) {
-  const content = String(node.attrs.content ?? '').trim();
+  const content = String(node.attrs.content ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/(^|[^\\])((?:\\\\)*)\$/g, '$1$2\\$')
+    .trim();
   if (!content) return;
   state.text(`$${content}$`, false);
 }
 
 const tableCellSerializer = new MarkdownSerializer(
   {
-    text: defaultMarkdownSerializer.nodes.text,
+    text: serializeTextNode,
     paragraph(state, node) {
       state.renderInline(node, false);
     },
@@ -445,23 +549,7 @@ const tableCellSerializer = new MarkdownSerializer(
 );
 
 function escapeTablePipes(text) {
-  let out = '';
-  let backslashes = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '\\') {
-      backslashes += 1;
-      out += ch;
-      continue;
-    }
-    if (ch === '|' && backslashes % 2 === 0) {
-      out += '\\|';
-    } else {
-      out += ch;
-    }
-    backslashes = 0;
-  }
-  return out;
+  return String(text || '').replace(/\|/g, '\\|');
 }
 
 function serializeTableCellText(cell) {
@@ -477,6 +565,7 @@ function createSerializer(breaks = false) {
   return new MarkdownSerializer(
     {
       ...defaultMarkdownSerializer.nodes,
+      text: serializeTextNode,
       hard_break(state, node, parent, index) {
         for (let i = index + 1; i < parent.childCount; i++) {
           if (parent.child(i).type !== node.type) {
@@ -511,7 +600,7 @@ function createSerializer(breaks = false) {
         const fence = '`'.repeat(maxBackticks + 1);
         state.write(`${fence}${rawParams}\n`);
         state.text(text, false);
-        state.ensureNewLine();
+        if (text.length > 0) state.write('\n');
         state.write(fence);
         state.closeBlock(node);
       },
@@ -519,7 +608,7 @@ function createSerializer(breaks = false) {
         const body = String(node.attrs.content || '').replace(/^\s*\$\$\s*$/gm, '\\$\\$');
         state.write('$$\n');
         state.text(body, false);
-        state.ensureNewLine();
+        if (body.length > 0) state.write('\n');
         state.write('$$');
         state.closeBlock(node);
       },

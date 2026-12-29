@@ -29,6 +29,7 @@
 
   function close() {
     openSeq += 1;
+    busy = false;
     window.SunsetDialogs.close(modalEl);
     clearError();
   }
@@ -70,7 +71,7 @@
   async function open() {
     const seq = ++openSeq;
     busy = false;
-    testBtnEl.disabled = false;
+    testBtnEl.disabled = true;
     clearError();
     hasWorkspace = false;
     statusEl.textContent = '正在读取 Embedding 设置…';
@@ -98,10 +99,12 @@
       timeoutEl.value = String(settings.timeoutMs || 4000);
       updateEnabledText();
       renderStatus(settings);
-      saveBtnEl.disabled = !hasWorkspace;
+      saveBtnEl.disabled = busy || !hasWorkspace;
+      testBtnEl.disabled = busy;
     } catch (error) {
       if (seq !== openSeq || modalEl.hidden) return;
       statusEl.textContent = '读取设置失败';
+      testBtnEl.disabled = busy;
       showError(deps.errorText(error));
     }
 

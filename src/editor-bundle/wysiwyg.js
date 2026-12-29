@@ -358,8 +358,13 @@ export function createWysiwygEditor({
       return true;
     },
     dispatchTransaction(tr) {
+      const prevSearch = searchPluginKey.getState(view.state);
       const nextState = view.state.apply(tr);
       view.updateState(nextState);
+      const nextSearch = searchPluginKey.getState(nextState);
+      if (tr.docChanged || nextSearch !== prevSearch) {
+        syncCodeBlockSearchHighlights(nextState);
+      }
       if (tr.docChanged && !suppressChange) {
         const dirty = cleanDoc ? !nextState.doc.eq(cleanDoc) : true;
         onChange?.(dirty);
@@ -372,17 +377,78 @@ export function createWysiwygEditor({
     },
   });
 
+  function syncCodeBlockSearchHighlights(state) {
+    if (codeBlockViews.size === 0) return;
+    const searchState = searchPluginKey.getState(state);
+    const matches = searchState?.matches || [];
+    const activeIndex = searchState?.activeIndex ?? -1;
+    for (const cbView of codeBlockViews) {
+      if (typeof cbView.setSearchHighlights !== 'function') continue;
+      if (matches.length === 0) {
+        cbView.setSearchHighlights([]);
+        continue;
+      }
+      let pos;
+      try {
+        pos = cbView.getPos?.();
+      } catch {
+        pos = null;
+      }
+      if (typeof pos !== 'number') {
+        cbView.setSearchHighlights([]);
+        continue;
+      }
+      const contentStart = pos + 1;
+      const contentEnd = contentStart + (cbView.node?.content?.size || 0);
+      const localRanges = [];
+      for (let i = 0; i < matches.length; i += 1) {
+        const m = matches[i];
+        if (m.to <= contentStart || m.from >= contentEnd) continue;
+        localRanges.push({
+          start: Math.max(0, m.from - contentStart),
+          end: Math.min(contentEnd - contentStart, m.to - contentStart),
+          isCurrent: i === activeIndex,
+        });
+      }
+      cbView.setSearchHighlights(localRanges);
+    }
+  }
+
   {
     const fmt = computeFormatState(view.state);
     onFormatStateChange?.(fmt);
     onTableStateChange?.(fmt.inTable);
   }
 
-  function scrollPosIntoView(pos) {
+  const flashTimers = new WeakMap();
+
+  function scrollPosIntoView(pos, { flash = false } = {}) {
     try {
       const domAt = view.domAtPos(pos);
-      const el = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const rawEl = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
+      const blockEl =
+        rawEl?.closest?.('h1, h2, h3, h4, h5, h6, p, pre, blockquote, li, tr') || rawEl;
+      if (!blockEl) return;
+      const behavior =
+        typeof matchMedia === 'function' &&
+        matchMedia('(prefers-reduced-motion: reduce)').matches
+          ? 'instant'
+          : 'smooth';
+      blockEl.scrollIntoView({ behavior, block: 'center' });
+      if (flash) {
+        const prevTimer = flashTimers.get(blockEl);
+        if (prevTimer) clearTimeout(prevTimer);
+        blockEl.classList.remove('pm-focus-flash');
+        void blockEl.offsetWidth;
+        blockEl.classList.add('pm-focus-flash');
+        const nextTimer = setTimeout(() => {
+          blockEl.classList.remove('pm-focus-flash');
+          if (flashTimers.get(blockEl) === nextTimer) {
+            flashTimers.delete(blockEl);
+          }
+        }, 1200);
+        flashTimers.set(blockEl, nextTimer);
+      }
     } catch {
       // ignore out of range
     }
@@ -402,8 +468,11 @@ export function createWysiwygEditor({
       tr.setSelection(TextSelection.atStart(tr.doc));
       tr.setMeta('addToHistory', false);
       suppressChange = silent;
-      view.dispatch(tr);
-      suppressChange = false;
+      try {
+        view.dispatch(tr);
+      } finally {
+        suppressChange = false;
+      }
       if (silent) {
         cleanDoc = view.state.doc;
       }
@@ -426,8 +495,11 @@ export function createWysiwygEditor({
       tr.setSelection(TextSelection.atStart(tr.doc));
       tr.setMeta('addToHistory', false);
       suppressChange = true;
-      view.dispatch(tr);
-      suppressChange = false;
+      try {
+        view.dispatch(tr);
+      } finally {
+        suppressChange = false;
+      }
       if (wasClean && sourceMarkdown !== undefined) {
         cleanDoc = view.state.doc;
       }
@@ -543,29 +615,65 @@ export function createWysiwygEditor({
 
     focusLine(line, sourceText = '') {
       // Match heading by (level, text) and nth occurrence up to `line`, otherwise scroll proportionally
-      const lines = String(sourceText || '').split('\n');
+      const lines = String(sourceText || '').replace(/\r\n?/g, '\n').split('\n');
       const targetIndex = Math.max(0, Number(line) - 1);
       const targetLineText = (lines[targetIndex] || '').trim();
       const headingMatch = targetLineText.match(/^(#{1,6})\s+(.*)$/);
       if (headingMatch) {
         const targetLevel = headingMatch[1].length;
-        const headingText = headingMatch[2].replace(/\s+#+\s*$/, '').trim();
+        const rawHeadingText = headingMatch[2].replace(/\s+#+\s*$/, '').trim();
+        let plainHeadingText = rawHeadingText;
+        try {
+          const parsedHeading = parseMarkdownToDoc(targetLineText, { breaks: currentBreaks });
+          const text = parsedHeading.firstChild?.textContent?.trim();
+          if (text) plainHeadingText = text;
+        } catch {
+          // fallback to raw heading text
+        }
+        const matchesHeadingText = (candidate) =>
+          candidate === plainHeadingText || candidate === rawHeadingText;
+
         let nth = 0;
-        let inFence = false;
+        let fence = null;
         for (let i = 0; i < targetIndex && i < lines.length; i += 1) {
           const raw = lines[i];
-          if (/^\s*(?:```|~~~)/.test(raw)) {
-            inFence = !inFence;
+          if (fence) {
+            const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(raw);
+            if (
+              closeMatch &&
+              closeMatch[1][0] === fence.char &&
+              closeMatch[1].length >= fence.len
+            ) {
+              fence = null;
+            }
             continue;
           }
-          if (inFence) continue;
+          const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
+          if (openMatch) {
+            const marker = openMatch[1];
+            const info = raw.slice(openMatch[0].length);
+            if (!(marker[0] === '`' && info.includes('`'))) {
+              fence = { char: marker[0], len: marker.length };
+              continue;
+            }
+          }
           const m = raw.trim().match(/^(#{1,6})\s+(.*)$/);
-          if (
-            m &&
-            m[1].length === targetLevel &&
-            m[2].replace(/\s+#+\s*$/, '').trim() === headingText
-          ) {
-            nth += 1;
+          if (m && m[1].length === targetLevel) {
+            const candidateRaw = m[2].replace(/\s+#+\s*$/, '').trim();
+            let matched = matchesHeadingText(candidateRaw);
+            if (!matched) {
+              try {
+                const candidatePlain = parseMarkdownToDoc(raw.trim(), {
+                  breaks: currentBreaks,
+                }).firstChild?.textContent?.trim();
+                if (candidatePlain) matched = matchesHeadingText(candidatePlain);
+              } catch {
+                // ignore malformed heading
+              }
+            }
+            if (matched) {
+              nth += 1;
+            }
           }
         }
 
@@ -577,7 +685,7 @@ export function createWysiwygEditor({
           if (
             node.type === editorSchema.nodes.heading &&
             node.attrs.level === targetLevel &&
-            node.textContent.trim() === headingText
+            matchesHeadingText(node.textContent.trim())
           ) {
             if (firstMatchPos === null) firstMatchPos = pos;
             if (seen === nth) {
@@ -592,7 +700,7 @@ export function createWysiwygEditor({
         if (foundPos !== null) {
           const clamped = Math.min(foundPos + 1, view.state.doc.content.size);
           view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))));
-          scrollPosIntoView(clamped);
+          scrollPosIntoView(clamped, { flash: true });
           view.focus();
           return;
         }
@@ -602,7 +710,7 @@ export function createWysiwygEditor({
       const approxPos = Math.floor(view.state.doc.content.size * ratio);
       const clamped = Math.max(1, Math.min(approxPos, view.state.doc.content.size));
       view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))));
-      scrollPosIntoView(clamped);
+      scrollPosIntoView(clamped, { flash: true });
       view.focus();
     },
 

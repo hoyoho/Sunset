@@ -14,6 +14,7 @@
   let creatingFile = false;
   let newFileParent = null;
   let newFileMode = 'file';
+  let dialogSeq = 0;
   let initialized = false;
 
   function showNewFileError(message) {
@@ -23,6 +24,7 @@
   }
 
   function hide() {
+    dialogSeq += 1;
     window.SunsetDialogs?.close(newFileModalEl);
     if (newFileErrorEl) {
       newFileErrorEl.hidden = true;
@@ -30,6 +32,8 @@
     }
     newFileParent = null;
     newFileMode = 'file';
+    creatingFile = false;
+    if (newFileSubmitEl) newFileSubmitEl.disabled = false;
   }
 
   async function show(parent = deps?.getSelectedFolder?.(), mode = 'file') {
@@ -43,6 +47,7 @@
       return;
     }
 
+    const seq = ++dialogSeq;
     const selectedFolder = deps?.getSelectedFolder?.();
     const currentDocStatus = deps?.getCurrentDocStatus?.();
     const status = parent === selectedFolder ? currentDocStatus : undefined;
@@ -57,6 +62,7 @@
     } catch {
       caps = null;
     }
+    if (seq !== dialogSeq || deps?.getRootDirectory?.() !== rootDirectory) return;
 
     const canCreate =
       caps?.state?.canCreateDocument ??
@@ -107,17 +113,21 @@
       return;
     }
 
+    const seq = dialogSeq;
+    const mode = newFileMode;
     creatingFile = true;
     newFileSubmitEl.disabled = true;
 
+    let createdDoc = null;
     try {
-      if (newFileMode === 'directory') {
+      if (mode === 'directory') {
         const result = await window.sunset.createDirectory(
           rootDirectory,
           parent.path,
           name
         );
-        hide();
+        if (deps?.getRootDirectory?.() !== rootDirectory) return;
+        if (seq === dialogSeq) hide();
         deps?.showToast?.(`已创建目录 ${result.name}`);
         deps?.expandAndRefreshTree?.(parent.path);
         return;
@@ -128,15 +138,29 @@
         parent.path,
         name
       );
-
-      hide();
+      if (deps?.getRootDirectory?.() !== rootDirectory) return;
+      createdDoc = result;
+      if (seq === dialogSeq) hide();
       deps?.showToast?.(`已创建 ${result.fileName}`);
-      await deps?.onFileCreated?.(parent.path, result.folderPath);
     } catch (error) {
-      showNewFileError(deps?.errorText?.(error) || String(error));
+      if (seq === dialogSeq && !newFileModalEl.hidden) {
+        showNewFileError(deps?.errorText?.(error) || String(error));
+      } else if (deps?.getRootDirectory?.() === rootDirectory) {
+        deps?.showToast?.(`创建失败：${deps?.errorText?.(error) || String(error)}`);
+      }
     } finally {
-      creatingFile = false;
-      newFileSubmitEl.disabled = false;
+      if (seq === dialogSeq) {
+        creatingFile = false;
+        newFileSubmitEl.disabled = false;
+      }
+    }
+
+    if (createdDoc && deps?.getRootDirectory?.() === rootDirectory) {
+      try {
+        await deps?.onFileCreated?.(parent.path, createdDoc.folderPath);
+      } catch (error) {
+        deps?.showToast?.(`打开新建文档失败：${deps?.errorText?.(error) || String(error)}`);
+      }
     }
   }
 
