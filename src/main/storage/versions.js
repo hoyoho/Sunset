@@ -16,16 +16,24 @@ function isVersionDirName(name) {
   return VERSION_DIR_PATTERN.test(String(name ?? '').trim());
 }
 
-function isPlainDocumentFile(name, type) {
-  return type?.id === 'session-archive'
-    ? /\.jsonl$/i.test(name)
-    : /\.md$/i.test(name);
+function isPlainDocumentFile(name, type, folderName = '') {
+  if (type?.id === 'session-archive') {
+    if (String(folderName || '').toLowerCase() === 'checkpoint') {
+      return /\.md$/i.test(name);
+    }
+    return /\.jsonl$/i.test(name);
+  }
+  return /\.md$/i.test(name);
 }
 
-function stripPlainDocumentExt(name, type) {
-  return type?.id === 'session-archive'
-    ? name.replace(/\.jsonl$/i, '')
-    : name.replace(/\.md$/i, '');
+function stripPlainDocumentExt(name, type, folderName = '') {
+  if (type?.id === 'session-archive') {
+    if (String(folderName || '').toLowerCase() === 'checkpoint') {
+      return name.replace(/\.md$/i, '');
+    }
+    return name.replace(/\.jsonl$/i, '');
+  }
+  return name.replace(/\.md$/i, '');
 }
 
 function documentFolderOfFile(filePath, rootDir) {
@@ -68,13 +76,13 @@ async function hasDocumentLeafContent(rootDir, dirPath, entries) {
 
   if (type.versioned === false) {
     const plainFiles = entries.filter(
-      (entry) => entry.isFile() && isPlainDocumentFile(entry.name, type)
+      (entry) => entry.isFile() && isPlainDocumentFile(entry.name, type, folderName)
     );
     if (plainFiles.length === 0) return false;
     if (
       plainFiles.some(
         (entry) =>
-          stripPlainDocumentExt(entry.name, type).toLowerCase() ===
+          stripPlainDocumentExt(entry.name, type, folderName).toLowerCase() ===
           folderName.toLowerCase()
       )
     ) {
@@ -98,7 +106,7 @@ async function hasDocumentLeafContent(rootDir, dirPath, entries) {
         if (
           subEntries.some(
             (sub) =>
-              (sub.isFile() && isPlainDocumentFile(sub.name, subType)) ||
+              (sub.isFile() && isPlainDocumentFile(sub.name, subType, entry.name)) ||
               (sub.isDirectory() && isVersionDirName(sub.name))
           )
         ) {
@@ -238,19 +246,19 @@ async function scanFolder(rootDir, folderPath) {
       }
     }
 
-    if (isPlainDocumentFile(entry.name, type)) plainFiles.push(entry.name);
+    if (isPlainDocumentFile(entry.name, type, folderName)) plainFiles.push(entry.name);
   }
 
   if (type.versioned === false) {
     const preferred = plainFiles.find(
-      (name) => stripPlainDocumentExt(name, type) === folderName
+      (name) => stripPlainDocumentExt(name, type, folderName) === folderName
     );
     const fileName =
       preferred ||
       plainFiles.sort((a, b) => a.localeCompare(b, 'zh-CN'))[0];
 
     if (fileName) {
-      const base = stripPlainDocumentExt(fileName, type);
+      const base = stripPlainDocumentExt(fileName, type, folderName);
       versions.set('0.1', {
         version: '0.1',
         base,

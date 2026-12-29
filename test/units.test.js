@@ -678,3 +678,78 @@ test('深度检视回归：结构化条目保留第二张表格与空白 ID 兜�
     (err) => err.code === 'DUPLICATE_ENTRY_ID'
   );
 });
+
+test('二轮深挖回归：NTFS ADS 元路径拦截、win32 冒号段校验与大附件 diff 字节比对', async () => {
+  const { isMetaPath, resolveWithinRoot } = require('../src/main/storage/paths');
+  const fakeRoot = path.resolve(os.tmpdir(), 'sunset-meta-root');
+  assert.equal(isMetaPath(fakeRoot, '.sunset'), true);
+  assert.equal(isMetaPath(fakeRoot, '.sunset::$INDEX_ALLOCATION'), true);
+  assert.equal(isMetaPath(fakeRoot, 'sub/.sunset:stream/db'), true);
+  assert.equal(isMetaPath(fakeRoot, '04_架构设计/normal.md'), false);
+
+  if (process.platform === 'win32') {
+    assert.throws(
+      () => resolveWithinRoot('D:\\Work\\Proj', '04_架构设计/doc.md:hidden'),
+      /非法字符/
+    );
+  }
+
+  const { diffAssetDirs } = require('../src/main/storage/assets');
+  const diffRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sunset-diff-root-'));
+  const prevDir = path.join(diffRoot, 'v1');
+  const nextDir = path.join(diffRoot, 'v2');
+  fs.mkdirSync(prevDir, { recursive: true });
+  fs.mkdirSync(nextDir, { recursive: true });
+  try {
+    // 构造同名不同大小的文件，验证 bytes 变化时一定识别为 modified
+    fs.writeFileSync(path.join(prevDir, 'chart.png'), Buffer.from('89504e470d0a1a0a1111', 'hex'));
+    fs.writeFileSync(path.join(nextDir, 'chart.png'), Buffer.from('89504e470d0a1a0a22223333', 'hex'));
+    const changes = await diffAssetDirs(diffRoot, prevDir, nextDir);
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0].name, 'chart.png');
+    assert.equal(changes[0].change, 'modified');
+  } finally {
+    fs.rmSync(diffRoot, { recursive: true, force: true });
+  }
+});
+
+test('outline.findMemoryEntryLine 按编号/标题/行号回退精确定位记忆条目且忽略代码块内伪标题', () => {
+  const { findMemoryEntryLine } = require('../src/main/outline');
+  const md = [
+    '# 红线与约束',
+    '',
+    '## 使用 `save_memory` 沉淀',
+    '',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    '| 编号 | MEM-001 |',
+    '| 类型 | constraint |',
+    '',
+    '```markdown',
+    '## 伪标题',
+    '| 编号 | MEM-002 |',
+    '```',
+    '',
+    '## 同名标题',
+    '',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    '| 编号 | MEM-002 |',
+    '',
+    '## 同名标题',
+    '',
+    '| 字段 | 内容 |',
+    '| --- | --- |',
+    '| 编号 | MEM-003 |',
+    '',
+  ].join('\r\n');
+
+  // 1. 按编号精确定位，不受代码块内伪标题与同名标题干扰
+  assert.equal(findMemoryEntryLine(md, { id: 'MEM-002', title: '同名标题' }), 15);
+  assert.equal(findMemoryEntryLine(md, { id: 'MEM-003', title: '同名标题' }), 21);
+  // 2. 仅传纯文本标题也能匹配含反引号的标题行
+  assert.equal(findMemoryEntryLine(md, { title: '使用 save_memory 沉淀' }), 3);
+  // 3. 编号与标题均未命中时回退到有效 line
+  assert.equal(findMemoryEntryLine(md, { id: 'MEM-999', title: '不存在', line: 15 }), 15);
+  assert.equal(findMemoryEntryLine(md, { id: 'MEM-999', title: '不存在', line: 999 }), null);
+});

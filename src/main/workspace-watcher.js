@@ -43,6 +43,18 @@ function createWorkspaceWatcher(onChange) {
     }, 180);
   }
 
+  function scheduleRetry(failedRoot) {
+    if (!failedRoot || retryCount >= MAX_WATCHER_RETRIES) return;
+    retryCount += 1;
+    const delayMs = 1000 * retryCount;
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (fsNative.existsSync(failedRoot)) {
+        startWorkspaceWatcher(failedRoot, { isRetry: true });
+      }
+    }, delayMs);
+  }
+
   function startWorkspaceWatcher(rootDir, { isRetry = false } = {}) {
     const next =
       typeof rootDir === 'string' && rootDir ? path.resolve(rootDir) : null;
@@ -61,7 +73,14 @@ function createWorkspaceWatcher(onChange) {
           const name = Buffer.isBuffer(filename)
             ? filename.toString('utf8')
             : String(filename || '');
-          if (!name) return;
+          // filename 为空时通常是操作系统事件缓冲区溢出通知，仍应触发一次刷新避免漏变更
+          if (!name) {
+            if (workspaceWatchRoot && samePath(workspaceWatchRoot, next)) {
+              retryCount = 0;
+              scheduleWorkspaceFsChange(next);
+            }
+            return;
+          }
 
           const segments = name.split(/[\\/]+/);
           if (
@@ -94,22 +113,16 @@ function createWorkspaceWatcher(onChange) {
         logger.warn('watcher', '工作区文件监听出错，尝试恢复', { error, retryCount });
         const failedRoot = workspaceWatchRoot;
         stopWorkspaceWatcher({ keepRetries: true });
-        if (failedRoot && retryCount < MAX_WATCHER_RETRIES) {
-          retryCount += 1;
-          const delayMs = 1000 * retryCount;
-          restartTimer = setTimeout(() => {
-            restartTimer = null;
-            if (fsNative.existsSync(failedRoot)) {
-              startWorkspaceWatcher(failedRoot, { isRetry: true });
-            }
-          }, delayMs);
-        }
+        scheduleRetry(failedRoot);
       });
       workspaceWatchRoot = next;
     } catch (error) {
-      logger.warn('watcher', '启动工作区文件监听失败', { error, rootDir: next });
+      logger.warn('watcher', '启动工作区文件监听失败', { error, rootDir: next, retryCount });
       workspaceWatcher = null;
       workspaceWatchRoot = null;
+      if (isRetry) {
+        scheduleRetry(next);
+      }
     }
   }
 

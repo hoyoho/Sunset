@@ -704,6 +704,11 @@ function postJsonWithSafeLookup(endpoint, payload, { headers, timeoutMs, signal,
             finish(error);
           }
         });
+        res.on('close', () => {
+          if (!res.complete) {
+            finish(new Error('Embedding 响应连接中断'));
+          }
+        });
         res.on('aborted', () => finish(new Error('Embedding 响应连接中断')));
         res.on('error', (error) => finish(error));
       }

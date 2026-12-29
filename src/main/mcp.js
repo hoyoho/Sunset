@@ -1085,16 +1085,19 @@ class McpService {
           throw new RpcError(-32602, 'tools/call arguments 必须是对象');
         }
         const requiredSet = new Set(tool.inputSchema.required || []);
-        const args = {};
+        const args = Object.create(null);
         if (rawArgs) {
           for (const [key, val] of Object.entries(rawArgs)) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+              throw new RpcError(-32602, `非法参数名：${key}`);
+            }
             if (val === null && !requiredSet.has(key)) continue;
             args[key] = val;
           }
         }
         try {
-          const missing = (tool.inputSchema.required || []).filter((key) =>
-            args[key] === undefined || args[key] === null
+          const missing = (tool.inputSchema.required || []).filter(
+            (key) => !Object.hasOwn(args, key) || args[key] === undefined || args[key] === null
           );
           if (missing.length) throw Object.assign(new Error(`缺少必填参数：${missing.join('、')}`), {
             code: 'MISSING_ARGUMENT', recovery: { required: missing },

@@ -1,5 +1,6 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const crypto = require('node:crypto');
 const database = require('../database');
 const {
   resolveWithinRoot,
@@ -8,7 +9,7 @@ const {
   samePath,
 } = require('./paths');
 const { deleteWithTrash } = require('./delete-protection');
-const { writeFileAtomic } = require('./atomic');
+const { writeFileAtomic, renameWithRetry } = require('./atomic');
 const { assertNotTimedOut } = require('./write-queue');
 const { scanFolder, nextVersion, isVersionDirName, hasDocumentLeafContent } = require('./versions');
 const { ASSET_TYPES, MAX_ASSET_BYTES } = require('./assets');
@@ -28,7 +29,10 @@ async function assertNotDocumentLeafParent(rootDir, parent) {
   const type = getTypeForFolderPath(rootDir, parent);
   if (type.versioned === false) {
     const folderName = path.basename(parent).toLowerCase();
-    const expectedExt = type.id === 'session-archive' ? '.jsonl' : '.md';
+    const expectedExt =
+      type.id === 'session-archive' && folderName !== 'checkpoint'
+        ? '.jsonl'
+        : '.md';
     const hasSameNameDoc = entries.some(
       (entry) =>
         entry.isFile() &&
@@ -84,24 +88,26 @@ async function createMarkdown(rootDir, folderPath, baseName) {
   const isVersioned = type.versioned !== false;
   const fileName = isVersioned
     ? `${base}_v0.1.md`
-    : type.id === 'session-archive'
+    : type.id === 'session-archive' && base.toLowerCase() !== 'checkpoint'
       ? `${base}.jsonl`
       : `${base}.md`;
   const targetDir = isVersioned ? path.join(folder, '_v0.1') : folder;
-  let versionDirCreated = false;
-  if (isVersioned) {
-    try {
-      await fs.mkdir(targetDir);
-      versionDirCreated = true;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-    await assertRealPathWithinRoot(rootDir, targetDir);
-  }
   const target = path.join(targetDir, fileName);
 
+  let versionDirCreated = false;
   let fileCreated = false;
   try {
+    if (isVersioned) {
+      assertNotTimedOut();
+      try {
+        await fs.mkdir(targetDir);
+        versionDirCreated = true;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      await assertRealPathWithinRoot(rootDir, targetDir);
+    }
+
     assertNotTimedOut();
     try {
       await fs.writeFile(target, '', {
@@ -236,34 +242,37 @@ async function iterateFolder(rootDir, folderPath) {
   const version = nextVersion(latest.version);
   const fileName = `${base}_v${version}.md`;
   const versionDir = path.join(folder, `_v${version}`);
-  let versionDirCreated = false;
   assertNotTimedOut();
+
+  // 先检查目标版本目录是否已存在且非空，避免无谓拷贝
+  let existingEmptyVersionDir = false;
   try {
-    await fs.mkdir(versionDir);
-    versionDirCreated = true;
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
     await assertRealPathWithinRoot(rootDir, versionDir);
     const existingInVer = await fs.readdir(versionDir);
     if (existingInVer.length > 0) {
       throw new Error(`版本目录 _v${version} 已存在且非空`);
     }
+    existingEmptyVersionDir = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
-  await assertRealPathWithinRoot(rootDir, versionDir);
+
+  // 在唯一临时暂存目录完成正文与附件拷贝，超时回滚只清理自有暂存目录，绝不误删重试新建的 _vX.Y
+  const stagingDir = path.join(
+    folder,
+    `.tmp-iter-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+  );
+  const stagedFile = path.join(stagingDir, fileName);
   const target = path.join(versionDir, fileName);
 
   const copiedFiles = [];
   const createdDirs = [];
-  let fileWritten = false;
+  let stagingCreated = false;
+  let renamedToVersionDir = false;
   try {
-    let exists = false;
-    try {
-      await fs.access(target);
-      exists = true;
-    } catch {
-      exists = false;
-    }
-    if (exists) throw new Error(`版本 v${version} 的文件已存在`);
+    await fs.mkdir(stagingDir);
+    stagingCreated = true;
+    await assertRealPathWithinRoot(rootDir, stagingDir);
 
     const content = (await fs.readFile(latest.filePath, 'utf8')).replace(
       /^\uFEFF/,
@@ -275,32 +284,40 @@ async function iterateFolder(rootDir, folderPath) {
         : `${content}\n`
       : '';
 
-    await writeFileAtomic(target, next);
-    fileWritten = true;
+    await writeFileAtomic(stagedFile, next);
 
     const sourceDir = path.dirname(latest.filePath);
     await copyAssetsBetweenDirs(
       rootDir,
-      versionDir,
+      stagingDir,
       sourceDir,
-      versionDir,
+      stagingDir,
       copiedFiles,
       createdDirs
     );
     assertNotTimedOut();
+
+    if (existingEmptyVersionDir) {
+      await fs.rmdir(versionDir).catch(() => {});
+    }
+    await renameWithRetry(stagingDir, versionDir, () => assertNotTimedOut());
+    renamedToVersionDir = true;
+
+    assertNotTimedOut();
     await database.setDocumentStatus(rootDir, folder, 'editable');
   } catch (error) {
-    if (versionDirCreated) {
-      await fs.rm(versionDir, { recursive: true, force: true }).catch(() => {});
-    } else {
-      if (fileWritten) {
-        await fs.unlink(target).catch(() => {});
+    if (stagingCreated && !renamedToVersionDir) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    } else if (renamedToVersionDir) {
+      // 仅在尚未超时（仍持有写队列锁）时清理刚落盘的 _vX.Y，避免超时后误删重试创建的同名版本
+      let stillOwned = true;
+      try {
+        assertNotTimedOut();
+      } catch {
+        stillOwned = false;
       }
-      for (const copied of copiedFiles) {
-        await fs.unlink(copied).catch(() => {});
-      }
-      for (let i = createdDirs.length - 1; i >= 0; i -= 1) {
-        await fs.rmdir(createdDirs[i]).catch(() => {});
+      if (stillOwned) {
+        await fs.rm(versionDir, { recursive: true, force: true }).catch(() => {});
       }
     }
     throw error;

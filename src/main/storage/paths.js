@@ -17,6 +17,14 @@ function resolveTargetAgainstRoot(root, targetPath) {
     : path.resolve(root, targetPath);
 }
 
+function hasWindowsStreamSegment(relative) {
+  if (process.platform !== 'win32' || !relative) return false;
+  return relative
+    .split(path.sep)
+    .filter(Boolean)
+    .some((segment) => segment.includes(':'));
+}
+
 function isMetaPath(rootDir, targetPath) {
   const root = path.resolve(rootDir);
   const target = resolveTargetAgainstRoot(root, targetPath);
@@ -27,7 +35,13 @@ function isMetaPath(rootDir, targetPath) {
   return relative
     .split(path.sep)
     .filter(Boolean)
-    .some((segment) => segment.replace(/[. ]+$/, '').toLowerCase() === META_DIR_NAME);
+    .some(
+      (segment) =>
+        segment
+          .replace(/:.*$/, '')
+          .replace(/[. ]+$/, '')
+          .toLowerCase() === META_DIR_NAME
+    );
 }
 
 function assertNotMetaPath(rootDir, targetPath) {
@@ -47,6 +61,9 @@ function resolveWithinRoot(rootDir, targetPath) {
 
   if (isOutsideRoot(relative)) {
     throw new Error('路径不在当前目录内');
+  }
+  if (hasWindowsStreamSegment(relative)) {
+    throw new Error('路径包含非法字符');
   }
 
   return target;

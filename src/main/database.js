@@ -25,6 +25,17 @@ const databases = new Map();
 const databasePromises = new Map();
 const dbGenerations = new Map();
 const closeListeners = new Set();
+let allowedRootCheck = null;
+
+function setAllowedRootCheck(fn) {
+  allowedRootCheck = typeof fn === 'function' ? fn : null;
+}
+
+function assertRootAllowed(root) {
+  if (allowedRootCheck && !allowedRootCheck(root)) {
+    throw new Error('工作区已关闭');
+  }
+}
 
 function onDatabaseClose(listener) {
   if (typeof listener === 'function') {
@@ -143,6 +154,7 @@ const SCHEMA_SQL = `
 `;
 
 async function openDatabase(root, key, generation) {
+  assertRootAllowed(root);
   await assertRealPathWithinRoot(root, root, { allowMeta: true });
   const metaDir = path.join(root, META_FOLDER);
   await assertRealPathWithinRoot(root, metaDir, { allowMeta: true });
@@ -151,6 +163,10 @@ async function openDatabase(root, key, generation) {
 
   const databasePath = path.join(metaDir, DATABASE_FILE);
   await assertRealPathWithinRoot(root, databasePath, { allowMeta: true });
+  assertRootAllowed(root);
+  if ((dbGenerations.get(key) || 0) !== generation) {
+    throw new Error('数据库已关闭');
+  }
   const database = new DatabaseSync(databasePath);
 
   try {
@@ -184,13 +200,13 @@ async function openDatabase(root, key, generation) {
     throw error;
   }
 
-  if ((dbGenerations.get(key) || 0) !== generation) {
+  if ((dbGenerations.get(key) || 0) !== generation || (allowedRootCheck && !allowedRootCheck(root))) {
     try {
       database.close();
     } catch {
       // ignore close errors
     }
-    throw new Error('数据库已关闭');
+    throw new Error('工作区已关闭');
   }
 
   databases.set(key, database);
@@ -1091,6 +1107,7 @@ module.exports = {
   META_FOLDER,
   DATABASE_FILE,
   rootKey,
+  setAllowedRootCheck,
   onDatabaseClose,
   ensureDatabase,
   getDocumentStatus,

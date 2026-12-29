@@ -13,6 +13,7 @@ const {
 } = require('./paths');
 const { normalizeName } = require('./names');
 const { writeFileAtomic } = require('./atomic');
+const { assertNotTimedOut } = require('./write-queue');
 const { isVersionDirName } = require('./versions');
 
 const MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10MB
@@ -420,8 +421,15 @@ async function listAssetFiles(rootDir, versionDir) {
       } catch {
         continue;
       }
-      const sha256 =
-        stat.size <= MAX_ASSET_BYTES ? await sha256FileStream(fullPath) : null;
+      let sha256 = null;
+      if (stat.size <= MAX_ASSET_BYTES) {
+        try {
+          sha256 = await sha256FileStream(fullPath);
+        } catch (err) {
+          if (err?.code === 'ENOENT') continue;
+          throw err;
+        }
+      }
       items.push({
         name: rel,
         relativePath: `./${rel}`,
@@ -490,6 +498,7 @@ async function deleteAssetFile(rootDir, versionDir, name) {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new Error('附件路径无效');
     }
+    assertNotTimedOut();
     await fs.unlink(target);
   } catch (error) {
     if (error.code === 'ENOENT') {
@@ -552,7 +561,7 @@ async function diffAssetDirs(rootDir, fromDir, toDir) {
         bytes: prev.bytes,
         sha256: prev.sha256,
       });
-    } else if (prev && next && prev.sha256 !== next.sha256) {
+    } else if (prev && next && (prev.bytes !== next.bytes || prev.sha256 !== next.sha256)) {
       changes.push({
         name,
         change: 'modified',

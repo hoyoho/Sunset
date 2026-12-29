@@ -71,12 +71,7 @@ async function deleteWithTrash(rootDir, targetPath, options = {}) {
 
   if (!relative) throw new Error('不能删除根目录');
 
-  const segments = relative.split(path.sep).filter(Boolean);
-  if (
-    segments.some(
-      (segment) => segment.replace(/[. ]+$/, '').toLowerCase() === TRASH_SEGMENT
-    )
-  ) {
+  if (isMetaPath(root, target)) {
     throw new Error('不能删除应用元数据目录');
   }
   if (!(await pathExists(target))) {
@@ -106,7 +101,7 @@ async function deleteWithTrash(rootDir, targetPath, options = {}) {
     await assertRealPathWithinRoot(root, path.dirname(trashPath), { allowMeta: true });
     assertNotTimedOut();
     await database.updateDeleteTask(root, taskId, 'moving');
-    await renameWithRetry(target, trashPath);
+    await renameWithRetry(target, trashPath, () => assertNotTimedOut());
     await database.updateDeleteTask(root, taskId, 'moved');
 
     await database.updateDeleteTask(root, taskId, 'deleting');
@@ -123,8 +118,28 @@ async function deleteWithTrash(rootDir, targetPath, options = {}) {
     }
 
     await database.updateDeleteTask(root, taskId, 'cleaning_meta');
-    if (typeof options.onCleanup === 'function') {
+    // 写操作超时宽限期后可能已有新请求重建同名目标：仅在未超时且目标仍不存在时清理元数据，避免误伤新建文档
+    let timedOutBeforeCleanup = false;
+    try {
+      assertNotTimedOut();
+    } catch {
+      timedOutBeforeCleanup = true;
+    }
+    if (
+      !timedOutBeforeCleanup &&
+      typeof options.onCleanup === 'function' &&
+      !(await pathExists(target))
+    ) {
       await options.onCleanup();
+    }
+
+    if (timedOutBeforeCleanup) {
+      return {
+        deleted: true,
+        taskId,
+        targetPath: toRelative(root, target),
+        trashPath: trashRelative,
+      };
     }
 
     if (!rmFailed) {

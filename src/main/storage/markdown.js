@@ -3,6 +3,8 @@ const fs = require('node:fs/promises');
 const database = require('../database');
 const { resolveMarkdownPath, assertRealPathWithinRoot, samePath } = require('./paths');
 const { writeFileAtomic } = require('./atomic');
+const { assertNotTimedOut } = require('./write-queue');
+const { invalidateLogIndex } = require('./log-reader');
 const { scanFolder, documentFolderOfFile } = require('./versions');
 const { getTypeForFolderPath } = require('../document-types');
 const { diffLines, mergeMarkdown } = require('../diff');
@@ -72,6 +74,7 @@ async function writeMarkdownContent(rootDir, filePath, content, options = {}) {
       const latest = (await fs.readFile(target, 'utf8')).replace(/^\uFEFF/, '');
       if (latest !== raw) throw new Error('磁盘内容再次变化，草稿已保留，请重新保存');
     });
+    invalidateLogIndex(target);
   }
   return next === content ? { fileName } : { fileName, merged: true, content: next };
 }
@@ -93,6 +96,7 @@ async function saveComments(rootDir, filePath, comments) {
   const target = resolveMarkdownPath(rootDir, filePath);
   await assertRealPathWithinRoot(rootDir, target);
   await fs.access(target);
+  assertNotTimedOut();
   const stored = await database.replaceComments(rootDir, target, comments);
   return { fileName: path.basename(target), comments: stored };
 }
