@@ -6,7 +6,9 @@ import {
   type ArchiveState,
   type ArchivedAssetItem,
 } from "./archive-types.ts";
-import { redactSecrets } from "./redact.ts";
+import { redactSecrets, sanitizeSessionId } from "./redact.ts";
+
+const MAX_REMOTE_URL_CHARS = 4096;
 
 export function markAssetArchived(state: ArchiveState, name: string): void {
   if (!name) return;
@@ -525,11 +527,15 @@ export function extractSingleImageAttachment(
       }
     }
   } else if (remoteUrl && !sniffRequired) {
+    const safeUrl = redactSecrets(remoteUrl);
     out = {
       meta: {
         type: "image",
         mime: (mime || "image/*").split(";")[0].trim().toLowerCase(),
-        url: redactSecrets(remoteUrl),
+        url:
+          safeUrl.length > MAX_REMOTE_URL_CHARS
+            ? safeUrl.slice(0, MAX_REMOTE_URL_CHARS)
+            : safeUrl,
       },
     };
   }
@@ -544,7 +550,8 @@ export function collectAttachmentsFromContainer(
   options?: { allowUntyped?: boolean }
 ): void {
   if (!Array.isArray(container)) return;
-  const recursePayloadObj = (obj: unknown): void => {
+  const recursePayloadObj = (obj: unknown, depth = 0): void => {
+    if (depth > 4) return;
     if (Array.isArray(obj)) {
       collectAttachmentsFromContainer(obj, attachments, assetItems);
       return;
@@ -566,6 +573,8 @@ export function collectAttachmentsFromContainer(
     if (Array.isArray(rec.attachments)) {
       collectAttachmentsFromContainer(rec.attachments, attachments, assetItems, { allowUntyped: true });
     }
+    if (rec.output !== undefined) recursePayloadObj(rec.output, depth + 1);
+    if (rec.result !== undefined) recursePayloadObj(rec.result, depth + 1);
   };
 
   for (const part of container) {
@@ -592,4 +601,134 @@ export function collectAttachmentsFromContainer(
     recursePayloadObj(p.result);
     recursePayloadObj(p.state);
   }
+}
+
+export const DEFAULT_MAX_INLINE_MEDIA_BYTES = 24 * 1024 * 1024;
+export const ARCHIVED_IMAGE_MARKER = "SUNSET_ARCHIVED_IMAGE:";
+
+/**
+ * 单请求媒体体积预算降级（默认 24 MiB）：
+ * 从最新消息向最旧消息累计内联图片字节数，新图优先保留；
+ * 超出预算且已确认落盘到 Sunset 归档（archivedAssetNames）的早期图片，原地降级为带 read_asset 路径的文本引用。
+ */
+export function downgradeOldInlineMedia(
+  messages: unknown[],
+  options: {
+    sessionId: string;
+    archivedAssetNames: Set<string>;
+    maxTotalBytes?: number;
+  }
+): number {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_INLINE_MEDIA_BYTES;
+  if (!Number.isFinite(maxTotalBytes) || maxTotalBytes <= 0) return 0;
+  const archived = options.archivedAssetNames;
+  if (!archived || archived.size === 0) return 0;
+
+  const category = `13_会话历史/${sanitizeSessionId(options.sessionId)}`;
+  let runningBytes = 0;
+  let downgradedCount = 0;
+
+  const makeStubPart = (asset: ArchivedAssetItem) => {
+    const sizeKB = Math.max(1, Math.round(asset.bytes / 1024));
+    return {
+      type: "text",
+      text: `[${ARCHIVED_IMAGE_MARKER} ${asset.name} | 原图约 ${sizeKB}KB，已因单请求媒体预算降级为文本引用；如需重看请调 read_asset(category="${category}", document="transcript", name="${asset.name}")]`,
+    };
+  };
+
+  const processPayloadObj = (obj: unknown, depth: number): void => {
+    if (depth > 4 || !obj || typeof obj !== "object") return;
+    if (Array.isArray(obj)) {
+      const nextArr = processArrayContainer(obj, false, depth + 1);
+      if (nextArr) {
+        obj.splice(0, obj.length, ...nextArr);
+      }
+      return;
+    }
+    const rec = obj as Record<string, unknown>;
+    for (const [key, allowUntyped] of [
+      ["value", false],
+      ["content", false],
+      ["parts", false],
+      ["files", true],
+      ["attachments", true],
+    ] as const) {
+      if (Array.isArray(rec[key])) {
+        const nextArr = processArrayContainer(rec[key] as unknown[], allowUntyped, depth + 1);
+        if (nextArr) rec[key] = nextArr;
+      }
+    }
+    if (rec.output !== undefined) processPayloadObj(rec.output, depth + 1);
+    if (rec.result !== undefined) processPayloadObj(rec.result, depth + 1);
+    if (rec.state !== undefined) processPayloadObj(rec.state, depth + 1);
+  };
+
+  const processArrayContainer = (
+    arr: unknown[],
+    allowUntyped: boolean,
+    depth: number
+  ): unknown[] | null => {
+    let nextArr: unknown[] | null = null;
+    for (let j = arr.length - 1; j >= 0; j -= 1) {
+      const part = arr[j];
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      const extracted = extractSingleImageAttachment(
+        p,
+        allowUntyped ? { allowUntyped: true } : undefined
+      );
+      const asset = extracted?.assetItem;
+      if (asset && asset.bytes > 0) {
+        if (runningBytes + asset.bytes <= maxTotalBytes) {
+          runningBytes += asset.bytes;
+          continue;
+        }
+        if (!archived.has(asset.name)) {
+          // 尚未确认落盘的图片宁可保留也不丢图
+          continue;
+        }
+        if (!nextArr) nextArr = arr.slice();
+        nextArr[j] = makeStubPart(asset);
+        downgradedCount += 1;
+        continue;
+      }
+      if (depth < 4) {
+        for (const [key, subUntyped] of [
+          ["content", false],
+          ["files", true],
+          ["attachments", true],
+        ] as const) {
+          if (Array.isArray(p[key])) {
+            const subNext = processArrayContainer(p[key] as unknown[], subUntyped, depth + 1);
+            if (subNext) p[key] = subNext;
+          }
+        }
+        if (p.output !== undefined) processPayloadObj(p.output, depth + 1);
+        if (p.result !== undefined) processPayloadObj(p.result, depth + 1);
+        if (p.state !== undefined) processPayloadObj(p.state, depth + 1);
+      }
+    }
+    return nextArr;
+  };
+
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    const rec = msg as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      const nextContent = processArrayContainer(rec.content, false, 0);
+      if (nextContent) rec.content = nextContent;
+    }
+    if (Array.isArray(rec.files)) {
+      const nextFiles = processArrayContainer(rec.files, true, 0);
+      if (nextFiles) rec.files = nextFiles;
+    }
+    if (Array.isArray(rec.attachments)) {
+      const nextAtts = processArrayContainer(rec.attachments, true, 0);
+      if (nextAtts) rec.attachments = nextAtts;
+    }
+  }
+
+  return downgradedCount;
 }

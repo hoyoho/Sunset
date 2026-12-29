@@ -104,7 +104,7 @@ node integrations/opencode/bin/install.mjs --project <目标工程目录> --role
 - **工程级端点与局域网 / VPN 安全边界**：为防止打开不可信仓库时静默外泄上下文，工程级 `opencode.json` / `opencode.jsonc` 默认仅放行**本机环回与局域网/VPN 私网地址**（`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`、`fc00::/7`，排除云元数据地址且路径须以 `/mcp` 结尾），拦截工程级公网地址。若确需在工程配置中连接公网远端地址，可显式设置环境变量 `SUNSET_ALLOW_REMOTE_PROJECT_MCP=1`，或改用全局安装 `--global --url`。
 - **环境变量占位符**：配置中的 `{env:...}` 仅允许展开 `SUNSET_MCP_TOKEN` 与 `SUNSET_MCP_URL`（不会展开宿主任意密钥环境变量）。跨机/局域网工程配置推荐写成 `"headers": { "Authorization": "Bearer {env:SUNSET_MCP_TOKEN}" }`，避免把明文密钥提交到代码仓库。
 - **静默保护**：若当前工程与全局均未配置 Sunset MCP、Sunset MCP 被设为 `"enabled": false` 或 Sunset MCP 服务离线不可达，插件会自动完全静默，不注入任何提示，也不截断或归档任何消息。
-- **插件可选项**：默认开启 `archiveSession`、`outputTruncateChars: 16000`、`foldOldOutputs` 与 `autoBrief`，均可在 `opencode.jsonc` 的插件 `options` 中调整。
+- **插件可选项**：默认开启 `archiveSession`、`outputTruncateChars: 16000`、`foldOldOutputs`、`autoBrief`、`ambientRecall` 与 `autoConsolidate`；后台被动提炼长期记忆 `autoMemory` **默认关闭**（与 agy 行为一致，由模型主动调用 `save_memory` 沉淀；如需开启可在 `opencode.jsonc` 设 `"autoMemory": true`、安装时传 `--auto-memory` 或设环境变量 `SUNSET_AUTO_MEMORY=1`）。后台整理 `autoConsolidate` 可独立通过 `"autoConsolidate": false` / `--no-auto-consolidate` / `SUNSET_AUTO_CONSOLIDATE=0` 关闭。
 
 ---
 
@@ -119,6 +119,8 @@ node integrations/opencode/bin/install.mjs --project <目标工程目录> --role
 | `--pulse-interval <n>` | 写入脉冲步数阈值（默认 `15`，`0` 关闭） |
 | `--no-auto-checkpoint` | 关闭压缩时自动调用 `save_checkpoint` |
 | `--no-cold-start` | 关闭新会话首轮冷启动提示 |
+| `--auto-memory` / `--no-auto-memory` | 开启或关闭后台被动提炼长期记忆（默认关闭，与 agy 一致；也支持环境变量 `SUNSET_AUTO_MEMORY=1/0`） |
+| `--auto-consolidate` / `--no-auto-consolidate` | 开启或关闭后台自动整理记忆（默认开启，与 `autoMemory` 独立；也支持 `SUNSET_AUTO_CONSOLIDATE=1/0`） |
 | `--enable` / `--disable` | 快捷启用或停用插件（写入 `options.enabled` 而保留文件） |
 | `--no-config` | 仅复制插件文件，不改写 `opencode.jsonc` |
 | `--uninstall` | 删除已安装插件文件并移除配置项 |

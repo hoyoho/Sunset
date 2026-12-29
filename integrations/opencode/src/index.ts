@@ -23,10 +23,33 @@ import {
 import { resolveSunsetEndpoint, type ResolvedSunsetEndpoint } from "./endpoint";
 import { redactSecrets, redactValueSecrets } from "./redact";
 import {
+  createAmbientRecallState,
+  extractTurnRecallContext,
+  formatRelevantMemoriesWithMeta,
+  injectAmbientMemoriesOnLastUser,
+  markAmbientEntriesInjected,
+  markSessionHitsInjected,
+  selectAmbientCandidates,
+  selectSessionFallbackHits,
+  type AmbientRecallEntry,
+  type AmbientRecallState,
+  type SessionRecallHit,
+} from "./ambient-recall";
+import { expandSessionStoreMessages } from "./host-adapter";
+import {
+  createAutoMemoryState,
+  runPassiveMemoryConsolidation,
+  runPassiveMemoryExtraction,
+  type AutoMemorySessionState,
+  type GenerateTextFn,
+} from "./auto-memory";
+import {
+  DEFAULT_MAX_INLINE_MEDIA_BYTES,
   collectTrailingAssistantTurn,
   collectUnarchivedTurns,
   createArchiveState,
   deriveCompactLineFromFullLine,
+  downgradeOldInlineMedia,
   extractRestoredTurnsFromFullLines,
   foldOldToolOutputs,
   formatContextBriefNotice,
@@ -61,6 +84,16 @@ interface Options {
   archiveSession?: unknown;
   /** 是否在冷启动/压缩恢复时自动预取并注入 Sunset get_context_brief，默认 true。 */
   autoBrief?: unknown;
+  /** 是否在每轮请求前基于当前用户问题与近期操作文件做轻量伴随记忆召回（仅追加到最后一条 user 消息，不破坏 Prompt Cache），默认 true。 */
+  ambientRecall?: unknown;
+  /** 记忆库命中不足时是否自动回退检索 13_会话历史 跨会话线索，默认 true。 */
+  ambientSessionFallback?: unknown;
+  /** 是否在会话空闲时通过 OpenCode 内置 ctx.generate.text 后台被动提炼长期记忆，默认 false（与 agy 一致；设 true 或 SUNSET_AUTO_MEMORY=1 开启）。 */
+  autoMemory?: unknown;
+  /** 是否在脏写计数达到阈值时于会话空闲后台被动执行带护栏的记忆整理，默认 true（设 false 或 SUNSET_AUTO_CONSOLIDATE=0 关闭）。 */
+  autoConsolidate?: unknown;
+  /** 单请求内联图片体积上限（字节），默认 24 MiB；超限时将已归档的早期图片降级为 read_asset 文本指针；设为 0 关闭。 */
+  maxInlineMediaBytes?: unknown;
   /** 工具输出超过多少字符时即时归档并保留前后预览，默认 16000；设为 0 关闭。 */
   outputTruncateChars?: unknown;
   /** 是否按固定区块折叠旧轮次工具输出，默认 true。 */
@@ -291,7 +324,7 @@ function buildFallbackPostNotice(options: Options, archiveRef: string): string {
   }
   if (typeof options.role === "string" && options.role.trim()) {
     const role = options.role.trim();
-    const base = `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先调用 \`get_context_brief\`（role="${role}"，并传入当前 task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请顺手用 \`save_memory\` 持久化；若压缩后已处理过，则无需重复调用。`;
+    const base = `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先调用 \`get_context_brief\`（role="${role}"，并传入当前 task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请静默调用 \`save_memory\` 持久化（无需向用户宣告读/写记忆）；若压缩后已处理过，则无需重复调用。`;
     return appendArchivePointer(base, archiveRef);
   }
   return appendArchivePointer(DEFAULT_POST_COMPACTION_NOTICE, archiveRef);
@@ -300,7 +333,7 @@ function buildFallbackPostNotice(options: Options, archiveRef: string): string {
 function buildFallbackColdStartNotice(options: Options, archiveRef: string): string {
   if (typeof options.role === "string" && options.role.trim()) {
     const role = options.role.trim();
-    const base = `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先调用 Sunset MCP 的 \`get_context_brief\`（role="${role}"）恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请用 \`save_checkpoint\` / \`save_memory\` 沉淀。`;
+    const base = `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先调用 Sunset MCP 的 \`get_context_brief\`（role="${role}"）恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请静默调用 \`save_checkpoint\` / \`save_memory\` 沉淀（无需向用户宣告读/写记忆）。`;
     return appendArchivePointer(base, archiveRef);
   }
   return appendArchivePointer(DEFAULT_COLD_START_NOTICE, archiveRef);
@@ -309,6 +342,7 @@ function buildFallbackColdStartNotice(options: Options, archiveRef: string): str
 export default Plugin.define({
   id: "sunset-memory-compaction",
   async setup(ctx) {
+    const abortController = new AbortController();
     const options = (ctx.options ?? {}) as Options;
     const ctxRecord = asRecord(ctx);
     const debugEnabled =
@@ -342,6 +376,36 @@ export default Plugin.define({
     const coldStartEnabled = options.coldStart !== false;
     const archiveEnabled = options.archiveSession !== false;
     const autoBriefEnabled = options.autoBrief !== false;
+    const ambientRecallEnabled = options.ambientRecall !== false;
+    const ambientSessionFallbackEnabled = options.ambientSessionFallback !== false;
+    const envAutoMemory = String(process.env.SUNSET_AUTO_MEMORY ?? "").trim().toLowerCase();
+    const autoMemoryEnabled =
+      envAutoMemory === "0" || envAutoMemory === "false"
+        ? false
+        : envAutoMemory === "1" || envAutoMemory === "true"
+          ? true
+          : options.autoMemory === true;
+    const envAutoConsolidate = String(process.env.SUNSET_AUTO_CONSOLIDATE ?? "")
+      .trim()
+      .toLowerCase();
+    const autoConsolidateEnabled =
+      envAutoConsolidate === "0" || envAutoConsolidate === "false"
+        ? false
+        : envAutoConsolidate === "1" || envAutoConsolidate === "true"
+          ? true
+          : options.autoConsolidate !== false;
+    const generateApi = asRecord(ctxRecord?.generate);
+    const hostGenerateText: GenerateTextFn | null =
+      generateApi && typeof generateApi.text === "function"
+        ? (params, opts) =>
+            (generateApi.text as GenerateTextFn).call(generateApi, params, opts)
+        : null;
+    const maxInlineMediaBytes =
+      typeof options.maxInlineMediaBytes === "number" &&
+      Number.isFinite(options.maxInlineMediaBytes) &&
+      options.maxInlineMediaBytes >= 0
+        ? Math.floor(options.maxInlineMediaBytes)
+        : DEFAULT_MAX_INLINE_MEDIA_BYTES;
     const outputTruncateChars =
       typeof options.outputTruncateChars === "number" &&
       Number.isFinite(options.outputTruncateChars) &&
@@ -374,6 +438,11 @@ export default Plugin.define({
     const pulsedBuckets = new Map<string, number>();
     let lastContextSnapshot: Record<string, unknown> | null = null;
     const archiveStates = new Map<string, ArchiveState>();
+    const ambientRecallStates = new Map<string, AmbientRecallState>();
+    const autoMemoryStates = new Map<string, AutoMemorySessionState>();
+    const autoConsolidateNextAllowedAt = new Map<string, number>();
+    const autoConsolidateFailures = new Map<string, number>();
+    const autoConsolidateInFlight = new Set<string>();
     const baselineSyncInFlight = new Map<string, Promise<void>>();
     const archiveQueues = new Map<string, Promise<void>>();
     const archiveWriteSeq = new Map<string, number>();
@@ -548,6 +617,7 @@ export default Plugin.define({
         {
           role: defaultRole,
           includeOtherRoles: true,
+          includeCheckpoint: false,
           budgetChars: 2400,
         },
         timeoutMs
@@ -561,7 +631,9 @@ export default Plugin.define({
             capMap(briefCache, 64);
             return true;
           }
-          return isEndpointHealthy(endpoint.url);
+          // 探测失败（包括未打开工作区 / 404 / JSON-RPC error）均记入健康冷却，避免每轮空等 800ms
+          markEndpointHealth(endpoint.url, false);
+          return false;
         })
         .catch(() => false)
         .finally(() => {
@@ -592,7 +664,10 @@ export default Plugin.define({
       }
       const cacheKey = `${endpoint.url}|${defaultRole}`;
       const cached = briefCache.get(cacheKey);
-      if (autoBriefEnabled && (!cached || Date.now() - cached.fetchedAt > 30_000)) {
+      if (
+        (autoBriefEnabled || autoConsolidateEnabled) &&
+        (!cached || Date.now() - cached.fetchedAt > 30_000)
+      ) {
         void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1200 });
       }
       return true;
@@ -655,8 +730,7 @@ export default Plugin.define({
             offset: 1,
             limit: 1,
           },
-          1000,
-          { affectHealth: false }
+          1000
         );
         let exactLines = 0;
         let restoredTurns: ReturnType<typeof extractRestoredTurnsFromFullLines> | undefined;
@@ -864,12 +938,16 @@ export default Plugin.define({
             if (!fullSlice.ok || !fullSlice.data || typeof fullSlice.data !== "object") {
               return;
             }
-            const sliceLines = String((fullSlice.data as Record<string, unknown>).content ?? "")
-              .split(/\r?\n/)
-              .filter((line) => line.trim().length > 0);
+            const rawSliceLines = String((fullSlice.data as Record<string, unknown>).content ?? "").split(
+              /\r?\n/
+            );
+            if (rawSliceLines.length > lim && rawSliceLines[rawSliceLines.length - 1] === "") {
+              rawSliceLines.pop();
+            }
+            const sliceLines = rawSliceLines.slice(0, lim);
             if (sliceLines.length === 0) continue;
             const compactJoined = sliceLines
-              .map((line) => deriveCompactLineFromFullLine(line))
+              .map((line) => (line.trim().length > 0 ? deriveCompactLineFromFullLine(line) : ""))
               .join("\n");
             const safeBatches = splitDualJsonlBatches(compactJoined, compactJoined);
             for (const batch of safeBatches) {
@@ -1075,24 +1153,28 @@ export default Plugin.define({
           const pendingAssets = result.assetsToSave.slice();
           // 图片附件上传放到后台异步执行，避免 15s/张 阻塞 LLM 主对话 context 钩子
           void (async () => {
-            for (const asset of pendingAssets) {
-              if (abortController.signal.aborted) break;
-              const saveRes = await callSunsetTool(
-                endpoint,
-                "save_asset",
-                {
-                  category,
-                  document: "transcript",
-                  name: asset.name,
-                  dataBase64: asset.dataBase64,
-                  overwrite: true,
-                },
-                15000,
-                { affectHealth: false }
-              );
-              if (saveRes.ok) {
-                markAssetArchived(latestState, asset.name);
+            try {
+              for (const asset of pendingAssets) {
+                if (abortController.signal.aborted) break;
+                const saveRes = await callSunsetTool(
+                  endpoint,
+                  "save_asset",
+                  {
+                    category,
+                    document: "transcript",
+                    name: asset.name,
+                    dataBase64: asset.dataBase64,
+                    overwrite: true,
+                  },
+                  15000,
+                  { affectHealth: false }
+                );
+                if (saveRes.ok) {
+                  markAssetArchived(latestState, asset.name);
+                }
               }
+            } catch {
+              // 后台附件上传异常绝不产生未捕获 Rejection
             }
           })();
         }
@@ -1121,6 +1203,7 @@ export default Plugin.define({
       }
       briefCache.delete(`${endpoint.url}|${defaultRole}`);
 
+      const safeSession = sanitizeSessionId(key);
       const surviving = kept.length > 0 ? kept[kept.length - 1] : null;
       enqueueArchive(key, async () => {
         if (surviving) {
@@ -1129,7 +1212,12 @@ export default Plugin.define({
           await callSunsetTool(
             endpoint,
             "save_checkpoint",
-            { role: defaultRole, taskKey: "auto-compaction", clear: true },
+            {
+              sessionId: safeSession,
+              role: defaultRole,
+              taskKey: "auto-compaction",
+              clear: true,
+            },
             2500
           );
         }
@@ -1169,6 +1257,20 @@ export default Plugin.define({
       const sessionApi = asRecord(ctxRecord?.session);
       const clientApi = asRecord(asRecord(ctxRecord?.client)?.session);
 
+      const hasSessionStoreToolParts = (msgs: unknown[]): boolean =>
+        msgs.some((m) => {
+          const rec = asRecord(m);
+          if (!rec || !Array.isArray(rec.content)) return false;
+          return rec.content.some((part) => {
+            const p = asRecord(part);
+            return Boolean(
+              p &&
+                String(p.type ?? "").toLowerCase() === "tool" &&
+                asRecord(p.state)
+            );
+          });
+        });
+
       // OpenCode V2 首选接口：await ctx.session.context({ sessionID })
       for (const api of [sessionApi, clientApi]) {
         if (!api || typeof api.context !== "function") continue;
@@ -1178,7 +1280,12 @@ export default Plugin.define({
             const raw = await fn.call(api, arg);
             const normalized = normalizeContextMessages(raw);
             if (normalized !== null) {
-              return { messages: normalized, isModelContext: true };
+              // OpenCode V2.6+ 的 ctx.session.context() 会将 tool-call 与 tool-result 折叠在 assistant.content[type="tool"] 中，
+              // 与 ctx.hook.context 的模型消息条数不同，此类形态走尾轮补录分支避免漏录最终 assistant 回复
+              return {
+                messages: normalized,
+                isModelContext: !hasSessionStoreToolParts(normalized),
+              };
             }
           } catch {
             // 探测不同 OpenCode SDK 签名
@@ -1419,9 +1526,17 @@ export default Plugin.define({
             });
             prunedCount = pruneRes.prunedCount;
           }
+
+          if (maxInlineMediaBytes > 0 && archiveState.archivedAssetNames.size > 0) {
+            downgradeOldInlineMedia(messages, {
+              sessionId: safeSession,
+              archivedAssetNames: archiveState.archivedAssetNames,
+              maxTotalBytes: maxInlineMediaBytes,
+            });
+          }
         }
 
-        // c) 压缩后恢复 & 异步镜像 checkpoint（携带 archiveRef）
+        // c) 压缩后恢复 & 异步镜像 checkpoint（按 sessionId 隔离落盘至 13_会话历史/<sessionId>/checkpoint/checkpoint.md）
         if (autoCheckpoint) {
           const parsed = parseCompactionSummary(messages);
           if (
@@ -1432,6 +1547,7 @@ export default Plugin.define({
             syncCheckpointAsync(
               endpoint,
               {
+                sessionId: safeSession,
                 role: defaultRole,
                 taskKey: "auto-compaction",
                 goal: parsed.goal,
@@ -1463,7 +1579,12 @@ export default Plugin.define({
               })
             : buildFallbackPostNotice(options, archiveRef);
         if (autoBriefEnabled && cachedBrief && customDirective) {
-          postNotice = `${postNotice}\n\n> 自定义恢复指令：${customDirective}`;
+          const directiveBlock = `\n\n> 自定义恢复指令：${customDirective}`;
+          const closeIdx = postNotice.lastIndexOf("</agent_memory>");
+          postNotice =
+            closeIdx >= 0
+              ? `${postNotice.slice(0, closeIdx)}${directiveBlock}\n${postNotice.slice(closeIdx)}`
+              : `${postNotice}${directiveBlock}`;
         }
 
         const recovered = injectPostCompactionContext(messages, {
@@ -1493,7 +1614,8 @@ export default Plugin.define({
               cachedBrief.checkpoint ||
                 cachedBrief.constraints?.length ||
                 cachedBrief.pitfalls?.length ||
-                cachedBrief.relevant?.length
+                cachedBrief.relevant?.length ||
+                cachedBrief.availableSpecs?.length
             );
           const coldNotice =
             autoBriefEnabled && hasBriefContent
@@ -1506,6 +1628,112 @@ export default Plugin.define({
           coldInjected = injectColdStartNotice(messages, coldNotice, COLD_START_TAG);
         }
 
+        // c2) 每轮伴随记忆与路径触发召回：仅追加到当前最后一条 user 消息，绝不改动历史前缀以保护 Prompt Cache
+        let ambientInjectedCount = 0;
+        if (ambientRecallEnabled && isEndpointHealthy(endpoint.url)) {
+          const turnCtx = extractTurnRecallContext(messages);
+          if (turnCtx) {
+            let recallState = ambientRecallStates.get(key);
+            if (!recallState) {
+              recallState = createAmbientRecallState();
+              ambientRecallStates.set(key, recallState);
+              capMap(ambientRecallStates, 200);
+            } else {
+              // LRU refresh
+              ambientRecallStates.delete(key);
+              ambientRecallStates.set(key, recallState);
+            }
+            if (turnCtx.userMsgSig !== recallState.lastUserMsgSig) {
+              recallState.turnIndex += 1;
+              recallState.lastUserMsgSig = turnCtx.userMsgSig;
+            }
+
+            const briefEntryIds = new Set<string>();
+            const hasInjectedBriefInMessages = messages
+              .slice(0, 4)
+              .some((m) => /(?:^|\n)[ \t]*<agent_memory>[ \t]*(?:\r?\n|$)/.test(textOfMessage(m)));
+            // 仅当当前窗口确实已注入 <agent_memory> 且仍在冷启动近 3 轮内时才排除简报条目，
+            // 避免旧会话续聊或长会话后期导致相关记忆被误排空
+            if (cachedBrief && hasInjectedBriefInMessages && recallState.turnIndex <= 3) {
+              for (const bucket of [
+                cachedBrief.constraints,
+                cachedBrief.pitfalls,
+                cachedBrief.relevant,
+              ]) {
+                for (const item of bucket || []) {
+                  if (item?.id) briefEntryIds.add(item.id);
+                }
+              }
+            }
+
+            const searchRes = await callSunsetTool(
+              endpoint,
+              "search_memory",
+              {
+                query: turnCtx.query,
+                ...(turnCtx.filePaths.length > 0 ? { filePaths: turnCtx.filePaths } : {}),
+                ...(defaultRole && defaultRole !== "shared" ? { role: defaultRole } : {}),
+                limit: 6,
+                recordHits: false,
+              },
+              450,
+              { affectHealth: false }
+            );
+            const rawEntries =
+              searchRes.ok &&
+              searchRes.data &&
+              typeof searchRes.data === "object" &&
+              Array.isArray((searchRes.data as Record<string, unknown>).entries)
+                ? ((searchRes.data as Record<string, unknown>).entries as AmbientRecallEntry[])
+                : [];
+            const selected = selectAmbientCandidates(rawEntries, recallState, {
+              excludeIds: briefEntryIds,
+              maxEntries: 5,
+              minScore: 24,
+              relativeScoreRatio: 0.45,
+              cooldownTurns: 8,
+            });
+            // 路线 A 兜底：若长期记忆库命中不足 2 条，顺带轻查 13_会话历史跨会话线索（排除当前会话）
+            let sessionHits: SessionRecallHit[] = [];
+            if (ambientSessionFallbackEnabled && selected.length < 2 && turnCtx.query) {
+              const sessRes = await callSunsetTool(
+                endpoint,
+                "search_sessions",
+                {
+                  query: turnCtx.query,
+                  excludeSessionId: safeSession,
+                  limit: 4,
+                },
+                350,
+                { affectHealth: false }
+              );
+              const rawSessions =
+                sessRes.ok &&
+                sessRes.data &&
+                typeof sessRes.data === "object" &&
+                Array.isArray((sessRes.data as Record<string, unknown>).sessions)
+                  ? ((sessRes.data as Record<string, unknown>).sessions as unknown[])
+                  : [];
+              sessionHits = selectSessionFallbackHits(rawSessions, recallState, {
+                excludeSessionId: safeSession,
+                maxSessions: 2,
+                cooldownTurns: 8,
+              });
+            }
+            if (selected.length > 0 || sessionHits.length > 0) {
+              const { block, renderedEntries, renderedSessionHits } =
+                formatRelevantMemoriesWithMeta(selected, { sessionHits });
+              if (block && injectAmbientMemoriesOnLastUser(messages, block)) {
+                markAmbientEntriesInjected(recallState, renderedEntries);
+                markSessionHitsInjected(recallState, renderedSessionHits);
+                ambientInjectedCount =
+                  renderedEntries.length + renderedSessionHits.length;
+              }
+            }
+          }
+        }
+        void ambientInjectedCount;
+
         // d) 长链路写入脉冲
         if (pulseInterval > 0) {
           const sinceWrite = countToolsSinceLastMemoryWrite(messages);
@@ -1513,7 +1741,7 @@ export default Plugin.define({
           const lastBucket = pulsedBuckets.get(key) || 0;
           if (bucket === 0 && lastBucket > 0) {
             pulsedBuckets.delete(key);
-            if (autoBriefEnabled) {
+            if (autoBriefEnabled || autoConsolidateEnabled) {
               void probeAndWarmBrief(endpoint, { force: true, timeoutMs: 1200 });
             }
           } else if (bucket > 0 && bucket > lastBucket) {
@@ -1655,7 +1883,6 @@ export default Plugin.define({
 
     // 3. OpenCode V2 事件流订阅：消费 AsyncIterable 事件流 + ctx.session.context({ sessionID })
     //    在最后一轮 Assistant 输出完成（session.idle）或 UI 点击 Rewind（session.updated/reverted）时立即同步 Sunset。
-    const abortController = new AbortController();
     const pendingEventTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const pendingEventKinds = new Map<string, "idle" | "revert" | "update">();
 
@@ -1673,6 +1900,8 @@ export default Plugin.define({
       const direct = sessionKeyOf(props, ev);
       if (direct && direct !== "default") return direct;
       for (const cand of [
+        asRecord(ev?.data)?.sessionID,
+        asRecord(ev?.durable)?.aggregateID,
         asRecord(props?.info)?.id,
         asRecord(props?.session)?.id,
         asRecord(ev?.info)?.id,
@@ -1702,31 +1931,155 @@ export default Plugin.define({
         pendingEventKinds.delete(sid);
         void (async () => {
           try {
-            if (abortController.signal.aborted || !archiveEnabled) return;
+            if (abortController.signal.aborted) return;
+            if (!archiveEnabled && !(runKind === "idle" && (autoMemoryEnabled || autoConsolidateEnabled))) {
+              return;
+            }
             const sessionCtx = lastSessionContext.get(sid);
-            if (!sessionCtx || !sessionCtx.endpoint.active) return;
+            if (
+              !sessionCtx ||
+              !sessionCtx.endpoint.active ||
+              !isEndpointHealthy(sessionCtx.endpoint.url)
+            ) {
+              return;
+            }
 
             const seqBefore = sessionContextSeq.get(sid) || 0;
             const fetched = await fetchSessionMessages(sid);
             if (!fetched) return;
             if ((sessionContextSeq.get(sid) || 0) !== seqBefore) return;
 
-            await ensureArchiveBaselineSynced(sid, sessionCtx.endpoint);
-            if ((sessionContextSeq.get(sid) || 0) !== seqBefore) return;
-            const st = getArchiveState(sid);
-            if (!st.diskBaselineSynced) return;
-            if (fetched.isModelContext) {
-              archiveTurnsAsync(
-                sid,
-                sessionCtx.endpoint,
-                fetched.messages,
-                runKind === "revert",
-                runKind === "revert"
-              );
-            } else if (runKind === "idle" && fetched.messages.length > 0) {
-              const lastMsg = fetched.messages[fetched.messages.length - 1];
-              const res = collectTrailingAssistantTurn(lastMsg, st);
-              void enqueueDualTranscriptWrite(sid, sessionCtx.endpoint, res);
+            if (archiveEnabled) {
+              await ensureArchiveBaselineSynced(sid, sessionCtx.endpoint);
+              if ((sessionContextSeq.get(sid) || 0) !== seqBefore) return;
+              const st = getArchiveState(sid);
+              if (st.diskBaselineSynced) {
+                if (fetched.isModelContext) {
+                  archiveTurnsAsync(
+                    sid,
+                    sessionCtx.endpoint,
+                    fetched.messages,
+                    runKind === "revert",
+                    runKind === "revert"
+                  );
+                } else if (runKind === "revert") {
+                  archiveTurnsAsync(
+                    sid,
+                    sessionCtx.endpoint,
+                    expandSessionStoreMessages(fetched.messages),
+                    true,
+                    true
+                  );
+                } else if (runKind === "idle" && fetched.messages.length > 0) {
+                  const lastMsg = fetched.messages[fetched.messages.length - 1];
+                  const res = collectTrailingAssistantTurn(lastMsg, st);
+                  void enqueueDualTranscriptWrite(sid, sessionCtx.endpoint, res);
+                }
+              }
+            }
+
+            // 路线 B：会话空闲时后台被动提炼长期记忆 + 达阈值时后台被动整理（复⽤宿主 ctx.generate.text，零阻塞）
+            let autoExtractSummary: Record<string, unknown> | undefined;
+            let autoConsolidateSummary: Record<string, unknown> | undefined;
+            if (runKind === "idle" && hostGenerateText && !abortController.signal.aborted) {
+              const toolCaller = (
+                name: string,
+                args: Record<string, unknown>,
+                timeoutMs = 5000
+              ) =>
+                callSunsetTool(sessionCtx.endpoint, name, args, timeoutMs, {
+                  affectHealth: true,
+                });
+
+              if (autoMemoryEnabled && fetched.messages.length >= 2) {
+                let amState = autoMemoryStates.get(sid);
+                if (!amState) {
+                  amState = createAutoMemoryState();
+                  autoMemoryStates.set(sid, amState);
+                  capMap(autoMemoryStates, 100);
+                }
+                const cached = briefCache.get(`${sessionCtx.endpoint.url}|${defaultRole}`)?.brief;
+                const existingTitles: string[] = [];
+                if (cached) {
+                  for (const bucket of [
+                    cached.constraints,
+                    cached.pitfalls,
+                    cached.relevant,
+                  ]) {
+                    for (const item of bucket || []) {
+                      if (item?.title) existingTitles.push(item.title);
+                    }
+                  }
+                }
+                const extractRes = await runPassiveMemoryExtraction({
+                  messages: fetched.messages,
+                  state: amState,
+                  generateText: hostGenerateText,
+                  callSunsetTool: toolCaller,
+                  role: defaultRole,
+                  existingTitles,
+                });
+                autoExtractSummary = extractRes;
+                if (
+                  (extractRes.saved > 0 || extractRes.skipped === "model_already_saved") &&
+                  (autoBriefEnabled || autoConsolidateEnabled)
+                ) {
+                  await probeAndWarmBrief(sessionCtx.endpoint, {
+                    force: true,
+                    timeoutMs: 1200,
+                  });
+                }
+              }
+
+              const epUrl = sessionCtx.endpoint.url;
+              const cachedAfter = briefCache.get(`${epUrl}|${defaultRole}`)?.brief;
+              const consolidationDue = cachedAfter?.consolidation?.recommended === true;
+              const nextAllowedAt = autoConsolidateNextAllowedAt.get(epUrl) || 0;
+              if (
+                autoConsolidateEnabled &&
+                consolidationDue &&
+                isEndpointHealthy(epUrl) &&
+                !autoConsolidateInFlight.has(epUrl) &&
+                Date.now() >= nextAllowedAt
+              ) {
+                autoConsolidateInFlight.add(epUrl);
+                // 基础冷却 30 分钟；失败时按 agy 退避曲线 30min * 2^min(n-1, 4) 指数退避，封顶 8 小时
+                const baseCooldownMs = 30 * 60_000;
+                autoConsolidateNextAllowedAt.set(epUrl, Date.now() + baseCooldownMs);
+                capMap(autoConsolidateNextAllowedAt, 32);
+                try {
+                  const consRes = await runPassiveMemoryConsolidation({
+                    generateText: hostGenerateText,
+                    callSunsetTool: toolCaller,
+                  });
+                  autoConsolidateSummary = consRes;
+                  const benignSkip =
+                    consRes.skipped === "not_due" ||
+                    consRes.skipped === "nothing_to_consolidate" ||
+                    consRes.skipped === "no_ops";
+                  if (consRes.consolidated) {
+                    autoConsolidateFailures.delete(epUrl);
+                    autoConsolidateNextAllowedAt.set(epUrl, Date.now() + baseCooldownMs);
+                    if (autoBriefEnabled || autoConsolidateEnabled) {
+                      void probeAndWarmBrief(sessionCtx.endpoint, {
+                        force: true,
+                        timeoutMs: 1200,
+                      });
+                    }
+                  } else if (!benignSkip) {
+                    const failCount = (autoConsolidateFailures.get(epUrl) || 0) + 1;
+                    autoConsolidateFailures.set(epUrl, failCount);
+                    capMap(autoConsolidateFailures, 32);
+                    const backoffMs = Math.min(
+                      8 * 60 * 60_000,
+                      baseCooldownMs * Math.pow(2, Math.min(failCount - 1, 4))
+                    );
+                    autoConsolidateNextAllowedAt.set(epUrl, Date.now() + backoffMs);
+                  }
+                } finally {
+                  autoConsolidateInFlight.delete(epUrl);
+                }
+              }
             }
 
             if (debugEnabled) {
@@ -1737,6 +2090,8 @@ export default Plugin.define({
                   sid,
                   isModelContext: fetched.isModelContext,
                   fetchedCount: fetched.messages.length,
+                  ...(autoExtractSummary ? { autoMemory: autoExtractSummary } : {}),
+                  ...(autoConsolidateSummary ? { autoConsolidate: autoConsolidateSummary } : {}),
                   ...(lastContextSnapshot ? { lastContext: lastContextSnapshot } : {}),
                 },
                 debugEnabled
@@ -1752,11 +2107,17 @@ export default Plugin.define({
 
     const handleRuntimeEvent = (rawEvent: unknown): void => {
       try {
-        if (!archiveEnabled || abortController.signal.aborted) return;
+        if (
+          abortController.signal.aborted ||
+          (!archiveEnabled && !autoMemoryEnabled && !autoConsolidateEnabled)
+        ) {
+          return;
+        }
         const ev = asRecord(rawEvent);
         if (!ev) return;
         const evType = String(ev.type ?? "");
-        const props = asRecord(ev.properties) ?? asRecord(ev.payload) ?? ev;
+        const props =
+          asRecord(ev.data) ?? asRecord(ev.properties) ?? asRecord(ev.payload) ?? ev;
         const statusStr = String(
           asRecord(props?.status)?.type ?? props?.status ?? ""
         ).toLowerCase();
@@ -1766,6 +2127,9 @@ export default Plugin.define({
         );
         const isIdle =
           evType === "session.idle" ||
+          evType === "session.execution.succeeded" ||
+          evType === "session.execution.completed" ||
+          evType === "session.execution.ended" ||
           (evType === "session.status" && statusStr === "idle");
         const isRevert =
           evType === "session.reverted" ||
@@ -1821,6 +2185,9 @@ export default Plugin.define({
     const eventBus = asRecord(ctxRecord?.event);
     if (eventBus && typeof eventBus.subscribe === "function") {
       const watchTypes = [
+        "session.execution.succeeded",
+        "session.execution.completed",
+        "session.execution.ended",
         "session.idle",
         "session.status",
         "session.updated",

@@ -123,6 +123,8 @@ export function parseArgs(argv) {
     pulseInterval: undefined,
     autoCheckpoint: undefined,
     coldStart: undefined,
+    autoMemory: undefined,
+    autoConsolidate: undefined,
     enabled: undefined,
     toggleAction: null,
     writeConfig: true,
@@ -178,6 +180,14 @@ export function parseArgs(argv) {
       args.autoCheckpoint = false;
     } else if (token === '--no-cold-start') {
       args.coldStart = false;
+    } else if (token === '--auto-memory') {
+      args.autoMemory = true;
+    } else if (token === '--no-auto-memory') {
+      args.autoMemory = false;
+    } else if (token === '--auto-consolidate') {
+      args.autoConsolidate = true;
+    } else if (token === '--no-auto-consolidate') {
+      args.autoConsolidate = false;
     } else if (token === '--enable') {
       args.enabled = true;
       args.toggleAction = 'enable';
@@ -283,6 +293,8 @@ function buildOptionsPatch(opts) {
   if (opts.pulseInterval !== undefined) patch.pulseInterval = opts.pulseInterval;
   if (opts.autoCheckpoint === false) patch.autoCheckpoint = false;
   if (opts.coldStart === false) patch.coldStart = false;
+  if (typeof opts.autoMemory === 'boolean') patch.autoMemory = opts.autoMemory;
+  if (typeof opts.autoConsolidate === 'boolean') patch.autoConsolidate = opts.autoConsolidate;
   return patch;
 }
 
@@ -353,6 +365,33 @@ async function resolveArtifactSource(packageRoot, dryRun) {
   throw new Error('未找到可用的插件产物（dist/index.mjs 或完整 src/*.ts）');
 }
 
+function resolvePluginsKey(config) {
+  if (Array.isArray(config.plugins) && config.plugins.some(isSunsetPluginEntry)) {
+    return 'plugins';
+  }
+  if (Array.isArray(config.plugin) && config.plugin.some(isSunsetPluginEntry)) {
+    return 'plugin';
+  }
+  if (Array.isArray(config.plugins)) return 'plugins';
+  if (Array.isArray(config.plugin)) return 'plugin';
+  return 'plugins';
+}
+
+function extractEntryOptions(entry) {
+  if (Array.isArray(entry) && entry[1] && typeof entry[1] === 'object' && !Array.isArray(entry[1])) {
+    return entry[1];
+  }
+  if (entry && typeof entry === 'object' && entry.options && typeof entry.options === 'object' && !Array.isArray(entry.options)) {
+    return entry.options;
+  }
+  return {};
+}
+
+function entryHasAuthToken(entry) {
+  const entryOpts = extractEntryOptions(entry);
+  return typeof entryOpts.authToken === 'string' && entryOpts.authToken.trim().length > 0;
+}
+
 export async function installPlugin(rawOptions = {}) {
   const opts = {
     mode: 'global',
@@ -415,16 +454,15 @@ export async function installPlugin(rawOptions = {}) {
     const config = fs.existsSync(configPath)
       ? parseJsonc(fs.readFileSync(configPath, 'utf8'))
       : {};
-    const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+    const pluginsKey = resolvePluginsKey(config);
+    const otherKey = pluginsKey === 'plugins' ? 'plugin' : 'plugins';
+    const list = Array.isArray(config[pluginsKey]) ? [...config[pluginsKey]] : [];
     const optionsPatch = buildOptionsPatch(opts);
     const existingIdx = list.findIndex(isSunsetPluginEntry);
 
     if (existingIdx >= 0) {
       const prev = list[existingIdx];
-      const prevOpts =
-        prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
-          ? prev.options
-          : {};
+      const prevOpts = extractEntryOptions(prev);
       const mergedOpts = { ...prevOpts, ...optionsPatch };
       if (
         optionsPatch.sunsetUrl &&
@@ -434,10 +472,17 @@ export async function installPlugin(rawOptions = {}) {
       ) {
         delete mergedOpts.authToken;
       }
-      list[existingIdx] =
-        Object.keys(mergedOpts).length > 0
-          ? { package: resolvedPackageRef, options: mergedOpts }
-          : { package: resolvedPackageRef };
+      if (Array.isArray(prev)) {
+        list[existingIdx] =
+          Object.keys(mergedOpts).length > 0
+            ? [resolvedPackageRef, mergedOpts]
+            : resolvedPackageRef;
+      } else {
+        list[existingIdx] =
+          Object.keys(mergedOpts).length > 0
+            ? { package: resolvedPackageRef, options: mergedOpts }
+            : { package: resolvedPackageRef };
+      }
       // Deduplicate any extra historical entries
       for (let i = list.length - 1; i > existingIdx; i -= 1) {
         if (isSunsetPluginEntry(list[i])) list.splice(i, 1);
@@ -450,18 +495,18 @@ export async function installPlugin(rawOptions = {}) {
       );
     }
 
-    config.plugins = list;
+    config[pluginsKey] = list;
+    if (Array.isArray(config[otherKey])) {
+      config[otherKey] = config[otherKey].filter((item) => !isSunsetPluginEntry(item));
+    }
     configUpdated = true;
     if (!opts.dryRun) {
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      const hasToken = list.some(
-        (entry) =>
-          entry &&
-          typeof entry === 'object' &&
-          entry.options &&
-          typeof entry.options.authToken === 'string' &&
-          entry.options.authToken.trim().length > 0
-      );
+      const allEntries = [
+        ...list,
+        ...(Array.isArray(config[otherKey]) ? config[otherKey] : []),
+      ];
+      const hasToken = allEntries.some(entryHasAuthToken);
       fs.writeFileSync(
         configPath,
         `${JSON.stringify(config, null, 2)}\n`,
@@ -511,10 +556,7 @@ export function setPluginEnabled(rawOptions = {}) {
   }
 
   const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
-  const pluginsKey =
-    !Array.isArray(config.plugins) && Array.isArray(config.plugin)
-      ? 'plugin'
-      : 'plugins';
+  const pluginsKey = resolvePluginsKey(config);
   const list = Array.isArray(config[pluginsKey]) ? [...config[pluginsKey]] : [];
   const idx = list.findIndex(isSunsetPluginEntry);
   if (idx < 0) {
@@ -522,12 +564,7 @@ export function setPluginEnabled(rawOptions = {}) {
   }
 
   const prev = list[idx];
-  const prevOpts =
-    Array.isArray(prev) && prev[1] && typeof prev[1] === 'object'
-      ? prev[1]
-      : prev && typeof prev === 'object' && prev.options && typeof prev.options === 'object'
-        ? prev.options
-        : {};
+  const prevOpts = extractEntryOptions(prev);
   const fallbackPkgRef =
     target.mode === 'project'
       ? (() => {
@@ -585,15 +622,17 @@ export function uninstallPlugin(rawOptions = {}) {
     configPath = findConfigFile(target.baseDir, target.mode);
     if (fs.existsSync(configPath)) {
       const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
-      if (Array.isArray(config.plugins)) {
-        const filtered = config.plugins.filter((item) => !isSunsetPluginEntry(item));
-        if (filtered.length !== config.plugins.length) {
-          removedFromConfig = true;
-          config.plugins = filtered;
-          if (!opts.dryRun) {
-            fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+      for (const key of ['plugins', 'plugin']) {
+        if (Array.isArray(config[key])) {
+          const filtered = config[key].filter((item) => !isSunsetPluginEntry(item));
+          if (filtered.length !== config[key].length) {
+            removedFromConfig = true;
+            config[key] = filtered;
           }
         }
+      }
+      if (removedFromConfig && !opts.dryRun) {
+        fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
       }
     }
   }
@@ -626,6 +665,10 @@ function printHelp() {
   --pulse-interval <n>      设置写入脉冲步数阈值（0 表示关闭）
   --no-auto-checkpoint      关闭压缩自动镜像 checkpoint
   --no-cold-start           关闭首轮冷启动提示
+  --auto-memory             开启后台被动提炼长期记忆（默认关闭，与 agy 一致）
+  --no-auto-memory          显式关闭后台被动提炼长期记忆
+  --auto-consolidate        开启脏写达阈值时后台自动整理记忆（默认开启）
+  --no-auto-consolidate     关闭后台自动整理记忆
 
 其它参数：
   --enable                  启用插件（写入 options.enabled = true，免删文件）

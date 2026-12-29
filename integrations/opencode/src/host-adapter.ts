@@ -1,5 +1,5 @@
 import type { ToolCallDescriptor, ToolTextHandle } from "./archive-types.ts";
-import { compactFieldText } from "./redact.ts";
+import { COMPACTION_TEMPLATE_BLOCK_RE, compactFieldText } from "./redact.ts";
 
 export function isToolDiscoveryItem(item: unknown): boolean {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
@@ -359,10 +359,18 @@ export function registerToolCallLabels(
   }
 }
 
-export function looksLikeCompactionMessage(msg: unknown, text: string): boolean {
+export function looksLikeCompactionMessage(msg: unknown, rawText: string): boolean {
+  const text = rawText.includes("请按以下 8 段续作摘要结构输出")
+    ? rawText.replace(COMPACTION_TEMPLATE_BLOCK_RE, "").trim()
+    : rawText;
+  if (!text) return false;
   if (
     (text.includes("## Objective") && text.includes("## Work State")) ||
     (text.includes("## Important Context") && text.includes("## Next Move")) ||
+    (text.includes("## Task Overview") &&
+      (text.includes("## Done") ||
+        text.includes("## Active Context") ||
+        text.includes("## Next Steps"))) ||
     text.includes("<conversation-checkpoint>")
   ) {
     return true;
@@ -372,6 +380,106 @@ export function looksLikeCompactionMessage(msg: unknown, text: string): boolean 
   const lower = text.toLowerCase();
   const openIdx = lower.indexOf("<summary>");
   return openIdx >= 0 && lower.indexOf("</summary>", openIdx + 9) >= 0;
+}
+
+/**
+ * 将 OpenCode V2.6+ 会话存储形态中折叠在 assistant.content[type="tool"] 的工具调用/结果
+ * 展开为与模型上下文等价的 assistant(tool-call) + tool(tool-result) + assistant 序列，
+ * 供 session.revert 等非模型上下文事件同步 Rewind。
+ */
+export function expandSessionStoreMessages(messages: unknown[]): unknown[] {
+  if (!Array.isArray(messages)) return [];
+  const out: unknown[] = [];
+  for (const item of messages) {
+    if (!item || typeof item !== "object") {
+      out.push(item);
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (rec.role !== "assistant" || !Array.isArray(rec.content)) {
+      out.push(item);
+      continue;
+    }
+    const hasToolPart = rec.content.some((part) => {
+      if (!part || typeof part !== "object") return false;
+      const p = part as Record<string, unknown>;
+      return (
+        String(p.type ?? "").toLowerCase() === "tool" &&
+        Boolean(p.state && typeof p.state === "object")
+      );
+    });
+    if (!hasToolPart) {
+      out.push(item);
+      continue;
+    }
+
+    let pendingParts: unknown[] = [];
+    for (const part of rec.content) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      const isV2Tool =
+        String(p.type ?? "").toLowerCase() === "tool" &&
+        Boolean(p.state && typeof p.state === "object");
+      if (!isV2Tool) {
+        pendingParts.push(part);
+        continue;
+      }
+      const st = p.state as Record<string, unknown>;
+      const callId =
+        (typeof p.callID === "string" && p.callID.trim()) ||
+        getToolBlockCallId(p) ||
+        "";
+      const toolName =
+        (typeof p.tool === "string" && p.tool.trim()) ||
+        (typeof p.name === "string" && p.name.trim()) ||
+        "tool";
+      const inputVal = st.input !== undefined ? st.input : p.input;
+      pendingParts.push({
+        type: "tool-call",
+        ...(callId ? { toolCallId: callId } : {}),
+        toolName,
+        ...(inputVal !== undefined ? { input: inputVal } : {}),
+      });
+      out.push({
+        role: "assistant",
+        content: pendingParts,
+      });
+      pendingParts = [];
+
+      const outputVal =
+        st.output !== undefined
+          ? st.output
+          : st.result !== undefined
+            ? st.result
+            : st.error;
+      const hasStateContent = st.content !== undefined;
+      const hasStateFiles = Array.isArray(st.files) && st.files.length > 0;
+      const hasStateAttachments = Array.isArray(st.attachments) && st.attachments.length > 0;
+      if (outputVal !== undefined || hasStateContent || hasStateFiles || hasStateAttachments) {
+        out.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              ...(callId ? { toolCallId: callId } : {}),
+              toolName,
+              ...(outputVal !== undefined ? { output: outputVal } : {}),
+              ...(hasStateContent ? { content: st.content } : {}),
+              ...(hasStateFiles ? { files: st.files } : {}),
+              ...(hasStateAttachments ? { attachments: st.attachments } : {}),
+            },
+          ],
+        });
+      }
+    }
+    if (pendingParts.length > 0) {
+      out.push({
+        role: "assistant",
+        content: pendingParts,
+      });
+    }
+  }
+  return out;
 }
 
 export function normalizeContextMessages(raw: unknown): unknown[] | null {
@@ -393,8 +501,12 @@ export function normalizeContextMessages(raw: unknown): unknown[] | null {
     }
   }
   if (!list) return null;
-  return list.map((item) => {
-    if (!item || typeof item !== "object") return item;
+  const normalized: unknown[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") {
+      normalized.push(item);
+      continue;
+    }
     const rec = item as Record<string, unknown>;
     const info =
       rec.info && typeof rec.info === "object"
@@ -411,13 +523,43 @@ export function normalizeContextMessages(raw: unknown): unknown[] | null {
         : Array.isArray(info.attachments)
           ? info.attachments
           : null;
-      return {
+      normalized.push({
         role: info.role,
         content: rec.parts,
         ...(filesArr ? { files: filesArr } : {}),
         ...(attsArr ? { attachments: attsArr } : {}),
-      };
+      });
+      continue;
     }
-    return item;
-  });
+
+    // OpenCode V2.6+ ctx.session.context() 形态：
+    // { type: "user", text: "...", files: [...] }
+    // { type: "assistant", content: [{ type: "reasoning"|"text"|... }] }
+    // { type: "tool", content: [...] }
+    // { type: "idle", outcome: "succeeded" }（非消息控制事件，需过滤）
+    if (typeof rec.role !== "string" && typeof rec.type === "string") {
+      const t = rec.type.toLowerCase();
+      if (t === "user" || t === "assistant" || t === "tool" || t === "system") {
+        const content =
+          rec.content !== undefined
+            ? rec.content
+            : typeof rec.text === "string"
+              ? [{ type: "text", text: rec.text }]
+              : Array.isArray(rec.parts)
+                ? rec.parts
+                : "";
+        normalized.push({
+          ...rec,
+          role: t,
+          content,
+        });
+        continue;
+      }
+      // 过滤 OpenCode V2 控制事件（如 type: "idle"），避免污染归档和轮次计数
+      continue;
+    }
+
+    normalized.push(item);
+  }
+  return normalized;
 }

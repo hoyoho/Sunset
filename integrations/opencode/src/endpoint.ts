@@ -258,15 +258,19 @@ function extractBearerToken(
       if (k.toLowerCase() === "authorization" && typeof v === "string") {
         const trimmed = expandEnvPlaceholders(v, env).trim();
         if (!trimmed) continue;
-        return trimmed.replace(/^bearer\s+/i, "").trim();
+        const token = trimmed.replace(/^bearer(?:\s+|$)/i, "").trim();
+        if (!token) continue;
+        return token;
       }
     }
   }
   if (typeof serverCfg.authToken === "string" && serverCfg.authToken.trim()) {
-    return expandEnvPlaceholders(serverCfg.authToken, env).trim();
+    const token = expandEnvPlaceholders(serverCfg.authToken, env).trim();
+    if (token) return token;
   }
   if (typeof serverCfg.token === "string" && serverCfg.token.trim()) {
-    return expandEnvPlaceholders(serverCfg.token, env).trim();
+    const token = expandEnvPlaceholders(serverCfg.token, env).trim();
+    if (token) return token;
   }
   return "";
 }

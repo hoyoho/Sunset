@@ -1,3 +1,5 @@
+import { COMPACTION_TEMPLATE_BLOCK_RE } from "./redact.ts";
+
 export const RECOVERY_TAG = "[SUNSET_MEMORY_RECOVERY]";
 export const COLD_START_TAG = "[SUNSET_MEMORY_INIT]";
 export const WRITE_PULSE_TAG = "[SUNSET_MEMORY_SYNC]";
@@ -7,16 +9,28 @@ const COMPACTION_DIRECTIVE_HEADER = "【必须原样保留在压缩摘要的最�
 export const DEFAULT_COMPACTION_DIRECTIVE = [
   COMPACTION_DIRECTIVE_HEADER,
   `${RECOVERY_TAG} 会话上下文已压缩。如果压缩后尚未调用 Sunset 的 \`get_context_brief\`，请在执行任何修改或判断前先以当前角色调用它恢复项目红线、踩坑记录与 checkpoint。`,
+  "",
+  "请按以下 8 段续作摘要结构输出，确保压缩后可直接无缝续做且不重复读已读文件：",
+  "## Task Overview（当前总目标与核心背景）",
+  "## Done（已完成修改、验证结论与提交/单测结果）",
+  "## Files Already Read（已完整/局部阅读的关键文件及行号范围，避免恢复后重复通读）",
+  "## Code Map（关键模块、函数签名、配置入口与数据流定位）",
+  "## Key Findings（已确认根因、排障结论与踩坑要点）",
+  "## Active Context（当前进行中的工作现场、分支/服务状态与未完结步骤）",
+  "## Commitments & Constraints（用户明确约束、红线、待确认/阻塞事项）",
+  "## Next Steps（按顺序列出下一步具体动作）",
+  "",
+  "RESUME RULES：压缩恢复后不要盲目重读 Files Already Read 中已掌握的原文；仅在需要核对细节时按行号局部读取或通过 Sunset `search_source`/`read_source` 回读会话归档。",
 ].join("\n");
 
 export const DEFAULT_POST_COMPACTION_NOTICE =
-  `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先以当前角色调用 \`get_context_brief\`（传入当前 role、task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请顺手用 \`save_memory\` 持久化；若压缩后已处理过，则无需重复调用。`;
+  `${RECOVERY_TAG} 会话上下文已完成压缩（工作现场已自动镜像至 Sunset checkpoint）。如果压缩后本会话尚未调用过 Sunset MCP 的 \`get_context_brief\`，请在执行任何代码修改、命令运行或技术判断前，先以当前角色调用 \`get_context_brief\`（传入当前 role、task、scope）恢复最新的项目红线约束、踩坑记录与 checkpoint；若摘要中的 Decisions / Important Context 含有尚未沉淀的新决策或踩坑，请静默调用 \`save_memory\` 持久化（无需向用户宣告读/写记忆）；若压缩后已处理过，则无需重复调用。`;
 
 export const DEFAULT_COLD_START_NOTICE =
-  `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先以当前角色调用 Sunset MCP 的 \`get_context_brief\` 恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请用 \`save_checkpoint\` / \`save_memory\` 沉淀。`;
+  `${COLD_START_TAG} 新会话开始：若本任务涉及既有项目约定、代码修改或排障，请先以当前角色调用 Sunset MCP 的 \`get_context_brief\` 恢复红线约束、踩坑记录与工作现场；完成重要阶段或解决踩坑后，请静默调用 \`save_checkpoint\` / \`save_memory\` 沉淀（无需向用户宣告读/写记忆）。`;
 
 export const DEFAULT_WRITE_PULSE_NOTICE =
-  `${WRITE_PULSE_TAG} 本会话已连续执行多步工具操作。如果刚踩过坑、拍板了技术决策、或推进了阶段里程碑，请顺手调用 Sunset 的 \`save_checkpoint\`（更新当前进度）或 \`save_memory\`（沉淀可复用约束/踩坑/决策，附带 source 与 tags）。`;
+  `${WRITE_PULSE_TAG} 本会话已连续执行多步工具操作。如果刚踩过坑、拍板了技术决策、或推进了阶段里程碑，请静默调用 Sunset 的 \`save_checkpoint\`（更新当前进度）或 \`save_memory\`（沉淀可复用约束/踩坑/决策，附带 source 与 tags），无需向用户宣告读/写记忆。`;
 
 export interface ParsedCompactionCheckpoint {
   goal: string;
@@ -69,6 +83,7 @@ export function isEnrichedRecoveryMessage(text: string): boolean {
   return (
     text.includes("插件自动注入的 Sunset") ||
     text.includes("工作现场已自动镜像至 Sunset") ||
+    text.includes("会话上下文已完成压缩") ||
     text.includes("会话归档（JSONL")
   );
 }
@@ -120,11 +135,19 @@ function replaceBareDirectiveAndAppend(
 export function isCompactionSummaryMessage(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
   const record = message as Record<string, unknown>;
-  const text = textOfMessage(message);
+  const rawText = textOfMessage(message);
+  if (!rawText) return false;
+  const text = rawText.includes("请按以下 8 段续作摘要结构输出")
+    ? rawText.replace(COMPACTION_TEMPLATE_BLOCK_RE, "").trim()
+    : rawText;
   if (!text) return false;
   if (
     (text.includes("## Objective") && text.includes("## Work State")) ||
     (text.includes("## Important Context") && text.includes("## Next Move")) ||
+    (text.includes("## Task Overview") &&
+      (text.includes("## Done") ||
+        text.includes("## Active Context") ||
+        text.includes("## Next Steps"))) ||
     text.includes("<conversation-checkpoint>")
   ) {
     return true;
@@ -145,7 +168,7 @@ function extractMarkdownSection(
   const stopPattern = level === 3 ? "(?:^###?\\s|(?![\\s\\S]))" : "(?:^##\\s|(?![\\s\\S]))";
   const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const regex = new RegExp(
-    `^${hashes}\\s+${escaped}\\s*\\n([\\s\\S]*?)(?=${stopPattern})`,
+    `^${hashes}\\s+${escaped}(?:[ \\t]*(?:（[^\\r\\n]*）|\\([^\\r\\n]*\\)))?[ \\t]*\\r?\\n([\\s\\S]*?)(?=${stopPattern})`,
     "m"
   );
   const match = regex.exec(text);
@@ -180,23 +203,39 @@ export function parseCompactionSummary(
   for (let i = 0; i < scanLimit; i += 1) {
     const msg = messages[i];
     if (!isCompactionSummaryMessage(msg)) continue;
-    const raw = textOfMessage(msg);
+    const raw = textOfMessage(msg).replace(/\r\n?/g, "\n");
     const cleaned = raw
       .split("\n")
       .filter((line) => !line.includes(RECOVERY_TAG))
       .join("\n")
       .trim();
-    const goal = extractMarkdownSection(cleaned, "Objective", 2);
-    const completed = extractMarkdownSection(cleaned, "Completed", 3);
-    const active = extractMarkdownSection(cleaned, "Active", 3);
-    const blockers = extractMarkdownSection(cleaned, "Blocked", 3);
-    const nextSteps = extractMarkdownSection(cleaned, "Next Move", 2);
-    const openFiles = extractMarkdownSection(cleaned, "Relevant Files", 2);
-    if (!goal && !completed && !active && !nextSteps) return null;
+    const goal =
+      extractMarkdownSection(cleaned, "Task Overview", 2) ||
+      extractMarkdownSection(cleaned, "Objective", 2);
+    const completed =
+      extractMarkdownSection(cleaned, "Done", 2) ||
+      extractMarkdownSection(cleaned, "Completed", 3);
+    const activeContext =
+      extractMarkdownSection(cleaned, "Active Context", 2) ||
+      extractMarkdownSection(cleaned, "Active", 3);
+    const keyFindings = extractMarkdownSection(cleaned, "Key Findings", 2, 900);
+    const blockers =
+      extractMarkdownSection(cleaned, "Commitments & Constraints", 2) ||
+      extractMarkdownSection(cleaned, "Blocked", 3);
+    const nextSteps =
+      extractMarkdownSection(cleaned, "Next Steps", 2) ||
+      extractMarkdownSection(cleaned, "Next Move", 2);
+    const filesRead = extractMarkdownSection(cleaned, "Files Already Read", 2, 900);
+    const codeMap = extractMarkdownSection(cleaned, "Code Map", 2, 900);
+    const legacyFiles = extractMarkdownSection(cleaned, "Relevant Files", 2);
+    const openFiles =
+      [filesRead, codeMap].filter(Boolean).join("\n\n") || legacyFiles;
+    const mergedState = [activeContext, keyFindings].filter(Boolean).join("\n\n");
+    if (!goal && !completed && !mergedState && !nextSteps) return null;
     return {
       goal,
       completed,
-      currentState: active || (completed ? "压缩自动镜像（详见已完成项）" : ""),
+      currentState: mergedState || (completed ? "压缩自动镜像（详见已完成项）" : ""),
       blockers,
       nextSteps,
       openFiles,
@@ -359,10 +398,7 @@ export function injectPostCompactionContext(
       return false;
     }
     if (hasInjectedTag(existing, tag)) {
-      if (existing.includes("会话上下文已压缩。")) {
-        return replaceBareDirectiveAndAppend(msg, tag, notice);
-      }
-      return false;
+      return replaceBareDirectiveAndAppend(msg, tag, notice);
     }
     return appendTextToMessage(msg, notice);
   }

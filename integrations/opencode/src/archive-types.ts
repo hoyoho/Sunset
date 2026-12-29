@@ -117,10 +117,24 @@ export interface BriefCheckpointLike {
   updatedAt?: string;
 }
 
+export interface BriefSpecLike {
+  category?: string;
+  document?: string;
+}
+
+export interface BriefConsolidationLike {
+  dirtyWrites?: number;
+  threshold?: number;
+  recommended?: boolean;
+  lastConsolidatedAt?: string;
+}
+
 export interface ContextBriefLike {
   role?: string;
   checkpoint?: BriefCheckpointLike | null;
   constraints?: BriefEntryLike[];
   pitfalls?: BriefEntryLike[];
   relevant?: BriefEntryLike[];
+  availableSpecs?: BriefSpecLike[];
+  consolidation?: BriefConsolidationLike;
 }
