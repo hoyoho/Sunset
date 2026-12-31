@@ -78,6 +78,7 @@ app.whenReady().then(async () => {
     currentSource = ${JSON.stringify(sampleMarkdown)};
     showSource = false;
     editorCtrl.resetDraft();
+    editorCtrl.destroy();
     renderMarkdown();
     editorCtrl.updateEditControls();
   `);
@@ -329,7 +330,113 @@ app.whenReady().then(async () => {
   assert.equal(lineOutline.length, 3);
   assert.ok(lineOutline.every((item) => item.line !== undefined && item.pos === undefined));
 
-  console.log('源码闪烁光标、4主题配色、代码块双向交互、零冗余派发与 AST 大纲同步验证通过');
+  // 4. 外部 MCP 修改当前查看文档时就地增量渲染，保持滚动条与编辑器实例不跳回开头
+  const longLines = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 段：用于验证滚动条保持在原位不被 MCP 刷新重置。`);
+  const longDocV1 = ['# 长文档标题', '', ...longLines, '', '尾部标记-OLD'].join('\n\n');
+  const longDocV2 = longDocV1.replace('尾部标记-OLD', '尾部标记-NEW-BY-MCP');
+  const longDocV3 = longDocV2.replace('尾部标记-NEW-BY-MCP', '尾部标记-V3-SOURCE');
+  const longDocV4 = longDocV3.replace('尾部标记-V3-SOURCE', '尾部标记-V4-READONLY');
+
+  await run(`(() => {
+    const filePath = 'D:/proj/12_综合目录/长文档/长文档.md';
+    const snap = { fileName: '长文档.md', filePath, version: '0.1' };
+    window.__mockDiskContent = ${JSON.stringify(longDocV1)};
+    window.sunset = {
+      scanFolder: async () => ({ exists: true, versions: [snap] }),
+      readMarkdown: async () => ({ content: window.__mockDiskContent, comments: [] }),
+      getDocumentState: async () => ({ status: currentDocStatus }),
+      getCapabilities: async () => currentCapabilities,
+      reportViewContext: () => {},
+    };
+    rootDirectory = 'D:/proj';
+    selectedFolder = { name: '长文档', path: 'D:/proj/12_综合目录/长文档', children: [] };
+    treeView.findNodeByPath = () => selectedFolder;
+    currentSnapshot = snap;
+    documentVersions = [snap];
+    currentDocStatus = 'editable';
+    currentSource = window.__mockDiskContent;
+    showSource = false;
+    editorCtrl.resetDraft();
+    editorCtrl.destroy();
+    renderMarkdown();
+  })()`);
+  await run(waitFrames);
+
+  // 4a. WYSIWYG 模式：滚动到 600px，模拟 MCP 改写尾部，校验同一 EditorView 实例、首标题 DOM 节点未重建且滚动条保持原位
+  const wysiwygRefresh = await run(`(async () => {
+    const editorBefore = editorCtrl.getActiveEditor();
+    const h1Before = markdownEl.querySelector('h1');
+    docScrollEl.scrollTop = 600;
+    const targetTop = docScrollEl.scrollTop;
+    window.__mockDiskContent = ${JSON.stringify(longDocV2)};
+    await refreshAfterFilesystemChange();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      targetTop,
+      afterTop: docScrollEl.scrollTop,
+      sameEditor: editorCtrl.getActiveEditor() === editorBefore,
+      sameH1Node: markdownEl.querySelector('h1') === h1Before,
+      hasNewText: editorCtrl.getActiveEditor().getValue().includes('尾部标记-NEW-BY-MCP'),
+      dirty: editorCtrl.isDirty(),
+    };
+  })()`);
+  assert.ok(wysiwygRefresh.targetTop >= 400, `长文档应可向下滚动，实际: ${wysiwygRefresh.targetTop}`);
+  assert.equal(wysiwygRefresh.sameEditor, true, 'WYSIWYG 模式下 MCP 刷新应就地更新而非销毁重建编辑器');
+  assert.equal(wysiwygRefresh.sameH1Node, true, '未改动区块的 DOM 节点应原地保留');
+  assert.ok(Math.abs(wysiwygRefresh.afterTop - wysiwygRefresh.targetTop) <= 2, `WYSIWYG 滚动条不应跳回开头: ${wysiwygRefresh.targetTop} -> ${wysiwygRefresh.afterTop}`);
+  assert.equal(wysiwygRefresh.hasNewText, true);
+  assert.equal(wysiwygRefresh.dirty, false);
+
+  // 4b. 源码模式：滚动到 600px，模拟 MCP 改写尾部，校验同一 CodeMirror 实例且滚动条不重置
+  await run('document.getElementById("source-toggle").click()');
+  await run(waitFrames);
+  const sourceRefresh = await run(`(async () => {
+    const editorBefore = editorCtrl.getActiveEditor();
+    const scroller = editorBefore.view.scrollDOM;
+    const useCmScroll = scroller.scrollHeight > scroller.clientHeight + 20;
+    const scrollTarget = useCmScroll ? scroller : docScrollEl;
+    scrollTarget.scrollTop = 600;
+    const targetTop = scrollTarget.scrollTop;
+    window.__mockDiskContent = ${JSON.stringify(longDocV3)};
+    await refreshAfterFilesystemChange();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      targetTop,
+      afterTop: scrollTarget.scrollTop,
+      sameEditor: editorCtrl.getActiveEditor() === editorBefore,
+      hasNewText: editorCtrl.getActiveEditor().getValue().includes('尾部标记-V3-SOURCE'),
+      dirty: editorCtrl.isDirty(),
+    };
+  })()`);
+  assert.ok(sourceRefresh.targetTop >= 400, `源码模式长文档应可向下滚动，实际: ${sourceRefresh.targetTop}`);
+  assert.equal(sourceRefresh.sameEditor, true, '源码模式下 MCP 刷新应就地增量更新');
+  assert.ok(Math.abs(sourceRefresh.afterTop - sourceRefresh.targetTop) <= 2, `源码模式滚动条不应跳回开头: ${sourceRefresh.targetTop} -> ${sourceRefresh.afterTop}`);
+  assert.equal(sourceRefresh.hasNewText, true);
+  assert.equal(sourceRefresh.dirty, false);
+
+  // 4c. 只读预览模式：滚动到 600px，模拟 MCP 改写，校验滚动条保持原位
+  const readonlyRefresh = await run(`(async () => {
+    currentDocStatus = 'baseline';
+    showSource = false;
+    editorCtrl.leave();
+    renderMarkdown();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    docScrollEl.scrollTop = 600;
+    const targetTop = docScrollEl.scrollTop;
+    window.__mockDiskContent = ${JSON.stringify(longDocV4)};
+    await refreshAfterFilesystemChange();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      targetTop,
+      afterTop: docScrollEl.scrollTop,
+      hasNewText: markdownEl.textContent.includes('尾部标记-V4-READONLY'),
+    };
+  })()`);
+  assert.ok(readonlyRefresh.targetTop >= 400);
+  assert.ok(Math.abs(readonlyRefresh.afterTop - readonlyRefresh.targetTop) <= 2, `只读预览滚动条不应跳回开头: ${readonlyRefresh.targetTop} -> ${readonlyRefresh.afterTop}`);
+  assert.equal(readonlyRefresh.hasNewText, true);
+
+  console.log('源码闪烁光标、4主题配色、代码块双向交互、零冗余派发、AST大纲与MCP就地刷新验证通过');
   cleanupAndExit(0);
 }).catch((error) => {
   console.error(error);

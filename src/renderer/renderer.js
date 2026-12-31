@@ -145,12 +145,27 @@ async function insertDroppedOrPastedImageFile(file) {
   }
 }
 
+function captureReadingPosition() {
+  if (!currentSnapshot?.filePath || showSource || window.SunsetLogViewer?.isActive?.()) {
+    return null;
+  }
+  return {
+    key: currentSnapshot.filePath,
+    top: docScrollEl.scrollTop,
+  };
+}
+
+function commitReadingPosition(saved) {
+  if (!saved?.key) return;
+  readingPositions.delete(saved.key);
+  readingPositions.set(saved.key, saved.top);
+  if (readingPositions.size > 100) {
+    readingPositions.delete(readingPositions.keys().next().value);
+  }
+}
+
 function rememberReadingPosition() {
-  if (!currentSnapshot?.filePath || showSource || window.SunsetLogViewer?.isActive?.()) return;
-  const key = currentSnapshot.filePath;
-  readingPositions.delete(key);
-  readingPositions.set(key, docScrollEl.scrollTop);
-  if (readingPositions.size > 100) readingPositions.delete(readingPositions.keys().next().value);
+  commitReadingPosition(captureReadingPosition());
 }
 const folderLoadGuard = window.SunsetRequestGuard.create();
 const snapshotLoadGuard = window.SunsetRequestGuard.create();
@@ -252,7 +267,7 @@ function finishContentRender({ deferSearchRefresh = false } = {}) {
   }
 }
 
-function renderMarkdown() {
+function renderMarkdown({ preserveScroll = null } = {}) {
   const isCurrentRender = renderGuard.next();
 
   if (!currentSnapshot) {
@@ -316,6 +331,10 @@ function renderMarkdown() {
     if (rawLog) markdownEl.classList.add('is-raw-log');
     renderSource(currentSource);
     finishContentRender();
+    if (preserveScroll) {
+      docScrollEl.scrollTop = preserveScroll.top;
+      docScrollEl.scrollLeft = preserveScroll.left || 0;
+    }
     return;
   }
 
@@ -449,6 +468,21 @@ function renderMarkdown() {
 
   window.SunsetCommentsPanel?.applyCommentMarkers();
   finishContentRender({ deferSearchRefresh: Boolean(window.SunsetMarkdownView) });
+  let userScrolled = false;
+  let cleanupScrollWatch = null;
+  if (preserveScroll) {
+    docScrollEl.scrollTop = preserveScroll.top;
+    docScrollEl.scrollLeft = preserveScroll.left || 0;
+    const markUserScrolled = () => {
+      userScrolled = true;
+    };
+    docScrollEl.addEventListener('wheel', markUserScrolled, { passive: true, once: true });
+    docScrollEl.addEventListener('pointerdown', markUserScrolled, { passive: true, once: true });
+    cleanupScrollWatch = () => {
+      docScrollEl.removeEventListener('wheel', markUserScrolled);
+      docScrollEl.removeEventListener('pointerdown', markUserScrolled);
+    };
+  }
   if (window.SunsetMarkdownView) {
     const highlightPromise = Promise.resolve(
       window.SunsetMarkdownView.highlightCodeBlocks?.(isCurrentRender)
@@ -461,10 +495,17 @@ function renderMarkdown() {
     ).finally(() => window.SunsetMarkdownView.typesetMath(isCurrentRender));
 
     Promise.allSettled([highlightPromise, mermaidPromise]).then(() => {
+      cleanupScrollWatch?.();
+      if (preserveScroll && isCurrentRender() && !userScrolled) {
+        docScrollEl.scrollTop = preserveScroll.top;
+        docScrollEl.scrollLeft = preserveScroll.left || 0;
+      }
       if (isCurrentRender() && window.SunsetSearchPanel?.isOpen?.()) {
         window.SunsetSearchPanel.refreshIfOpen();
       }
     });
+  } else {
+    cleanupScrollWatch?.();
   }
 }
 
@@ -983,13 +1024,14 @@ async function resolveSnapshotStatusAndCapabilities(snapshot) {
 
 async function loadSnapshot(snapshot) {
   if (!window.sunset || !rootDirectory) return;
+  const savedReadingPos = captureReadingPosition();
   if (!(await editorCtrl.confirmLeaveEditing())) {
     // 用户取消了切换，把快照下拉拨回当前文档的版本
     if (currentSnapshot) snapshotSelect.value = currentSnapshot.version;
     return;
   }
 
-  rememberReadingPosition();
+  commitReadingPosition(savedReadingPos);
   const isCurrent = snapshotLoadGuard.next();
   try {
     const meta = await resolveSnapshotStatusAndCapabilities(snapshot);
@@ -1071,10 +1113,10 @@ async function loadSnapshot(snapshot) {
   }
 }
 
-async function loadFolder(node) {
+async function loadFolder(node, { rememberPosition = true } = {}) {
   const isCurrent = folderLoadGuard.next();
   snapshotLoadGuard.invalidate();
-  rememberReadingPosition();
+  if (rememberPosition) rememberReadingPosition();
 
   // 调用方（selectFolderNode）已经确认过未保存的修改，这里只做清理
   window.SunsetLogViewer?.destroy?.();
@@ -1132,7 +1174,9 @@ async function loadFolder(node) {
 }
 
 async function selectFolderNode(node, { toggle = false } = {}) {
+  const savedReadingPos = captureReadingPosition();
   if (!(await editorCtrl.confirmLeaveEditing())) return;
+  commitReadingPosition(savedReadingPos);
 
   if (toggle && node.children.length > 0) {
     treeView.toggleExpanded(node.path);
@@ -1140,7 +1184,7 @@ async function selectFolderNode(node, { toggle = false } = {}) {
 
   selectedFolder = node;
   treeView.render();
-  await loadFolder(node);
+  await loadFolder(node, { rememberPosition: false });
 }
 
 function onFolderClick(node) {
@@ -1266,8 +1310,8 @@ async function refreshAfterFilesystemChange() {
         return;
       }
       const diskContent = typeof latest?.content === 'string' ? latest.content : '';
+      const comments = Array.isArray(latest?.comments) ? latest.comments : [];
       if (diskContent === currentSource) {
-        const comments = Array.isArray(latest?.comments) ? latest.comments : [];
         window.SunsetCommentsPanel?.setComments(target.filePath, comments);
         window.SunsetCommentsPanel?.renderComments();
         window.SunsetCommentsPanel?.applyCommentMarkers();
@@ -1276,6 +1320,29 @@ async function refreshAfterFilesystemChange() {
         if (currentSnapshot === snapshot && window.SunsetDiffView?.isActive()) renderMarkdown();
         return;
       }
+
+      // 同一版本被 MCP / 外部编辑修改时就地增量渲染，保持滚动位置与编辑上下文不跳回开头。
+      const prevScrollTop = docScrollEl.scrollTop;
+      const prevScrollLeft = docScrollEl.scrollLeft;
+      currentSource = diskContent;
+      window.SunsetCommentsPanel?.setComments(target.filePath, comments);
+      if (window.SunsetDiffView?.isActive()) {
+        renderMarkdown();
+        docScrollEl.scrollTop = prevScrollTop;
+        docScrollEl.scrollLeft = prevScrollLeft;
+      } else if (editorCtrl.isEditing()) {
+        editorCtrl.applyExternalContent(diskContent);
+        window.SunsetCommentsPanel?.renderComments();
+        refreshRenderedAssets();
+        renderOutline();
+        window.SunsetSearchPanel?.refreshIfOpen();
+      } else {
+        window.SunsetCommentsPanel?.renderComments();
+        renderMarkdown({ preserveScroll: { top: prevScrollTop, left: prevScrollLeft } });
+        renderOutline();
+      }
+      await refreshVersionStatus();
+      return;
     } catch {
       // fall through to full loadSnapshot
     }

@@ -262,7 +262,15 @@
         );
         return false;
       }
-      if (saved !== content) editor.setValue(saved);
+      if (saved !== content) {
+        const prevTop = deps?.docScrollEl?.scrollTop ?? 0;
+        const prevLeft = deps?.docScrollEl?.scrollLeft ?? 0;
+        editor.setValue(saved, { silent: true, preserveView: true });
+        if (deps?.docScrollEl) {
+          deps.docScrollEl.scrollTop = prevTop;
+          deps.docScrollEl.scrollLeft = prevLeft;
+        }
+      }
       deps.setCurrentSource(saved);
       draftSource = saved;
       editorDirty = false;
@@ -362,6 +370,32 @@
     deps.finishContentRender();
   }
 
+  function applyExternalContent(nextContent) {
+    if (!activeEditor || isDirty()) return false;
+    const text = String(nextContent ?? '');
+    const scrollEl = deps?.docScrollEl;
+    const prevTop = scrollEl ? scrollEl.scrollTop : 0;
+    const prevLeft = scrollEl ? scrollEl.scrollLeft : 0;
+    activeEditor.setValue(text, { silent: true, preserveView: true });
+    draftSource = text;
+    hasDraft = true;
+    editorDirty = false;
+    updateSourceDirty();
+    if (scrollEl) {
+      scrollEl.scrollTop = prevTop;
+      scrollEl.scrollLeft = prevLeft;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (activeEditor) {
+            scrollEl.scrollTop = prevTop;
+            scrollEl.scrollLeft = prevLeft;
+          }
+        });
+      }
+    }
+    return true;
+  }
+
   function syncModeWithState(renderMarkdown) {
     if (!deps.getCurrentSnapshot() || window.SunsetDiffView?.isActive()) return;
 
@@ -379,8 +413,11 @@
         warnExternalChange('文档已转为只读。请先复制草稿，再切换文档或迭代新版本。');
         return;
       }
+      const prevScroll = deps?.docScrollEl
+        ? { top: deps.docScrollEl.scrollTop, left: deps.docScrollEl.scrollLeft }
+        : null;
       leave();
-      renderMarkdown();
+      renderMarkdown({ preserveScroll: prevScroll });
       return;
     }
 
@@ -518,6 +555,7 @@
     resetDraft,
     ensureDraftFromCurrent,
     captureDraftForToggle,
+    applyExternalContent,
     updateEditControls,
     updateSourceDirty,
     syncModeWithState,

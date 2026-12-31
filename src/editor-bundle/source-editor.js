@@ -14,6 +14,30 @@ import { sunsetCodeMirrorTheme, sunsetLanguages, sunsetSyntaxHighlighting } from
 
 const setSearchHighlightsEffect = StateEffect.define();
 
+function computeTextDiff(oldText, newText) {
+  if (oldText === newText) return null;
+  let start = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (start < minLen && oldText.charCodeAt(start) === newText.charCodeAt(start)) {
+    start += 1;
+  }
+  let oldEnd = oldText.length;
+  let newEnd = newText.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    oldText.charCodeAt(oldEnd - 1) === newText.charCodeAt(newEnd - 1)
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+  return {
+    from: start,
+    to: oldEnd,
+    insert: newText.slice(start, newEnd),
+  };
+}
+
 const searchHighlightField = StateField.define({
   create() {
     return Decoration.none;
@@ -129,19 +153,50 @@ export function createSourceEditor({
       return view.state.doc.toString();
     },
 
-    setValue(text, { silent = true } = {}) {
-      suppressChange = silent;
-      try {
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: text },
-          annotations: Transaction.addToHistory.of(false),
-        });
-      } finally {
-        suppressChange = false;
+    setValue(text, { silent = true, preserveView = false } = {}) {
+      const nextText = String(text ?? '');
+      const scroller = view.scrollDOM;
+      const prevScrollTop = scroller.scrollTop;
+      const prevScrollLeft = scroller.scrollLeft;
+      const diff = computeTextDiff(view.state.doc.toString(), nextText);
+      if (diff) {
+        suppressChange = silent;
+        try {
+          view.dispatch({
+            changes: diff,
+            annotations: Transaction.addToHistory.of(false),
+          });
+        } finally {
+          suppressChange = false;
+        }
       }
       if (silent) {
         cleanDoc = view.state.doc;
       }
+      if (preserveView) {
+        scroller.scrollTop = prevScrollTop;
+        scroller.scrollLeft = prevScrollLeft;
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (scroller.isConnected) {
+              scroller.scrollTop = prevScrollTop;
+              scroller.scrollLeft = prevScrollLeft;
+            }
+          });
+        }
+      }
+    },
+
+    getScrollPosition() {
+      return {
+        top: view.scrollDOM.scrollTop,
+        left: view.scrollDOM.scrollLeft,
+      };
+    },
+
+    setScrollPosition({ top = 0, left = 0 } = {}) {
+      view.scrollDOM.scrollTop = top;
+      view.scrollDOM.scrollLeft = left;
     },
 
     markClean() {

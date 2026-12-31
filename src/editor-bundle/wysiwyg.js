@@ -498,10 +498,36 @@ export function createWysiwygEditor({
       return serializeDocToMarkdown(view.state.doc, { breaks: currentBreaks });
     },
 
-    setValue(markdown, { silent = true } = {}) {
-      const doc = parseMarkdownToDoc(markdown, { breaks: currentBreaks });
-      const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
-      tr.setSelection(TextSelection.atStart(tr.doc));
+    setValue(markdown, { silent = true, preserveView = false } = {}) {
+      const nextDoc = parseMarkdownToDoc(markdown, { breaks: currentBreaks });
+      const oldDoc = view.state.doc;
+      const diffStart = oldDoc.content.findDiffStart(nextDoc.content);
+      if (diffStart === null) {
+        if (silent) cleanDoc = view.state.doc;
+        return;
+      }
+
+      const oldAnchor = view.state.selection.anchor;
+      const diffEnd = oldDoc.content.findDiffEnd(nextDoc.content);
+      let endA = diffEnd ? diffEnd.a : oldDoc.content.size;
+      let endB = diffEnd ? diffEnd.b : nextDoc.content.size;
+      const overlap = diffStart - Math.min(endA, endB);
+      if (overlap > 0) {
+        endA += overlap;
+        endB += overlap;
+      }
+
+      let tr = view.state.tr.replace(diffStart, endA, nextDoc.slice(diffStart, endB));
+      if (!tr.doc.eq(nextDoc)) {
+        tr = view.state.tr.replaceWith(0, oldDoc.content.size, nextDoc.content);
+        if (preserveView) {
+          const clamped = Math.max(0, Math.min(oldAnchor, tr.doc.content.size));
+          tr.setSelection(TextSelection.near(tr.doc.resolve(clamped)));
+        }
+      }
+      if (!preserveView) {
+        tr.setSelection(TextSelection.atStart(tr.doc));
+      }
       tr.setMeta('addToHistory', false);
       suppressChange = silent;
       try {
