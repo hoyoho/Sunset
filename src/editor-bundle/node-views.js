@@ -1,10 +1,17 @@
 import { defaultKeymap, indentWithTab } from '@codemirror/commands';
 import { Compartment, EditorState as CMState, StateEffect, StateField } from '@codemirror/state';
-import { Decoration, EditorView as CMView, keymap as cmKeymap, lineNumbers } from '@codemirror/view';
+import {
+  Decoration,
+  EditorView as CMView,
+  drawSelection,
+  highlightActiveLine,
+  keymap as cmKeymap,
+  lineNumbers,
+} from '@codemirror/view';
 import katex from 'katex';
 import { redo as pmRedo, undo as pmUndo } from 'prosemirror-history';
 import { Selection, TextSelection } from 'prosemirror-state';
-import { loadLanguageSupport, sunsetSyntaxHighlighting } from './highlight.js';
+import { loadLanguageSupport, sunsetCodeMirrorTheme, sunsetSyntaxHighlighting } from './highlight.js';
 import { editorSchema } from './schema.js';
 
 const setCodeSearchHighlightsEffect = StateEffect.define();
@@ -182,11 +189,15 @@ export class CodeBlockNodeView {
 
     const wrapExt = options.getWrapCode?.() ? CMView.lineWrapping : [];
 
+    this.hasSearchHighlights = false;
     this.cm = new CMView({
       state: CMState.create({
         doc: node.textContent,
         extensions: [
           lineNumbers(),
+          highlightActiveLine(),
+          drawSelection(),
+          sunsetCodeMirrorTheme,
           sunsetSyntaxHighlighting,
           codeSearchHighlightField,
           this.langCompartment.of([]),
@@ -194,14 +205,23 @@ export class CodeBlockNodeView {
           cmKeymap.of([
             ...this.buildExitKeymap(),
             indentWithTab,
-            ...defaultKeymap.filter((binding) => binding.key !== 'Mod-/'),
+            ...defaultKeymap.filter(
+              (binding) =>
+                binding.key !== 'Mod-/' &&
+                String(binding.key || '').toLowerCase() !== 'shift-mod-k',
+            ),
           ]),
           CMView.updateListener.of((update) => {
             if (update.docChanged && !this.updating) {
               this.syncToProseMirror();
+            } else if (update.selectionSet && update.view.hasFocus && !this.updating) {
+              this.forwardSelection();
             }
             if (update.focusChanged) {
               this.dom.classList.toggle('is-focused', update.view.hasFocus);
+              if (update.view.hasFocus && !this.updating) {
+                this.forwardSelection();
+              }
             }
           }),
         ],
@@ -226,9 +246,55 @@ export class CodeBlockNodeView {
   }
 
   setSearchHighlights(ranges) {
+    const list = Array.isArray(ranges) ? ranges : [];
+    if (list.length === 0 && !this.hasSearchHighlights) return;
+    this.hasSearchHighlights = list.length > 0;
     this.cm.dispatch({
-      effects: setCodeSearchHighlightsEffect.of(ranges || []),
+      effects: setCodeSearchHighlightsEffect.of(list),
     });
+  }
+
+  forwardSelection() {
+    if (!this.cm.hasFocus) return;
+    const pos = this.getPos();
+    if (pos === undefined) return;
+    const startPos = pos + 1;
+    const main = this.cm.state.selection.main;
+    const maxLen = this.node.content.size;
+    const anchor = startPos + Math.max(0, Math.min(main.anchor, maxLen));
+    const head = startPos + Math.max(0, Math.min(main.head, maxLen));
+    const cur = this.view.state.selection;
+    if (cur.anchor === anchor && cur.head === head) return;
+    this.updating = true;
+    try {
+      this.view.dispatch(
+        this.view.state.tr.setSelection(TextSelection.create(this.view.state.doc, anchor, head)),
+      );
+    } finally {
+      this.updating = false;
+    }
+  }
+
+  setSelection(anchor, head) {
+    if (this.updating) return;
+    if (document.activeElement === this.langInput) return;
+    const docLen = this.cm.state.doc.length;
+    const clampedAnchor = Math.max(0, Math.min(anchor, docLen));
+    const clampedHead = Math.max(0, Math.min(head, docLen));
+    if (!this.cm.hasFocus) {
+      this.cm.focus();
+    }
+    const cur = this.cm.state.selection.main;
+    if (cur.anchor === clampedAnchor && cur.head === clampedHead) return;
+    this.updating = true;
+    try {
+      this.cm.dispatch({
+        selection: { anchor: clampedAnchor, head: clampedHead },
+        scrollIntoView: true,
+      });
+    } finally {
+      this.updating = false;
+    }
   }
 
   buildExitKeymap() {
@@ -247,6 +313,7 @@ export class CodeBlockNodeView {
         key: 'Mod-z',
         run: () => {
           pmUndo(this.view.state, this.view.dispatch);
+          if (!this.dom.isConnected) this.view.focus();
           return true;
         },
       },
@@ -254,6 +321,7 @@ export class CodeBlockNodeView {
         key: 'Mod-y',
         run: () => {
           pmRedo(this.view.state, this.view.dispatch);
+          if (!this.dom.isConnected) this.view.focus();
           return true;
         },
       },
@@ -261,8 +329,17 @@ export class CodeBlockNodeView {
         key: 'Mod-Shift-z',
         run: () => {
           pmRedo(this.view.state, this.view.dispatch);
+          if (!this.dom.isConnected) this.view.focus();
           return true;
         },
+      },
+      {
+        key: 'Shift-Mod-k',
+        run: () => this.convertToParagraph(),
+      },
+      {
+        key: 'Shift-Mod-K',
+        run: () => this.convertToParagraph(),
       },
       {
         key: 'ArrowUp',
@@ -337,6 +414,23 @@ export class CodeBlockNodeView {
     ];
   }
 
+  convertToParagraph() {
+    const pos = this.getPos();
+    if (pos === undefined) return false;
+    const text = this.cm.state.doc.toString();
+    const para = text
+      ? editorSchema.nodes.paragraph.create(null, editorSchema.text(text))
+      : editorSchema.nodes.paragraph.create();
+    const headOffset = Math.min(this.cm.state.selection.main.head, text.length);
+    const tr = this.view.state.tr.replaceWith(pos, pos + this.node.nodeSize, para);
+    tr.setSelection(
+      TextSelection.near(tr.doc.resolve(Math.min(pos + 1 + headOffset, tr.doc.content.size))),
+    );
+    this.view.dispatch(tr.scrollIntoView());
+    this.view.focus();
+    return true;
+  }
+
   exitToProseMirror(dir) {
     const pos = this.getPos();
     if (pos === undefined) return false;
@@ -356,7 +450,12 @@ export class CodeBlockNodeView {
         ...this.node.attrs,
         params: nextLang,
       });
-      this.view.dispatch(tr);
+      this.updating = true;
+      try {
+        this.view.dispatch(tr);
+      } finally {
+        this.updating = false;
+      }
     }
   }
 
@@ -472,9 +571,16 @@ export class CodeBlockNodeView {
     } else {
       tr.delete(startPos + diff.from, startPos + diff.to);
     }
+    const main = this.cm.state.selection.main;
+    const selAnchor = startPos + Math.max(0, Math.min(main.anchor, cmText.length));
+    const selHead = startPos + Math.max(0, Math.min(main.head, cmText.length));
+    tr.setSelection(TextSelection.create(tr.doc, selAnchor, selHead));
     this.updating = true;
-    this.view.dispatch(tr);
-    this.updating = false;
+    try {
+      this.view.dispatch(tr);
+    } finally {
+      this.updating = false;
+    }
     this.renderMermaidIfNeeded();
   }
 
@@ -495,10 +601,13 @@ export class CodeBlockNodeView {
     const diff = computeDiff(cmText, pmText);
     if (diff) {
       this.updating = true;
-      this.cm.dispatch({
-        changes: { from: diff.from, to: diff.to, insert: diff.text },
-      });
-      this.updating = false;
+      try {
+        this.cm.dispatch({
+          changes: { from: diff.from, to: diff.to, insert: diff.text },
+        });
+      } finally {
+        this.updating = false;
+      }
       this.renderMermaidIfNeeded();
     }
     return true;

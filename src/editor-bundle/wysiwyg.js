@@ -177,6 +177,7 @@ function computeFormatState(state) {
 export function createWysiwygEditor({
   mountEl,
   initialMarkdown = '',
+  cleanMarkdown,
   initialDirty = false,
   wrapCode = false,
   breaks = false,
@@ -184,6 +185,7 @@ export function createWysiwygEditor({
   onSave,
   onTableStateChange,
   onFormatStateChange,
+  onOpenLink,
   resolveImageSrc,
   onInsertImageFile,
 }) {
@@ -270,7 +272,11 @@ export function createWysiwygEditor({
   }
 
   const initialDoc = parseMarkdownToDoc(initialMarkdown, { breaks: currentBreaks });
-  let cleanDoc = initialDirty ? null : initialDoc;
+  let cleanDoc = initialDirty
+    ? (cleanMarkdown !== undefined
+      ? parseMarkdownToDoc(cleanMarkdown, { breaks: currentBreaks })
+      : null)
+    : initialDoc;
   const state = EditorState.create({
     doc: initialDoc,
     plugins: [
@@ -357,16 +363,46 @@ export function createWysiwygEditor({
       void insertImageFiles(files, coords?.pos ?? null);
       return true;
     },
+    handleDOMEvents: {
+      click(_pmView, event) {
+        if (!(event.ctrlKey || event.metaKey)) return false;
+        const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+        const anchor = target?.closest?.('a[href]');
+        if (!anchor) return false;
+        const href = String(anchor.getAttribute('href') || '').trim();
+        if (!href) return false;
+        if (onOpenLink) {
+          const handled = onOpenLink(href);
+          if (handled) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+        if (/^https?:\/\//i.test(href)) {
+          event.preventDefault();
+          window.open(href, '_blank', 'noopener');
+          return true;
+        }
+        return false;
+      },
+    },
     dispatchTransaction(tr) {
       const prevSearch = searchPluginKey.getState(view.state);
       const nextState = view.state.apply(tr);
       view.updateState(nextState);
       const nextSearch = searchPluginKey.getState(nextState);
-      if (tr.docChanged || nextSearch !== prevSearch) {
-        syncCodeBlockSearchHighlights(nextState);
+      const hadMatches = (prevSearch?.matches?.length || 0) > 0;
+      const hasMatches = (nextSearch?.matches?.length || 0) > 0;
+      if (hadMatches || hasMatches) {
+        if (tr.docChanged || nextSearch !== prevSearch) {
+          syncCodeBlockSearchHighlights(nextState);
+        }
       }
       if (tr.docChanged && !suppressChange) {
-        const dirty = cleanDoc ? !nextState.doc.eq(cleanDoc) : true;
+        const dirty = cleanDoc
+          ? nextState.doc.content.size !== cleanDoc.content.size || !nextState.doc.eq(cleanDoc)
+          : true;
         onChange?.(dirty);
       }
       if (tr.selectionSet || tr.docChanged || tr.storedMarksSet) {
@@ -480,6 +516,10 @@ export function createWysiwygEditor({
 
     markClean() {
       cleanDoc = view.state.doc;
+    },
+
+    setCleanValue(markdown) {
+      cleanDoc = parseMarkdownToDoc(String(markdown ?? ''), { breaks: currentBreaks });
     },
 
     setBreaks(enabled, sourceMarkdown) {
@@ -610,7 +650,39 @@ export function createWysiwygEditor({
     },
 
     clearSearch() {
+      const prev = searchPluginKey.getState(view.state);
+      if (!prev || (!prev.regex && prev.matches.length === 0)) return;
       view.dispatch(view.state.tr.setMeta(searchPluginKey, { regex: null, activeIndex: -1 }));
+    },
+
+    getOutline() {
+      const items = [];
+      view.state.doc.forEach((node, pos) => {
+        if (node.type !== editorSchema.nodes.heading) return;
+        let text = '';
+        node.descendants((child) => {
+          if (child.isText && child.text) text += child.text;
+          else if (child.type === editorSchema.nodes.math_inline && child.attrs.content) {
+            text += `$${child.attrs.content}$`;
+          }
+        });
+        items.push({
+          level: node.attrs.level,
+          text: text.trim() || '(无标题)',
+          pos,
+        });
+      });
+      return items;
+    },
+
+    scrollToPos(pos, { flash = true } = {}) {
+      if (!Number.isFinite(pos)) return;
+      const clamped = Math.max(1, Math.min(pos + 1, view.state.doc.content.size));
+      view.dispatch(
+        view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))),
+      );
+      scrollPosIntoView(clamped, { flash });
+      view.focus();
     },
 
     focusLine(line, sourceText = '') {

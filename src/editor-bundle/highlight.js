@@ -1,4 +1,5 @@
 import { HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
+import { EditorView } from '@codemirror/view';
 import { classHighlighter, highlightTree, tags as t } from '@lezer/highlight';
 
 function legacy(parser) {
@@ -221,6 +222,33 @@ export const sunsetHighlightStyle = HighlightStyle.define([
 
 export const sunsetSyntaxHighlighting = syntaxHighlighting(sunsetHighlightStyle, {
   fallback: true,
+});
+
+export const sunsetCodeMirrorTheme = EditorView.theme({
+  '&': {
+    color: 'var(--text)',
+  },
+  '.cm-content': {
+    caretColor: 'var(--accent)',
+  },
+  '&.cm-focused > .cm-scroller > .cm-cursorLayer .cm-cursor, .cm-cursor, .cm-dropCursor': {
+    borderLeftColor: 'var(--accent)',
+    borderLeftWidth: '2px',
+    marginLeft: '-1px',
+  },
+  '.cm-selectionBackground': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)',
+  },
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
+    backgroundColor: 'color-mix(in srgb, var(--accent) 30%, transparent)',
+  },
+  '&.cm-focused .cm-activeLine': {
+    backgroundColor: 'color-mix(in srgb, var(--text) 6%, transparent)',
+  },
+  '&.cm-focused .cm-activeLineGutter': {
+    backgroundColor: 'color-mix(in srgb, var(--text) 6%, transparent)',
+    color: 'var(--text)',
+  },
 });
 
 const loadedLanguageCache = new Map();

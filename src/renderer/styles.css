@@ -2322,7 +2322,7 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
 .wysiwyg-editor-host .ProseMirror {
   outline: none;
   min-height: 62vh;
-  padding: 6px 4px 80px;
+  padding: 6px 4px 140px;
 }
 
 .wysiwyg-editor-host .ProseMirror-selectednode {
@@ -2364,8 +2364,12 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
 
 .cm-source-wrap .cm-scroller {
   overflow: auto;
-  padding: 16px 0;
+  padding: 16px 0 120px;
   font-family: inherit;
+}
+
+.cm-source-wrap .cm-content {
+  caret-color: var(--accent);
 }
 
 .cm-source-wrap .cm-gutters {
@@ -2375,18 +2379,8 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
   padding-right: 4px;
 }
 
-.cm-source-wrap .cm-activeLineGutter {
-  background: var(--overlay);
-  color: var(--text);
-}
-
 .cm-source-wrap .cm-cursor {
-  border-left-color: var(--accent);
-}
-
-.cm-source-wrap .cm-selectionBackground,
-.cm-source-wrap .cm-editor.cm-focused .cm-selectionBackground {
-  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  border-left: 2px solid var(--accent);
 }
 
 /* WYSIWYG 内嵌 CodeMirror 代码块 */
@@ -2425,8 +2419,12 @@ body.sidebar-closed:not(.focus-mode) #show-sidebar { display: inline-block; }
   border-right: 1px solid var(--border);
 }
 
+.pm-fences-cm .cm-content {
+  caret-color: var(--accent);
+}
+
 .pm-fences-cm .cm-cursor {
-  border-left-color: var(--accent);
+  border-left: 2px solid var(--accent);
 }
 
 .pm-fences-footer {

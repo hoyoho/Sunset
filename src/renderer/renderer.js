@@ -244,6 +244,9 @@ function renderSource(source) {
 // 否则旧的 <mark> 会指向已经被替换掉的节点。
 function finishContentRender({ deferSearchRefresh = false } = {}) {
   editorCtrl.updateEditControls();
+  if (sidebarView === 'outline') {
+    renderOutline();
+  }
   if (!deferSearchRefresh) {
     window.SunsetSearchPanel?.refreshIfOpen();
   }
@@ -807,33 +810,70 @@ function renderSnapshotOptions(versions) {
   snapshotSelect.value = versions[0].version;
 }
 
+let lastOutlineKey = '';
+
 function renderOutline() {
-  outlineEl.replaceChildren();
+  const activeEditor = editorCtrl.getActiveEditor();
+  const useWysiwygAst =
+    Boolean(currentSnapshot) &&
+    !isRawLogDocument() &&
+    activeEditor?.kind === 'wysiwyg' &&
+    typeof activeEditor.getOutline === 'function';
 
-  const empty = document.createElement('p');
-  empty.className = 'outline-empty';
-  empty.textContent = '暂无大纲';
-
-  const source = editorCtrl.getLiveSource();
-
-  if (!currentSnapshot || !source || isRawLogDocument()) {
-    outlineEl.append(empty);
-    return;
+  let items = [];
+  if (useWysiwygAst) {
+    items = activeEditor.getOutline();
+  } else {
+    const source = editorCtrl.getLiveSource();
+    if (currentSnapshot && source && !isRawLogDocument()) {
+      items = window.sunsetMarkdown.parseOutline(source);
+    }
   }
 
-  const items = window.sunsetMarkdown.parseOutline(source);
   if (items.length === 0) {
+    if (lastOutlineKey === 'empty' && outlineEl.childElementCount === 1) return;
+    lastOutlineKey = 'empty';
+    outlineEl.replaceChildren();
+    const empty = document.createElement('p');
+    empty.className = 'outline-empty';
+    empty.textContent = '暂无大纲';
     outlineEl.append(empty);
     return;
   }
 
+  const mode = useWysiwygAst ? 'ast' : 'line';
+  const fileKey = currentSnapshot?.filePath || '';
+  const structureKey = `${fileKey}\n${mode}\n${items.map((item) => `${item.level}:${item.text}`).join('\n')}`;
+
+  if (structureKey === lastOutlineKey) {
+    const buttons = outlineEl.querySelectorAll('.outline-item');
+    if (buttons.length === items.length) {
+      for (let i = 0; i < items.length; i += 1) {
+        if (useWysiwygAst) {
+          buttons[i].dataset.pos = String(items[i].pos);
+          delete buttons[i].dataset.line;
+        } else {
+          buttons[i].dataset.line = String(items[i].line);
+          delete buttons[i].dataset.pos;
+        }
+      }
+      return;
+    }
+  }
+
+  lastOutlineKey = structureKey;
+  outlineEl.replaceChildren();
   const baseLevel = Math.min(...items.map((item) => item.level));
 
   for (const item of items) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'outline-item';
-    button.dataset.line = String(item.line);
+    if (useWysiwygAst) {
+      button.dataset.pos = String(item.pos);
+    } else {
+      button.dataset.line = String(item.line);
+    }
     button.textContent = item.text;
     button.title = item.text;
     button.style.setProperty(
@@ -843,7 +883,17 @@ function renderOutline() {
     button.addEventListener('click', () => {
       outlineEl.querySelector('[aria-current]')?.removeAttribute('aria-current');
       button.setAttribute('aria-current', 'location');
-      window.SunsetCommentsPanel?.focusLine(item.line);
+      if (button.dataset.pos !== undefined) {
+        const curEditor = editorCtrl.getActiveEditor();
+        if (curEditor?.kind === 'wysiwyg' && typeof curEditor.scrollToPos === 'function') {
+          curEditor.scrollToPos(Number(button.dataset.pos), { flash: true });
+          return;
+        }
+      }
+      const lineNum = Number(button.dataset.line);
+      if (Number.isFinite(lineNum)) {
+        window.SunsetCommentsPanel?.focusLine(lineNum);
+      }
     });
     outlineEl.append(button);
   }
@@ -1030,6 +1080,8 @@ async function loadFolder(node) {
   window.SunsetLogViewer?.destroy?.();
   editorCtrl.leave();
   window.SunsetDiffView?.setActive(false);
+  window.SunsetSearchPanel?.close();
+  markdownEl.replaceChildren();
 
   currentSnapshot = null;
   currentSource = '';
@@ -1037,18 +1089,22 @@ async function loadFolder(node) {
   window.SunsetCommentsPanel?.hidePopover();
   updateStatusSelect(null);
   renderSnapshotOptions([]);
-  showDocMessage('正在扫描文件夹…', '');
   window.SunsetCommentsPanel?.renderComments();
   renderOutline();
   reportViewContext();
 
   if (!window.sunset || !rootDirectory) return;
 
+  const loadingTimer = setTimeout(() => {
+    if (isCurrent()) showDocMessage('正在扫描文件夹…', '');
+  }, 120);
+
   try {
     const result = await window.sunset.scanFolder(rootDirectory, node.path);
     if (!isCurrent()) return;
 
     if (!result || !result.exists) {
+      clearTimeout(loadingTimer);
       updateStatusSelect(null);
       showDocMessage('文件夹不存在', '可能已被移动或删除。');
       return;
@@ -1059,6 +1115,7 @@ async function loadFolder(node) {
     renderSnapshotOptions(versions);
 
     if (versions.length === 0) {
+      clearTimeout(loadingTimer);
       await updateStatusSelect(null);
       if (!isCurrent()) return;
       showFolderPrompt(node);
@@ -1066,8 +1123,11 @@ async function loadFolder(node) {
     }
     await loadSnapshot(versions[0]);
   } catch (error) {
+    clearTimeout(loadingTimer);
     if (!isCurrent()) return;
     showDocMessage('扫描文件夹失败', errorText(error));
+  } finally {
+    clearTimeout(loadingTimer);
   }
 }
 
@@ -1787,6 +1847,31 @@ editorCtrl.init({
   getSidebarView: () => sidebarView,
   resolveImageSrc: resolveActiveImageUrl,
   onInsertImageFile: insertDroppedOrPastedImageFile,
+  onOpenLink: (href) => {
+    if (!href) return false;
+    if (/^https?:\/\//i.test(href)) {
+      window.open(href, '_blank', 'noopener');
+      return true;
+    }
+    if (href.startsWith('#') || !rootDirectory || !currentSnapshot?.filePath) {
+      return false;
+    }
+    const diskPath = window.SunsetMarkdownView?.resolveDocumentAssetDiskPath?.(
+      rootDirectory,
+      currentSnapshot.filePath,
+      href
+    );
+    if (!diskPath) return false;
+    window.sunset
+      .openPath(rootDirectory, diskPath)
+      .then((err) => {
+        if (err) showToast(`打开附件失败：${err}`);
+      })
+      .catch((error) => {
+        showToast(`打开附件失败：${errorText(error)}`);
+      });
+    return true;
+  },
   refreshVersionStatus,
   renderOutline,
   finishContentRender,
@@ -1921,9 +2006,24 @@ if (window.SunsetMemoryPanel && memoryPanelEl) {
         : null);
     if (!targetLine) return;
     window.SunsetCommentsPanel?.focusLine(targetLine);
-    const outlineBtn = outlineEl?.querySelector(
+    let outlineBtn = outlineEl?.querySelector(
       `.outline-item[data-line="${targetLine}"]`
     );
+    if (!outlineBtn && outlineEl) {
+      const targetLineText = String(source || '')
+        .replace(/\r\n?/g, '\n')
+        .split('\n')[targetLine - 1]
+        ?.trim();
+      const headingMatch = targetLineText?.match(/^#{1,6}\s+(.*)$/);
+      const headingText = headingMatch
+        ? headingMatch[1].replace(/\s+#+\s*$/, '').trim()
+        : '';
+      if (headingText) {
+        outlineBtn = [...outlineEl.querySelectorAll('.outline-item')].find(
+          (btn) => btn.textContent.trim() === headingText
+        );
+      }
+    }
     if (outlineBtn) {
       outlineEl.querySelector('[aria-current]')?.removeAttribute('aria-current');
       outlineBtn.setAttribute('aria-current', 'location');

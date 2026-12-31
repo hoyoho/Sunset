@@ -5,11 +5,20 @@ import {
   wrappingInputRule,
 } from 'prosemirror-inputrules';
 import { keymap } from 'prosemirror-keymap';
-import { baseKeymap, chainCommands, toggleMark, exitCode } from 'prosemirror-commands';
+import {
+  baseKeymap,
+  chainCommands,
+  exitCode,
+  lift,
+  setBlockType,
+  toggleMark,
+  wrapIn,
+} from 'prosemirror-commands';
 import { history, redo, undo } from 'prosemirror-history';
 import { liftListItem, sinkListItem, splitListItem } from 'prosemirror-schema-list';
 import { goToNextCell, isInTable } from 'prosemirror-tables';
-import { NodeSelection, TextSelection } from 'prosemirror-state';
+import { NodeSelection, Selection, TextSelection } from 'prosemirror-state';
+import { liftTarget } from 'prosemirror-transform';
 import { editorSchema } from './schema.js';
 
 function markInputRule(regexp, markType) {
@@ -285,6 +294,62 @@ function handleShiftTab(state, dispatch, view) {
   return false;
 }
 
+function toggleHeadingCommand(level) {
+  return (state, dispatch) => {
+    const { $from } = state.selection;
+    if (
+      $from.parent.type === editorSchema.nodes.heading &&
+      $from.parent.attrs.level === level
+    ) {
+      return setBlockType(editorSchema.nodes.paragraph)(state, dispatch);
+    }
+    return setBlockType(editorSchema.nodes.heading, { level })(state, dispatch);
+  };
+}
+
+function toggleCodeBlockCommand(state, dispatch) {
+  if (state.selection.$from.parent.type === editorSchema.nodes.code_block) {
+    return setBlockType(editorSchema.nodes.paragraph)(state, dispatch);
+  }
+  return setBlockType(editorSchema.nodes.code_block, { params: '' })(state, dispatch);
+}
+
+function toggleBlockquoteCommand(state, dispatch) {
+  const { $from, $to } = state.selection;
+  const range = $from.blockRange($to, (node) => node.type === editorSchema.nodes.blockquote);
+  if (range) {
+    const childStart = state.doc.resolve(Math.min(range.start + 1, state.doc.content.size));
+    const childEnd = state.doc.resolve(Math.max(range.start + 1, range.end - 1));
+    const innerRange = childStart.blockRange(childEnd);
+    if (innerRange) {
+      const target = liftTarget(innerRange);
+      if (target !== null) {
+        if (dispatch) dispatch(state.tr.lift(innerRange, target).scrollIntoView());
+        return true;
+      }
+    }
+    return lift(state, dispatch);
+  }
+  return wrapIn(editorSchema.nodes.blockquote)(state, dispatch);
+}
+
+function arrowIntoCodeBlock(dir) {
+  return (state, dispatch, view) => {
+    if (!view || !state.selection.empty || !view.endOfTextblock(dir)) return false;
+    const side = dir === 'left' || dir === 'up' ? -1 : 1;
+    const { $head } = state.selection;
+    if ($head.parent.type === editorSchema.nodes.code_block) return false;
+    const edgePos = side > 0 ? $head.after() : $head.before();
+    if (edgePos < 0 || edgePos > state.doc.content.size) return false;
+    const nextSel = Selection.near(state.doc.resolve(edgePos), side);
+    if (nextSel.$head.parent.type !== editorSchema.nodes.code_block) return false;
+    if (dispatch) {
+      dispatch(state.tr.setSelection(nextSel).scrollIntoView());
+    }
+    return true;
+  };
+}
+
 export function createKeymapPlugins({ onSave } = {}) {
   const enterCommand = chainCommands(
     splitListItem(editorSchema.nodes.task_item, { checked: false }),
@@ -305,10 +370,30 @@ export function createKeymapPlugins({ onSave } = {}) {
       'Mod-z': undo,
       'Mod-y': redo,
       'Mod-Shift-z': redo,
+      'Mod-Shift-Z': redo,
       'Mod-b': toggleMark(editorSchema.marks.strong),
       'Mod-i': toggleMark(editorSchema.marks.em),
       'Mod-`': toggleMark(editorSchema.marks.code),
       'Alt-Shift-5': toggleMark(editorSchema.marks.strike),
+      'Mod-Shift-x': toggleMark(editorSchema.marks.strike),
+      'Mod-Shift-X': toggleMark(editorSchema.marks.strike),
+      'Mod-0': setBlockType(editorSchema.nodes.paragraph),
+      'Mod-1': toggleHeadingCommand(1),
+      'Mod-2': toggleHeadingCommand(2),
+      'Mod-3': toggleHeadingCommand(3),
+      'Mod-4': toggleHeadingCommand(4),
+      'Mod-5': toggleHeadingCommand(5),
+      'Mod-6': toggleHeadingCommand(6),
+      'Mod-Shift-k': toggleCodeBlockCommand,
+      'Mod-Shift-K': toggleCodeBlockCommand,
+      'Mod->': toggleBlockquoteCommand,
+      'Mod-Shift-.': toggleBlockquoteCommand,
+      'Alt-Shift-q': toggleBlockquoteCommand,
+      'Alt-Shift-Q': toggleBlockquoteCommand,
+      ArrowLeft: arrowIntoCodeBlock('left'),
+      ArrowRight: arrowIntoCodeBlock('right'),
+      ArrowUp: arrowIntoCodeBlock('up'),
+      ArrowDown: arrowIntoCodeBlock('down'),
       'Shift-Enter': chainCommands(exitCode, insertHardBreak),
       Enter: enterCommand,
       Tab: handleTab,

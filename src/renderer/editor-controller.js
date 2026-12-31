@@ -25,6 +25,12 @@
   let savingSource = false;
   let outlineRefreshTimer = null;
   let unsavedResolver = null;
+  let cachedToolbarEl = null;
+  let cachedFormatButtons = [];
+  let cachedTableHideButtons = [];
+  let lastFormatValues = null;
+  let lastTableGroupHidden = null;
+  let lastTableStructured = null;
   const notice = document.getElementById('edit-notice');
   const noticeText = document.getElementById('edit-notice-text');
 
@@ -38,24 +44,60 @@
     return deps.getCurrentCapabilities()?.editMode === 'structured';
   }
 
-  function updateWysiwygToolbarState(fmt) {
-    const toolbarEl = deps?.wysiwygToolbarEl;
-    if (!toolbarEl) return;
+  function ensureToolbarCache() {
+    const toolbarEl = deps?.wysiwygToolbarEl || null;
+    if (toolbarEl === cachedToolbarEl) return toolbarEl;
+    cachedToolbarEl = toolbarEl;
+    cachedFormatButtons = [];
+    cachedTableHideButtons = [];
+    lastFormatValues = null;
+    lastTableGroupHidden = null;
+    lastTableStructured = null;
+    if (!toolbarEl) return null;
     for (const btn of toolbarEl.querySelectorAll('.wysiwyg-btn[data-cmd]')) {
       const check = TOOLBAR_FORMAT_MAP[btn.dataset.cmd];
-      if (!check) continue;
+      if (check) cachedFormatButtons.push({ btn, check });
+    }
+    const tableGroupEl = deps?.wysiwygTableGroupEl;
+    if (tableGroupEl) {
+      for (const cmd of ['table-add-col', 'table-del-col', 'table-delete']) {
+        const btn = tableGroupEl.querySelector(`[data-cmd="${cmd}"]`);
+        if (btn) cachedTableHideButtons.push(btn);
+      }
+    }
+    return toolbarEl;
+  }
+
+  function updateWysiwygToolbarState(fmt) {
+    const toolbarEl = ensureToolbarCache();
+    if (!toolbarEl) return;
+
+    if (!lastFormatValues || lastFormatValues.length !== cachedFormatButtons.length) {
+      lastFormatValues = new Array(cachedFormatButtons.length).fill(null);
+    }
+    for (let i = 0; i < cachedFormatButtons.length; i += 1) {
+      const { btn, check } = cachedFormatButtons[i];
       const active = Boolean(fmt && check(fmt));
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', String(active));
+      if (lastFormatValues[i] !== active) {
+        lastFormatValues[i] = active;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      }
     }
 
     const tableGroupEl = deps.wysiwygTableGroupEl;
     if (tableGroupEl) {
-      tableGroupEl.hidden = !(fmt && fmt.inTable);
+      const nextHidden = !(fmt && fmt.inTable);
+      if (lastTableGroupHidden !== nextHidden) {
+        lastTableGroupHidden = nextHidden;
+        tableGroupEl.hidden = nextHidden;
+      }
       const structured = isStructuredFieldDoc();
-      for (const cmd of ['table-add-col', 'table-del-col', 'table-delete']) {
-        const btn = tableGroupEl.querySelector(`[data-cmd="${cmd}"]`);
-        if (btn) btn.hidden = structured;
+      if (lastTableStructured !== structured) {
+        lastTableStructured = structured;
+        for (const btn of cachedTableHideButtons) {
+          btn.hidden = structured;
+        }
       }
     }
   }
@@ -207,7 +249,10 @@
       const saved = result.content ?? content;
       if (editor.getValue() !== content) {
         // 保存期间继续输入时保留新草稿，不能把未显示的合并结果当作草稿基准。
-        if (saved === content) deps.setCurrentSource(saved);
+        if (saved === content) {
+          deps.setCurrentSource(saved);
+          editor.setCleanValue?.(saved);
+        }
         editorDirty = true;
         updateSourceDirty();
         deps.showToast(
@@ -264,11 +309,12 @@
       activeEditor = window.SunsetEditor.createSourceEditor({
         mountEl: host,
         initialValue: draftSource,
+        cleanValue: deps.getCurrentSource(),
+        initialDirty: editorDirty,
         wrapCode,
-        onChange: () => {
+        onChange: (dirty = true) => {
           if (!activeEditor) return;
-          draftSource = activeEditor.getValue();
-          editorDirty = draftSource !== deps.getCurrentSource();
+          editorDirty = Boolean(dirty);
           updateSourceDirty();
           scheduleOutlineRefresh();
           if (window.SunsetSearchPanel?.isOpen()) window.SunsetSearchPanel.schedule();
@@ -289,9 +335,11 @@
       activeEditor = window.SunsetEditor.createWysiwygEditor({
         mountEl: host,
         initialMarkdown: draftSource,
+        cleanMarkdown: deps.getCurrentSource(),
         initialDirty: editorDirty,
         wrapCode,
         breaks,
+        onOpenLink: deps.onOpenLink,
         resolveImageSrc: deps.resolveImageSrc,
         onInsertImageFile: deps.onInsertImageFile,
         onChange: (dirty = true) => {

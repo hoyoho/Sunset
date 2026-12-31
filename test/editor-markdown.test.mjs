@@ -485,7 +485,7 @@ test('桌面渲染器将 .jsonl 与 session-archive 锁定为只读等宽源码�
   assert.match(rendererSrc, /const rawLog = isRawLogDocument\(\);\s*if \(showSource \|\| rawLog\)/);
   assert.match(rendererSrc, /markdownEl\.classList\.add\('is-source-view'\)/);
   assert.match(rendererSrc, /markdownEl\.classList\.add\('is-raw-log'\)/);
-  assert.match(rendererSrc, /if \(!currentSnapshot \|\| !source \|\| isRawLogDocument\(\)\)/);
+  assert.match(rendererSrc, /if \(currentSnapshot && source && !isRawLogDocument\(\)\)/);
   assert.match(
     rendererSrc,
     /window\.SunsetMarkdownView\.init\(\{[\s\S]*?isShowingSource:\s*\(\)\s*=>\s*showSource\s*\|\|\s*isRawLogDocument\(\)/
@@ -847,4 +847,40 @@ test('二轮深挖回归：CJK 强调不注入伪空格、字面 $ 与 <br> 转�
     assert.equal(d2.firstChild.type.name, 'paragraph', `行首转义回归: ${escapedBlockStart.trim()} -> ${out.trim()}`);
     assert.equal(d2.firstChild.textContent, d1.firstChild.textContent);
   }
+});
+
+test('源码模式与代码块启用 drawSelection 闪烁光标、主题色、setSelection 与顺滑编辑优化', () => {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const highlightSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'highlight.js'), 'utf8');
+  const sourceEditorSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'source-editor.js'), 'utf8');
+  const nodeViewsSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'node-views.js'), 'utf8');
+  const wysiwygSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'wysiwyg.js'), 'utf8');
+  const inputRulesSrc = fs.readFileSync(path.join(rootDir, 'src', 'editor-bundle', 'input-rules.js'), 'utf8');
+
+  assert.match(highlightSrc, /export const sunsetCodeMirrorTheme = EditorView\.theme/);
+  assert.match(highlightSrc, /caretColor:\s*'var\(--accent\)'/);
+  assert.match(highlightSrc, /borderLeftColor:\s*'var\(--accent\)'/);
+
+  assert.match(sourceEditorSrc, /drawSelection\(\)/);
+  assert.match(sourceEditorSrc, /highlightActiveLine\(\)/);
+  assert.match(sourceEditorSrc, /highlightActiveLineGutter\(\)/);
+  assert.match(sourceEditorSrc, /sunsetCodeMirrorTheme/);
+  assert.match(sourceEditorSrc, /markClean\(\)/);
+  assert.match(sourceEditorSrc, /setCleanValue\(text\)/);
+
+  assert.match(nodeViewsSrc, /drawSelection\(\)/);
+  assert.match(nodeViewsSrc, /highlightActiveLine\(\)/);
+  assert.match(nodeViewsSrc, /sunsetCodeMirrorTheme/);
+  assert.match(nodeViewsSrc, /forwardSelection\(\)/);
+  assert.match(nodeViewsSrc, /setSelection\(anchor,\s*head\)/);
+  assert.match(nodeViewsSrc, /key:\s*'Shift-Mod-k'/);
+
+  assert.match(wysiwygSrc, /getOutline\(\)/);
+  assert.match(wysiwygSrc, /scrollToPos\(pos/);
+  assert.match(wysiwygSrc, /if \(hadMatches \|\| hasMatches\)/);
+  assert.match(wysiwygSrc, /setCleanValue\(markdown\)/);
+  assert.match(inputRulesSrc, /'Mod-1':\s*toggleHeadingCommand\(1\)/);
+  assert.match(inputRulesSrc, /'Mod-Shift-k':\s*toggleCodeBlockCommand/);
+  assert.match(inputRulesSrc, /'Mod-Shift-\.':\s*toggleBlockquoteCommand/);
+  assert.match(inputRulesSrc, /ArrowDown:\s*arrowIntoCodeBlock\('down'\)/);
 });

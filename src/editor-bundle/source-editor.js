@@ -1,8 +1,16 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state';
-import { Decoration, EditorView, keymap, lineNumbers } from '@codemirror/view';
-import { sunsetLanguages, sunsetSyntaxHighlighting } from './highlight.js';
+import {
+  Decoration,
+  EditorView,
+  drawSelection,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from '@codemirror/view';
+import { sunsetCodeMirrorTheme, sunsetLanguages, sunsetSyntaxHighlighting } from './highlight.js';
 
 const setSearchHighlightsEffect = StateEffect.define();
 
@@ -40,6 +48,8 @@ const searchHighlightField = StateField.define({
 export function createSourceEditor({
   mountEl,
   initialValue = '',
+  cleanValue,
+  initialDirty = false,
   wrapCode = false,
   onChange,
   onSave,
@@ -47,12 +57,18 @@ export function createSourceEditor({
 }) {
   const wrapCompartment = new Compartment();
   let suppressChange = false;
+  let cleanDoc = null;
+  let hasSearchHighlights = false;
 
   const view = new EditorView({
     state: EditorState.create({
       doc: initialValue,
       extensions: [
         lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        sunsetCodeMirrorTheme,
         history(),
         markdown({ codeLanguages: sunsetLanguages }),
         sunsetSyntaxHighlighting,
@@ -85,13 +101,25 @@ export function createSourceEditor({
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !suppressChange) {
-            onChange?.();
+            const dirty = cleanDoc
+              ? update.state.doc.length !== cleanDoc.length || !update.state.doc.eq(cleanDoc)
+              : true;
+            onChange?.(dirty);
           }
         }),
       ],
     }),
     parent: mountEl,
   });
+
+  if (cleanValue !== undefined) {
+    cleanDoc =
+      cleanValue === initialValue
+        ? view.state.doc
+        : EditorState.create({ doc: String(cleanValue) }).doc;
+  } else if (!initialDirty) {
+    cleanDoc = view.state.doc;
+  }
 
   return {
     kind: 'source',
@@ -111,6 +139,17 @@ export function createSourceEditor({
       } finally {
         suppressChange = false;
       }
+      if (silent) {
+        cleanDoc = view.state.doc;
+      }
+    },
+
+    markClean() {
+      cleanDoc = view.state.doc;
+    },
+
+    setCleanValue(text) {
+      cleanDoc = EditorState.create({ doc: String(text ?? '') }).doc;
     },
 
     focus() {
@@ -139,12 +178,17 @@ export function createSourceEditor({
     },
 
     setSearchDecorations(ranges, activeIndex) {
+      const nextHas = Array.isArray(ranges) && ranges.length > 0;
+      if (!nextHas && !hasSearchHighlights) return;
+      hasSearchHighlights = nextHas;
       view.dispatch({
         effects: setSearchHighlightsEffect.of({ ranges, activeIndex }),
       });
     },
 
     clearSearch() {
+      if (!hasSearchHighlights) return;
+      hasSearchHighlights = false;
       view.dispatch({
         effects: setSearchHighlightsEffect.of({ ranges: [], activeIndex: -1 }),
       });
